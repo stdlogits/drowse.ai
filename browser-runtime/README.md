@@ -26,8 +26,8 @@ ablation, and exact geometry reads.
 Curved steering retains its separate safety cap. Every published pack passes the
 semantic validator and a physical WebGPU runtime check before catalog inclusion.
 
-The checked-in TypeScript parser accepts the full Python steering grammar. The
-current compiler supports single and composed affine pushes, mixed or
+Steering expressions parse with drowse-core's grammar (the `@stdlogits/drowse/core`
+wasm), so the browser accepts exactly what Python does. The current compiler supports single and composed affine pushes, mixed or
 multiaxis mean-replacement ablation, Mahalanobis `~`/`|` projections,
 response/prompt/count/thinking phases, prior-step scalar gates, and up to four
 curved terms per layer. Curves may use bounded, unbounded, periodic, or spherical
@@ -42,7 +42,8 @@ thirty-three candidates per probe, a 41-float output record per layer and geomet
 primitives). A `standard-v5` library adds the in-block unit sites (neuron and head mean-ablation,
 unit taps, the replay for token anatomy, unit activity and attention patterns, static unit
 reads); a `standard-v5-residual` library attests their absence and answers unit calls with the
-lock's refusal.
+lock's refusal. drowse's `attn/`, `query/` and `expert/` units parse, and the browser refuses
+them as unavailable (`UnitsUnavailableError`) until it can read and steer them.
 
 The v3 geometry path produces domain coordinates, subspace fraction,
 normalized off-surface residual, tube membership, and raw whitened distance to

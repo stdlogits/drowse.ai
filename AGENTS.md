@@ -50,7 +50,8 @@ crosses the runtime seam.
   kernel, runtime and distribution locks, release inputs.
   `browser-runtime/README.md` is the reference for artifacts and release.
 - `tests/` — Python tests for the browser-runtime tools (`pytest`, with
-  `pip install "./node_modules/@stdlogits/drowse[dev]"` after `npm ci`).
+  `pip install "./node_modules/@stdlogits/drowse[dev]"` after `npm ci`; the
+  install builds drowse's Rust core, so it needs a Rust toolchain).
 
 ## Referencing shared dashboard code
 
@@ -72,6 +73,24 @@ and `./webui/svelte.config` its dashboard configs.
 - A Vite config that serves pages excludes `@stdlogits/drowse`, and any alias
   that resolves into it, from `optimizeDeps`; otherwise the optimizer tries to
   prebundle the dashboard's `.svelte.ts` modules.
+
+### drowse-core
+
+The steering grammar is drowse's own: `@stdlogits/drowse/core` is drowse-core's
+wasm build (wasm-bindgen, `--target web`), the same Rust the Python engine calls
+as `drowse._core`. `src/hosted/runtime/steeringExpression.ts` is its one importer
+and initializes it with a top-level await: the page and workers fetch the `.wasm`
+from beside the module (Vite emits it as an asset; the service worker precaches
+it), and Vite's SSR runner, which the script tests use, reads the bytes instead.
+A runtime worker entry imports `src/hosted/runtime/workerInbox.ts` first: with that
+await in its graph the worker receives messages before the runtime listens, and
+the inbox holds them until it does. The core's errors carry drowse's Python error
+class as `name` and `code`. The core is the reference: where the browser
+disagrees with it, the browser changes.
+
+A Python check that imports drowse uses the installed drowse (CI installs the
+pinned package; a dev machine has its drowse checkout), never the package's
+source tree, which lacks the compiled `drowse._core`.
 
 A change that only touches shared code belongs in drowse, with its tests there.
 Site tests that read shared files exist to check how the hosted shell uses them.
