@@ -1114,9 +1114,13 @@ function manifoldFixture(options = {}) {
 function runPythonPackBridge(action, fixturePath, homePath, archivePath) {
   const repository = fileURLToPath(new URL("../..", import.meta.url));
   const bridge = drowsePath("tests/browser_drowse_archive_bridge.py");
+  // The bridge puts the package's source tree first on sys.path, but drowse imports its compiled
+  // core (`drowse._core`), which only a built drowse has: CI installs the pinned package, a dev
+  // machine its drowse checkout. Importing drowse before the bridge keeps `drowse.*` on that build.
+  const launcher = "import runpy, sys, drowse; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')";
   const result = spawnSync(
     process.env.PYTHON ?? "python3",
-    [bridge, action, fixturePath, homePath, archivePath],
+    ["-c", launcher, bridge, action, fixturePath, homePath, archivePath],
     {
       cwd: repository,
       encoding: "utf8",

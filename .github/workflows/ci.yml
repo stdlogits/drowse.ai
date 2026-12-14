@@ -24,7 +24,8 @@ jobs:
   python:
     # Browser-runtime build and validation tools, tested against the pinned
     # drowse they import: the @stdlogits/drowse package webui/package.json pins
-    # is the whole drowse repository, installed from there.
+    # is the whole drowse repository, installed from there. Installing it builds
+    # drowse's wheel, whose drowse._core extension is Rust (maturin).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -38,6 +39,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install --upgrade pip
+      - uses: dtolnay/rust-toolchain@stable
       - run: pip install "./node_modules/@stdlogits/drowse[dev]"
       - run: pytest -q
 
@@ -56,6 +58,8 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
+      # The pinned drowse builds its Rust core (drowse._core) as it installs.
+      - uses: dtolnay/rust-toolchain@stable
       - name: Install the pinned drowse for Python artifact checks
         run: pip install ./node_modules/@stdlogits/drowse pyarrow
       - run: npx playwright install --with-deps chromium

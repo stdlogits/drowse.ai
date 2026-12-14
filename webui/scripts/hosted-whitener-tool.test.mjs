@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { createServer } from "vite";
 import { readCoreManifoldSource } from "./hosted-core-manifold-source.mjs";
 import { lockedModelExecutionProfiles } from "./hosted-model-profiles.mjs";
-import { drowsePath, drowseRoot } from "./drowse-package.mjs";
+import { drowsePath } from "./drowse-package.mjs";
 
 const exec = promisify(execFile);
 const webuiRoot = resolve(import.meta.dirname, "..");
@@ -116,7 +116,7 @@ const loaded = await exec(python, [
     "print(json.dumps({'name': folder.name, 'fit_mode': folder.fit_mode, 'nodes': folder.node_labels, 'groups': [len(rows) for _, rows in folder.node_groups()]}))",
   ].join("; "),
   seedSource,
-], { cwd: repositoryRoot, env: { ...process.env, PYTHONPATH: drowseRoot } });
+], { cwd: repositoryRoot });
 assert.deepEqual(JSON.parse(loaded.stdout), {
   name: "welcoming.detached",
   fit_mode: "pca",
@@ -224,7 +224,6 @@ try {
       "print(json.dumps({str(L): {'basis': s.basis.reshape(-1).tolist(), 'read': s.read.reshape(-1).tolist(), 'mean': s.mean.tolist(), 'coord': float(s.node_coords.reshape(-1)[0]), 'share': m.mahalanobis_share[L]} for L, s in m.layers.items()}))",
     ].join("\n"), join(scratch, "inputs.json")], {
       cwd: repositoryRoot,
-      env: { ...process.env, PYTHONPATH: drowseRoot },
     })).stdout);
     const close = (actual, expected, label) => {
       for (let i = 0; i < expected.length; i += 1) {
