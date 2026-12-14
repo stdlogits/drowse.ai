@@ -296,13 +296,25 @@ assert.ok(
   (await stat(resolve(root, "assets", runtimeWorkers[0]))).size < 2 * 1024 * 1024,
   "browser onboarding worker eagerly bundled the WebLLM engine",
 );
+// The worker imports the engine on demand, either directly or through the re-export facade the
+// bundler emits for a dynamic entry when the worker's graph holds a top-level await (drowse-core's
+// wasm init); the facade must hold nothing but that re-export.
 const runtimeWorkerSource = await readFile(resolve(root, "assets", runtimeWorkers[0]), "utf8");
+const quoted = (name) => [`\"`, "'", "`"].map((quote) => `${quote}./${name}${quote}`);
 assert.ok(
-  [`\"`, "'", "`"].some((quote) =>
-    runtimeWorkerSource.includes(`import(${quote}./${webLlmChunks[0]}${quote})`)
-  ),
-  "browser worker does not lazy-load the pinned WebLLM chunk",
+  !quoted(webLlmChunks[0]).some((specifier) => new RegExp(`(?:^|[;}\\s])import[^(]*?from\\s*${escapeRegExp(specifier)}`).test(runtimeWorkerSource)),
+  "browser worker statically imports the WebLLM engine",
 );
+const lazyTargets = [...runtimeWorkerSource.matchAll(/import\(\s*(["'`])\.\/([^"'`]+)\1\s*\)/gu)].map((match) => match[2]);
+const lazyEngine = [];
+for (const target of lazyTargets) {
+  if (target === webLlmChunks[0]) { lazyEngine.push(target); continue; }
+  const facade = await readFile(resolve(root, "assets", target), "utf8");
+  if (/^export\s*\{[^}]*\}\s*from\s*(["'`])\.\/([^"'`]+)\1;?\s*$/u.exec(facade)?.[2] === webLlmChunks[0]) {
+    lazyEngine.push(target);
+  }
+}
+assert.ok(lazyEngine.length > 0, "browser worker does not lazy-load the pinned WebLLM chunk");
 let hasUpdatePrompt = false;
 let bundledSource = "";
 for (const name of assets.filter((asset) => asset.endsWith(".js"))) {
@@ -330,3 +342,7 @@ assert.ok(
 );
 
 console.log(`Hosted ${release ? "release" : "preview"} shell build passed`);
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
