@@ -65,7 +65,6 @@ import {
 } from "./structuredHookProfile";
 import {
   canonicalConceptName,
-  foldSteering,
   formatLayerClause,
   formatSteering,
   normalizeTrigger,
@@ -73,6 +72,7 @@ import {
   RESERVED_NAMESPACES,
   selectTermLayers,
   steeringParts,
+  UNIT_NAMESPACES,
   type LayerScope,
   type SteeringAtom,
   type SteeringManifoldEntry,
@@ -88,7 +88,7 @@ import {
   type BrowserUnitProgramSource,
 } from "./units/unitProgram";
 import { slensProbeDigest, unitProbeDigest } from "./units/probeDigest";
-import { unitName, type UnitRef } from "./units/unitReader";
+import { servedUnit, unitName, type UnitRef } from "./units/unitReader";
 
 interface CoreManifold {
   key: string;
@@ -467,7 +467,7 @@ export class BrowserFeasibilityCorePackCompiler {
   ): Promise<void> {
     if (!expression.trim()) return;
     const words: string[] = [];
-    const parsed = parseSteeringExpression(expression);
+    const parsed = parseSteeringExpression(expression, { manifolds: this.steeringManifolds() });
     const addAtom = (atom: SteeringAtom | null): void => {
       if (atom?.namespace === "jlens") words.push(atom.concept);
     };
@@ -594,7 +594,7 @@ export class BrowserFeasibilityCorePackCompiler {
     const source = this.unitSource;
     const scales = source?.scales ?? null;
     if (source === null || scales === null || source.spec === null) return unitProbeDigest(this.modelId, probe.unit, "", []);
-    const raw = probe.kind === "neuron"
+    const raw = servedUnit(probe).kind === "neuron"
       ? [scales.neuron[(probe.layer * 2) * source.spec.dFF + probe.index], scales.neuron[(probe.layer * 2 + 1) * source.spec.dFF + probe.index]]
       : [scales.head[probe.layer * source.spec.nHeads + probe.index]];
     return unitProbeDigest(this.modelId, probe.unit, scales.detail, raw);
@@ -611,7 +611,8 @@ export class BrowserFeasibilityCorePackCompiler {
   /** Reads off the device what `expression`'s `neuron/` pushes and `slens/` atoms and gates
    *  need before the synchronous compile (the unit source's `prepare`). */
   async prepareUnitSelectors(expression: string): Promise<void> {
-    await this.unitSource?.prepare(expression);
+    if (this.unitSource === null || !expression.trim()) return;
+    await this.unitSource.prepare(parseSteeringExpression(expression, { manifolds: this.steeringManifolds() }));
   }
 
   /** The same for one probe selector (an `slens/` probe's atom and digest identity). */
@@ -667,8 +668,8 @@ export class BrowserFeasibilityCorePackCompiler {
         word,
         token_id: prepared.tokenId,
       };
-    } else if (selector.startsWith("neuron/") || selector.startsWith("head/")) {
-      const namespace = selector.startsWith("neuron/") ? "neuron" : "head";
+    } else if (unitNamespaceOf(selector) !== null) {
+      const namespace = unitNamespaceOf(selector)!;
       if (this.unitSource === null) throw instrumentAtomUnavailable(namespace);
       const unit = resolveUnitAtom(this.unitSource, namespace, selector.slice(namespace.length + 1));
       probe = {
@@ -1084,21 +1085,21 @@ export class BrowserFeasibilityCorePackCompiler {
   }
 
   private compileCurrent(expression: string): BrowserCompiledSteering {
-    // The grammar's own fold first, so a malformed or ambiguous expression is refused exactly as
-    // drowse refuses it, before the compiler's narrower refusals.
+    // drowse-core parses and folds against the installed manifolds first, so a malformed or
+    // ambiguous expression is refused exactly as drowse refuses it, and a bare atom is what drowse
+    // resolves it to, before the compiler's narrower refusals.
     const parsed = expression.trim()
-      ? parseSteeringExpression(expression)
-      : { terms: [] };
-    const ir = foldSteering(parsed, { manifolds: this.steeringManifolds() });
+      ? parseSteeringExpression(expression, { manifolds: this.steeringManifolds() })
+      : null;
     const resolved = this.foldResolvedTerms(
-      parsed.terms.map((term) => this.resolveTerm(term)),
+      (parsed?.terms ?? []).map((term) => this.resolveTerm(term)),
     );
     const placements = this.placeTerms(resolved);
     const activeRole = this.activeRole(resolved);
     const program: BrowserCompiledSteering = this.compileStructured(resolved);
     program.activeRole = activeRole;
-    program.steeringExpression = formatSteering(ir);
-    program.steeringParts = steeringParts(ir);
+    program.steeringExpression = parsed === null ? "" : formatSteering(parsed.ir);
+    program.steeringParts = parsed === null ? [] : steeringParts(parsed.ir);
     program.steeringTerms = placements;
     program.steeringDepth = this.layerMap.length;
     return program;
@@ -1370,7 +1371,7 @@ export class BrowserFeasibilityCorePackCompiler {
       }
       return ref.channel.index === 0;
     };
-    const unitNamespace = ref.probe.startsWith("neuron/") ? "neuron" : ref.probe.startsWith("head/") ? "head" : null;
+    const unitNamespace = unitNamespaceOf(ref.probe);
     if (attached?.family === "units" || (attached === undefined && unitNamespace !== null)) {
       if (attached === undefined) {
         if (this.unitSource === null) throw instrumentAtomUnavailable(unitNamespace!);
@@ -1404,11 +1405,11 @@ export class BrowserFeasibilityCorePackCompiler {
   ): StructuredHookProgramBuffers {
     const tapped: Array<{ name: string; unit: UnitRef }> = [];
     for (const [name, probe] of this.attachedProbes) {
-      if (probe.family === "units") tapped.push({ name, unit: { kind: probe.kind, layer: probe.layer, index: probe.index } });
+      if (probe.family === "units") tapped.push({ name, unit: servedUnit(probe) });
     }
     for (const name of unitGateNames) {
       if (tapped.some((entry) => entry.name === name)) continue;
-      const namespace = name.startsWith("neuron/") ? "neuron" : "head";
+      const namespace = unitNamespaceOf(name)!;
       const source = this.unitSource;
       if (source === null) throw instrumentAtomUnavailable(namespace);
       tapped.push({ name, unit: resolveUnitAtom(source, namespace, name.slice(namespace.length + 1)) });
@@ -2330,7 +2331,7 @@ export class BrowserFeasibilityCorePackCompiler {
   private alphaMap(expression: string | null): Map<string, number> {
     const output = new Map<string, number>();
     if (!expression?.trim()) return output;
-    for (const term of parseSteeringExpression(expression).terms) {
+    for (const term of parseSteeringExpression(expression, { manifolds: this.steeringManifolds() }).terms) {
       const key = this.steeringDeltaKey(term);
       output.set(key, (output.get(key) ?? 0) + term.coefficients[0]);
     }
@@ -2369,7 +2370,7 @@ export class BrowserFeasibilityCorePackCompiler {
         );
       }
     }
-    const clause = formatLayerClause(term.layers === "all" ? null : term.layers);
+    const clause = formatLayerClause(term.layers);
     return onto === null
       ? `${term.ablation ? "!" : ""}${formatAtom(base)}${clause}`
       : `${formatAtom(base)}${term.selector.projection}${formatAtom(onto)}${clause}`;
@@ -2400,7 +2401,7 @@ export class BrowserFeasibilityCorePackCompiler {
         "The browser GPU compiler cannot lower this steering expression",
       );
     }
-    const layers: LayerScope = term.layers === null || term.layers === "all" ? null : term.layers;
+    const layers: LayerScope = term.layers;
     const manifoldPosition = term.selector.manifoldPosition === null &&
         projection === null && !term.ablation && base.kind === "manifold" &&
         base.labelAlias && manifoldLabelNeedsPosition(base.manifold)
@@ -2422,7 +2423,7 @@ export class BrowserFeasibilityCorePackCompiler {
       trigger: normalizeTrigger(term.trigger),
       manifoldPosition,
       layers,
-      irKey: foldSteering({ terms: [term] }, { manifolds: this.steeringManifolds() }).terms[0].key,
+      irKey: term.key,
       actsAt: null,
     };
   }
@@ -2618,7 +2619,7 @@ export class BrowserFeasibilityCorePackCompiler {
         saeFeature: null,
       };
     }
-    if (atom.namespace === "neuron" || atom.namespace === "head") {
+    if (atom.namespace !== null && UNIT_NAMESPACES.has(atom.namespace)) {
       const source = this.unitSource;
       if (source === null) throw instrumentAtomUnavailable(atom.namespace);
       if (atom.variant !== "raw") {
@@ -3469,6 +3470,12 @@ function isCurvedManifold(manifold: CoreManifold): boolean {
   return fittedLayerNumbers(manifold.tensors).some((layer) =>
     manifold.tensors.keys.includes(`layer_${layer}.node_params`)
   );
+}
+
+/** The unit namespace a selector or gate key names (`attn/L3a165` is `attn`), else null. */
+function unitNamespaceOf(selector: string): string | null {
+  const namespace = selector.slice(0, Math.max(selector.indexOf("/"), 0));
+  return UNIT_NAMESPACES.has(namespace) ? namespace : null;
 }
 
 function manifoldLabelNeedsPosition(manifold: CoreManifold): boolean {

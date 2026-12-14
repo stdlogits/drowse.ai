@@ -1,5 +1,6 @@
-// The browser grammar: the validate parts the recipe chips rebuild from (drowse's
-// recipe_chips.json), positions, layer selection, rejection text, inversion and validate.
+// The browser grammar, drowse-core's wasm behind src/hosted/runtime/steeringExpression.ts: the
+// validate parts the recipe chips rebuild from (drowse's recipe_chips.json), the compiler's terms,
+// layer selection, rejection text, inversion and validate.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -19,6 +20,7 @@ const server = await createServer({
 try {
   const grammar = await server.ssrLoadModule("/src/hosted/runtime/steeringExpression.ts");
   const {
+    checkSteeringSyntax,
     formatSteering,
     parseSteering,
     parseSteeringExpression,
@@ -42,14 +44,15 @@ try {
     assert.equal(formatSteering(parseSteering(testCase.expression)), testCase.expression, testCase.name);
   }
 
-  // The syntax tree keeps written positions for the compiler.
+  // The compiler's terms are the folded IR's entries, each with its key.
   const tree = parseSteeringExpression(
     "-0.6,0.3 default/emotions:role%pirate{ 20, 4 - 6 }@after&when:personas[3]>=-0.4",
   );
+  assert.equal(tree.terms[0].key, "default/emotions:role%pirate{4-6,20}");
   assert.deepEqual(tree.terms[0].coefficients, [-0.6, -0.3]);
   assert.deepEqual(tree.terms[0].layers, [4, 5, 6, 20]);
   assert.deepEqual(tree.terms[0].selector.base, {
-    namespace: "default", concept: "emotions", variant: "role", column: 9,
+    namespace: "default", concept: "emotions", variant: "role",
   });
   assert.equal(tree.terms[0].selector.manifoldPosition, "pirate");
   assert.deepEqual(tree.terms[0].trigger, {
@@ -62,7 +65,29 @@ try {
     "a token id is stored as its integer, like the Python grammar",
   );
   assert.equal(parseSteeringExpression("!neuron/L08N0344").terms[0].selector.base.concept, "L8n344");
-  assert.equal(parseSteeringExpression("x{ALL}").terms[0].layers, "all");
+  assert.equal(parseSteeringExpression("x{ALL}").terms[0].layers, null, "{all} is every fitted layer");
+  // Given the installed manifolds, bare atoms resolve as drowse resolves them: a label is its `%`
+  // term, and repeats fold. Without them a label's `along,onto` is refused, so a caller with no
+  // registry checks the syntax alone.
+  const personas = [{ namespace: "default", name: "personas", fitMode: "pca", labels: ["pirate", "robot"] }];
+  assert.deepEqual(
+    parseSteeringExpression("0.5,0.3 pirate + 0.25 calm + 0.25 Calm@both", { manifolds: personas }).terms
+      .map((term) => [term.key, [...term.coefficients], term.selector.manifoldPosition, term.trigger]),
+    [["default/personas%pirate", [0.5, 0.3], "pirate", null], ["calm", [0.5], null, null]],
+  );
+  checkSteeringSyntax("0.5,0.3 pirate");
+  assert.throws(() => parseSteering("0.5,0.3 pirate"), /only valid for `manifold % position` terms/);
+  assert.throws(() => checkSteeringSyntax("0.5 pirate +"), /expected IDENT, got EOF/);
+  assert.throws(() => checkSteeringSyntax("  "), /empty steering expression/);
+  // drowse's unit kinds: attention neurons push and ablate; query neurons and experts only ablate.
+  assert.deepEqual([...grammar.UNIT_NAMESPACES].sort(), ["attn", "expert", "head", "neuron", "query"]);
+  assert.deepEqual(
+    parseSteeringExpression("0.2 attn/l3A0165 + !query/L7q4 + !expert/L5e12").terms.map((term) => [term.key, term.ablation]),
+    [["attn/L3a165", false], ["!query/L7q4", true], ["!expert/L5e12", true]],
+  );
+  assert.throws(() => parseSteering("0.5 expert/L5e1"), /an expert has no single write direction/);
+  // An overflowing number is Python's float('1e400'), as drowse parses it.
+  assert.equal(parseSteering("1e400 x").terms[0].term.coeff, Infinity);
   assert.throws(
     () => parseSteeringExpression("0.3 neuron/L8n344:raw"),
     /'neuron\/' atoms name instrument units and take no ':raw' variant/,

@@ -79,6 +79,10 @@ try {
   assert.deepEqual(features("0.3 neuron/L8n344"), ["units"]);
   assert.deepEqual(features("!neuron/L8n344"), ["units"]);
   assert.deepEqual(features("!head/L20h17 + 0.2 calm"), ["multi_term", "units"]);
+  // So do drowse's other unit kinds, which the units hooks do not serve yet (the compiler refuses
+  // them by kind).
+  assert.deepEqual(features("0.3 attn/L3a165"), ["units"]);
+  assert.deepEqual(features("!query/L7q4 + !expert/L5e12"), ["multi_term", "units"]);
   // The S lens: atoms (by word or vocab id) and ablation.
   assert.deepEqual(features("0.4 slens/Owl"), ["slens"]);
   assert.deepEqual(features("0.4 slens/#12"), ["slens"]);
@@ -113,6 +117,7 @@ try {
     ["0.3 slens/Owl", "slens"],
     ["0.2 neuron/L8n344", "neuron"],
     ["!head/L3h2", "head"],
+    ["!expert/L5e12", "expert"],
     ["0.5 alert@when:slens/Owl>3 + !head/L3h2", "head"],
     ["0.2 calm{3} + 0.3 slens/Owl + !neuron/L1n2", "slens"],
   ]) {

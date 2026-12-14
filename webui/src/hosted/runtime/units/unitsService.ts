@@ -20,7 +20,7 @@ import { DEFAULT_LENS_BAND, type LensBand, type LensFamilyName, type UnitsEmbedd
 import { checkActivityOptions, unitActivity, type NodeReplayForward, type ReplayGateScores } from "./nodeReplay";
 import { noLensText } from "./referenceContext";
 import { readingScales, type UnitScales, type UnitStatistics } from "./scales";
-import { parseLayerSelector, parseSteeringExpression, resolveModelLayers, type LayerSelector } from "../steeringExpression";
+import { parseLayerSelector, resolveModelLayers, type LayerSelector } from "../steeringExpression";
 import { slensAtomDirections } from "./slens";
 import { centreDigest } from "./probeDigest";
 import { lensProbeReadings, slensReadings, UNIT_MEAN_FOOTPRINT_Z, type LensProbe } from "./replayProbes";
@@ -390,9 +390,7 @@ export class BrowserUnitsService {
       slensIdentity: (layers) => identity === null
         ? null
         : { lens: identity.lens, centre: centreDigest(identity.means, d, layers), mask: identity.mask },
-      prepare: async (expression) => {
-        if (!expression.trim()) return;
-        const parsed = parseSteeringExpression(expression);
+      prepare: async (parsed) => {
         for (const term of parsed.terms) {
           for (const atom of [term.selector.base, term.selector.onto]) {
             if (atom === null) continue;

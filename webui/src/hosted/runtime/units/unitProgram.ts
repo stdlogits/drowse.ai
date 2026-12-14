@@ -11,6 +11,7 @@ import type {
 } from "../structuredHookProgram";
 import type { BlockSpec } from "../structuredHookProfile";
 import type { UnitScales, UnitStatistics } from "./scales";
+import type { SteeringExpression } from "../steeringExpression";
 import { checkUnit, parseUnit, unitName, type UnitRef } from "./unitReader";
 
 export const UNIT_ACTIVATION_OVER_SCALE = "activation_over_scale";
@@ -33,16 +34,18 @@ export interface BrowserUnitProgramSource {
    *  `LensInstrument.probe_hash`): the S lens identity, the centring out means' digest at the
    *  probe's layers, the token mask's digest. Null until a `slens/` atom or probe was prepared. */
   slensIdentity(layers: readonly number[]): { lens: string; centre: string; mask: string } | null;
-  /** Reads off the device what `expression`'s `neuron/` pushes and `slens/` atoms and gates
-   *  need, so the synchronous compile finds them (`neuronWrite`, `slensAtom`). */
-  prepare(expression: string): Promise<void>;
+  /** Reads off the device what a parsed expression's `neuron/` pushes and `slens/` atoms and
+   *  gates need, so the synchronous compile finds them (`neuronWrite`, `slensAtom`). The compiler
+   *  parses it, against the manifolds it resolves bare atoms with. */
+  prepare(expression: SteeringExpression): Promise<void>;
   /** The same for one probe selector (`slens/<word>`: its atom and its digest's identity). */
   prepareProbe(selector: string): Promise<void>;
 }
 
-/** A `neuron/…` or `head/…` atom's unit, refused as native refuses it: 422 on a library
- *  without unit sites, 400 for a unit outside the model. */
-export function resolveUnitAtom(source: BrowserUnitProgramSource, namespace: "neuron" | "head", concept: string): UnitRef {
+/** A unit atom's unit (any unit namespace), refused as native refuses it: 422 on a library
+ *  without unit sites, 422 for a kind the browser does not serve (`servedUnit`), 400 for a unit
+ *  outside the model. */
+export function resolveUnitAtom(source: BrowserUnitProgramSource, namespace: string, concept: string): UnitRef {
   if (source.spec === null) throw new UnsupportedBlockError(source.refusal ?? "the model's blocks have no unit sites");
   return parseUnit(`${namespace}/${concept}`, source.spec, source.layerCount);
 }

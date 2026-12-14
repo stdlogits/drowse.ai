@@ -1,3 +1,5 @@
+// First: it holds the page's messages while the rest of the graph loads (see workerInbox).
+import { releaseEarlyMessages } from "./workerInbox";
 import { BrowserDrowseArchiveService } from "../artifacts/service";
 import { HostedRuntimeWorker } from "./worker";
 import { createLazyBrowserModelBackend } from "./browserModelBackend";
@@ -14,3 +16,4 @@ new HostedRuntimeWorker(
     ),
   },
 );
+releaseEarlyMessages();

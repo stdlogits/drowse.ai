@@ -32,13 +32,12 @@ import type {
   BrowserTokenReplayRequest,
 } from "./browserInstrumentRuntime";
 import {
-  foldSteering,
+  checkSteeringSyntax,
   formatSteering,
   invertSteeringExpression,
-  parseSteeringExpression,
+  parseSteering,
   pythonStrip,
   steeringParts,
-  type SteeringExpression,
   type SteeringManifoldEntry,
 } from "./steeringExpression";
 import { validateHostedLoomTree } from "@stdlogits/drowse/webui/lib/sessionPersistence";
@@ -856,7 +855,7 @@ export class BrowserLoomRuntime {
         args, this.session.model_id, this.installedSteeringManifolds(),
       );
       if ("response" in preflight) return preflight.response;
-      const { expression, syntax, probeRequests } = preflight;
+      const { expression, probeRequests } = preflight;
       type Compiled = {
         steeringExpression?: string;
         steeringParts?: import("@stdlogits/drowse/webui/lib/types").SteeringPartJSON[];
@@ -865,14 +864,14 @@ export class BrowserLoomRuntime {
       };
       if (this.generating) throw engineBusy();
       try {
-        if (syntax === null) {
+        if (!expression) {
           await this.preflightGenerationSteering("", probeRequests);
           return { valid: true, expression: "", error: null };
         }
         const compiled = await this.preflightGenerationSteering(expression, probeRequests) as Compiled;
         // A runtime without the core-pack compiler (the fake one) returns no steering fields.
         const ir = compiled.steeringExpression === undefined || compiled.steeringParts === undefined
-          ? foldSteering(syntax)
+          ? parseSteering(expression)
           : null;
         return {
           valid: true,
@@ -1102,7 +1101,7 @@ export class BrowserLoomRuntime {
       const steering = nullableText(body.steering, "cast steering", 16 * 1024);
       if (steering) {
         try {
-          parseSteeringExpression(steering);
+          checkSteeringSyntax(steering);
         } catch (error) {
           throw loomError(
             "INVALID_STEERING",
@@ -3011,7 +3010,7 @@ function validateRecipeSampling(value: RecipeSamplingJSON | null): void {
 function parseRecipeSteering(value: string): void {
   if (!value.trim()) return;
   try {
-    parseSteeringExpression(value);
+    checkSteeringSyntax(value);
   } catch (error) {
     throw loomError("INVALID_RECIPE_OVERRIDE", error instanceof Error ? error.message : String(error));
   }
@@ -3356,7 +3355,7 @@ function clampSessionOutputTokens(
 /** What `sessions.validateSteering` decides before it needs the model: a non-string expression
  *  throws; malformed options, a tree for another model, a syntax error and a fold error answer
  *  in-band (`valid: false`); the empty expression without a probe roster answers valid. Anything
- *  else needs the compiler (`expression`, its syntax tree, the staged probe roster). Pure, so the
+ *  else needs the compiler (the stripped `expression`, the staged probe roster). Pure, so the
  *  worker can answer a validation that arrives during a generation or fit without queueing it.
  *
  *  drowse's `parse_expr` runs before the session lock and folds as it parses, resolving bare
@@ -3372,7 +3371,6 @@ export function preflightSteeringValidation(
   | { response: SteeringValidationResponse }
   | {
       expression: string;
-      syntax: SteeringExpression | null;
       probeRequests: ProbeRequest[] | undefined;
     } {
   const raw = args[0];
@@ -3381,7 +3379,6 @@ export function preflightSteeringValidation(
   }
   const expression = pythonStrip(raw);
   let options: ReturnType<typeof validateSteeringOptions>;
-  let syntax: SteeringExpression | null = null;
   try {
     options = validateSteeringOptions(args[2]);
     if (options.tree !== undefined) {
@@ -3390,17 +3387,15 @@ export function preflightSteeringValidation(
         throw loomError("LOOM_SESSION_MISMATCH", "Restored conversation belongs to another model");
       }
     }
-    if (expression) {
-      syntax = parseSteeringExpression(expression);
-      if (manifolds !== null) foldSteering(syntax, { manifolds });
-    }
+    if (expression && manifolds !== null) parseSteering(expression, { manifolds });
+    else if (expression) checkSteeringSyntax(expression);
   } catch (error) {
     return { response: invalidSteeringValidation(expression, error) };
   }
   if (!expression && options.probeRequests === undefined) {
     return { response: { valid: true, expression: "", error: null } };
   }
-  return { expression, syntax, probeRequests: options.probeRequests };
+  return { expression, probeRequests: options.probeRequests };
 }
 
 /** drowse's EngineBusyError (409): a validation that will not wait behind a model operation. */

@@ -5,7 +5,8 @@
 import type { SerializedMahalanobisWhitener } from "../../fitting/workerContracts";
 import { f32Tensor, i32Tensor, UNIT_VOCAB_ROWS, type BlockSitesLensLayer } from "../modelBackend";
 import type { BlockSpec } from "../structuredHookProfile";
-import { LayerSelectorError, resolveLayerSelector, type LayerSelector } from "../steeringExpression";
+import { UNIT_LETTERS, UNIT_NOUNS, type UnitKind } from "@stdlogits/drowse/webui/lib/unitTerms";
+import { isGrammarError, parseUnitRef, resolveLayerSelector, UNIT_NAMESPACES, type LayerSelector } from "../steeringExpression";
 import { copyScore, solve } from "./linalg";
 import {
   holds,
@@ -94,37 +95,53 @@ export interface UnitsArtifacts {
   whitener(layer: number): Promise<SerializedMahalanobisWhitener | null>;
 }
 
+/** A unit the browser runtime serves: an MLP neuron or an attention head, the kinds its block
+ *  sites tap, ablate and push (`StructuredUnitKind`) and its reads read. */
 export interface UnitRef {
   readonly kind: "neuron" | "head";
   readonly layer: number;
   readonly index: number;
 }
 
+/** Where drowse's unit kinds meet the browser's: any `UnitKind` (drowse also names attention
+ *  neurons, query neurons and experts) narrowed to a served `UnitRef`. A kind the browser cannot
+ *  read or steer yet is refused as an unavailable unit, as native refuses a unit its runtime does
+ *  not tap (`UnitsUnavailableError`, 422). */
+export function servedUnit(ref: { readonly kind: UnitKind; readonly layer: number; readonly index: number }): UnitRef {
+  if (ref.kind === "neuron" || ref.kind === "head") return { kind: ref.kind, layer: ref.layer, index: ref.index };
+  throw Object.assign(
+    new Error(
+      `${ref.kind}/L${ref.layer}${UNIT_LETTERS[ref.kind]}${ref.index}: the browser runtime reads and steers MLP ` +
+        `neurons and attention heads; ${UNIT_NOUNS[ref.kind]}s are not available in it yet`,
+    ),
+    { name: "UnitsUnavailableError", code: "UnitsUnavailableError", status: 422, recoverable: true },
+  );
+}
+
 export function unitName(ref: UnitRef): string {
   return ref.kind === "neuron" ? `neuron/L${ref.layer}n${ref.index}` : `head/L${ref.layer}h${ref.index}`;
 }
 
-const UNIT_RE = /^[Ll]([0-9]+)([NnHh])([0-9]+)$/;
-
-/** Native `parse_unit_ref` + `runtime.check`: the text and range refusals (400). */
+/** Native `UnitReader._parse`: `parse_unit_ref` (the core's, every kind; its text refusals 400),
+ *  then a served kind (`servedUnit`) inside the model (`runtime.check`, 400). */
 export function parseUnit(unit: string, spec: Pick<BlockSpec, "dFF" | "nHeads">, nLayers: number): UnitRef {
   const slash = unit.indexOf("/");
-  const namespace = slash < 0 ? unit : unit.slice(0, slash);
-  const name = slash < 0 ? "" : unit.slice(slash + 1);
-  if (slash < 0 || (namespace !== "neuron" && namespace !== "head")) {
-    throw new UnitRequestError("RequestError", `a unit is neuron/L<layer>n<index> or head/L<layer>h<index>, got ${pyRepr(unit)}`);
-  }
-  const letter = namespace === "neuron" ? "n" : "h";
-  const match = UNIT_RE.exec(name);
-  if (match === null || match[2].toLowerCase() !== letter) {
-    const example = namespace === "neuron" ? "L8n344" : "L20h17";
+  const namespace = unit.slice(0, slash);
+  if (slash < 0 || !UNIT_NAMESPACES.has(namespace)) {
     throw new UnitRequestError(
-      "UnitRefError",
-      `'${namespace}/${name}' is not a ${namespace} reference; write L<layer>${letter}<index> (e.g. '${namespace}/${example}')`,
+      "RequestError",
+      "a unit is neuron/L<layer>n<index>, head/L<layer>h<index>, attn/L<layer>a<index>, " +
+        `query/L<layer>q<index> or expert/L<layer>e<index>, got ${pyRepr(unit)}`,
     );
   }
-  const ref: UnitRef = { kind: namespace, layer: Number(match[1]), index: Number(match[3]) };
-  return checkUnit(ref, spec, nLayers);
+  let parsed: { namespace: string; layer: number; index: number };
+  try {
+    parsed = parseUnitRef(namespace, unit.slice(slash + 1));
+  } catch (error) {
+    if (isGrammarError(error, "UnitRefError")) throw new UnitRequestError("UnitRefError", error.message);
+    throw error;
+  }
+  return checkUnit(servedUnit({ kind: parsed.namespace as UnitKind, layer: parsed.layer, index: parsed.index }), spec, nLayers);
 }
 
 export function checkUnit(ref: UnitRef, spec: Pick<BlockSpec, "dFF" | "nHeads">, nLayers: number): UnitRef {
@@ -144,7 +161,9 @@ export function layerRequest<T>(resolve: () => T): T {
   try {
     return resolve();
   } catch (error) {
-    if (error instanceof LayerSelectorError) throw new UnitRequestError("RequestError", error.message);
+    if (isGrammarError(error, "LayerSelectorError") || isGrammarError(error, "RequestError")) {
+      throw new UnitRequestError("RequestError", error.message);
+    }
     throw error;
   }
 }

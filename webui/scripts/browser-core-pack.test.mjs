@@ -916,6 +916,14 @@ try {
     assert.deepEqual(taps[0].scale.top.length, 2, "a neuron's scale is a pole pair");
     assert.equal(gated.controls.units[0].gate.scoreKey, "head/L1h0");
     assert.equal(gated.controls.units[0].gate.threshold, 0.5);
+    // drowse's other unit kinds parse, but the browser reads and steers only neurons and heads, so
+    // it refuses them as unavailable (drowse's UnitsUnavailableError for an untapped unit).
+    const unserved = (error) => error.code === "UnitsUnavailableError" && error.status === 422 &&
+      /^(attn|query|expert)\/L\d+[aqe]\d+: the browser runtime reads and steers MLP neurons and attention heads; /.test(error.message);
+    for (const expression of ["0.2 attn/L1a0", "!attn/L1a0", "!query/L1q0", "!expert/L1e0", "!neuron/L1n2@when:attn/L1a0>0.5"]) {
+      assert.throws(() => compiler.compile(expression), unserved, expression);
+    }
+    assert.throws(() => compiler.attachProbe({ selector: "expert/L0e1" }), unserved);
 
     // slens/ atoms push their prepared footprints; an slens/ probe has no GPU slot and its gate
     // reads the post-forward score by name.
@@ -1048,10 +1056,8 @@ try {
     assert.equal(profile.metadata.feature_space, "raw");
     assert.equal(profile.metadata.variant, "raw");
     assert.equal(profile.metadata.variant_identity, null);
-    assert.throws(
-      () => compiler.compile("0.5 local/demo"),
-      (error) => error.code === "CORE_PACK_ROLE_VARIANT_REQUIRED",
-    );
+    // A raw name is its first node's position (drowse's name tier), whose node carries the role.
+    assert.equal(compiler.compile("0.5 local/demo").activeRole, "scholar");
     const program = compiler.compile("0.5 local/demo:role-scholar");
     assert.equal(program.activeRole, "scholar");
   });
@@ -1062,10 +1068,7 @@ try {
       withWhitener: true,
     });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    assert.throws(
-      () => compiler.compile("0.5 local/demo"),
-      (error) => error.code === "CORE_PACK_ROLE_VARIANT_REQUIRED",
-    );
+    assert.equal(compiler.compile("0.5 local/demo").activeRole, "pirate", "the name is its first node");
     assert.equal(compiler.compile("0.5 local/demo%calm").activeRole, "pirate");
     assert.equal(compiler.compile("0.5 local/demo%alert").activeRole, "scholar");
     assert.equal(compiler.compile("0.5 local/demo%0.75").activeRole, "scholar");
@@ -1349,10 +1352,17 @@ try {
   test("matches Python bare-selector tier gating and canonicalization", async () => {
     const rawFixture = await fixture({ withWhitener: true });
     const raw = await BrowserFeasibilityCorePackCompiler.load(rawFixture.request);
+    // drowse's name tier is case-sensitive: `demo` is the 2-node manifold's pole term
+    // (`local/demo%calm`), while `Demo` misses it and is the canonical vector `demo`, which folds
+    // from the same manifold. The two lower differently and push the residual alike.
     const canonical = raw.compile("0.5 demo");
     const mixedCase = raw.compile("0.5 Demo");
-    assertFloatArray(mixedCase.affineBasis, canonical.affineBasis);
-    assertFloatArray(mixedCase.affineTarget, canonical.affineTarget);
+    assert.equal(canonical.steeringExpression, "0.5 local/demo%calm");
+    assert.equal(mixedCase.steeringExpression, "0.5 demo");
+    for (const input of [new Float32Array([0.4, -0.2]), new Float32Array([-1, 1])]) {
+      const push = (program) => runStructuredHookLayer(program, initialStructuredHookState(program), 0, input).residual;
+      assertFloatArray(push(mixedCase), push(canonical), 1e-5);
+    }
     assert.throws(
       () => raw.compile("0.5 local/alert"),
       (error) => error.code === "CORE_PACK_SELECTOR_NOT_FOUND",
@@ -3100,6 +3110,9 @@ try {
       ["0.3 slens/Owl", "slens"],
       ["0.2 neuron/L8n344", "neuron"],
       ["!head/L3h2", "head"],
+      ["0.2 attn/L3a2", "attn"],
+      ["!query/L3q2", "query"],
+      ["!expert/L3e2", "expert"],
     ]) {
       assert.throws(() => compiler.compile(expression), unavailable(namespace), expression);
     }

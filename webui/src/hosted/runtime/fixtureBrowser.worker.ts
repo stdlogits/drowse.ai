@@ -1,3 +1,5 @@
+// First: it holds the page's messages while the rest of the graph loads (see workerInbox).
+import { releaseEarlyMessages } from "./workerInbox";
 import type {
   CatalogDocument,
   CatalogInstrumentPack,
@@ -293,3 +295,4 @@ new HostedRuntimeWorker(
     }),
   },
 );
+releaseEarlyMessages();

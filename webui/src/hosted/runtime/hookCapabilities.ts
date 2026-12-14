@@ -8,9 +8,11 @@ import { parseSteeringExpression, UNIT_NAMESPACES } from "./steeringExpression";
 /** What a steering expression asks of the loaded model library's hooks.
  *
  *  A `{…}` layer clause asks nothing new: every program is laid out per layer, so a clause only
- *  chooses which layers a term's entries fill. `units` covers `neuron/` and `head/` atoms (a
- *  neuron push, a unit ablation `!neuron/…`/`!head/…`); a unit ablation is a mean-ablation
- *  inside the block, not the residual `ablation`. `slens` covers `slens/` atoms. Both follow the
+ *  chooses which layers a term's entries fill. `units` covers every unit namespace drowse names
+ *  (`neuron/`, `head/`, `attn/`, `query/`, `expert/`: a push, a unit ablation `!neuron/…`); a unit
+ *  ablation is a mean-ablation inside the block, not the residual `ablation`. The browser serves
+ *  neurons and heads, and the compiler refuses the other kinds as unavailable units
+ *  (`units/unitReader.ts::servedUnit`). `slens` covers `slens/` atoms. Both follow the
  *  loaded library's hook ABI v6 profile (`blockSitesHookCapabilities`): `standard-v5` offers
  *  them, `standard-v5-residual` (GPT-2, Pythia, Qwen3.5 base) and a pre-v5 library do not, and
  *  the refusal is the compiler's (`instrumentAtomUnavailable`, or native's 422 on a residual
@@ -59,16 +61,15 @@ export function blockSitesHookCapabilities(
   return { ...base, units, slens: units };
 }
 
-/** The instrument namespaces whose atoms and gates the browser cannot run yet, in the order a
+/** The instrument namespaces whose atoms and gates need a library feature, in the order a
  *  refusal names them (the first one written). */
 const INSTRUMENT_FEATURES: ReadonlyMap<string, DrowseHookFeature> = new Map([
-  ["neuron", "units"],
-  ["head", "units"],
+  ...[...UNIT_NAMESPACES].map((namespace) => [namespace, "units"] as const),
   ["slens", "slens"],
 ]);
 
-/** The compiler's refusal for a `neuron/`, `head/` or `slens/` atom or gate the runtime cannot
- *  run (browserCorePack resolves them to this before any hook check). */
+/** The compiler's refusal for a unit or `slens/` atom or gate the runtime cannot run
+ *  (browserCorePack resolves them to this before any hook check). */
 export function instrumentAtomUnavailable(namespace: string): Error & {
   code: string;
   status: number;

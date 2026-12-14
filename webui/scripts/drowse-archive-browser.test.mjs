@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "fflate";
 import { createServer } from "vite";
-import { drowsePath, drowseRoot } from "./drowse-package.mjs";
+import { drowsePath } from "./drowse-package.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const server = await createServer({
@@ -1005,21 +1005,6 @@ try {
         namespace,
       );
     }
-  });
-
-  test("mirrors drowse's reserved namespaces", async () => {
-    const { RESERVED_NAMESPACES } = await server.ssrLoadModule("/src/hosted/runtime/steeringExpression.ts");
-    const result = spawnSync(
-      process.env.PYTHON ?? "python3",
-      ["-c", [
-        "import json",
-        "from drowse.naming import RESERVED_NAMESPACES",
-        "print(json.dumps({'reserved': sorted(RESERVED_NAMESPACES)}))",
-      ].join("; ")],
-      { cwd: drowseRoot, encoding: "utf8", env: { ...process.env, PYTHONPATH: drowseRoot, PYTHONDONTWRITEBYTECODE: "1" } },
-    );
-    assert.equal(result.status, 0, result.stderr || result.stdout);
-    assert.deepEqual([...RESERVED_NAMESPACES].sort(), JSON.parse(result.stdout).reserved);
   });
 
   test("enforces authored node floors and discover hyperparameter contracts", async () => {
