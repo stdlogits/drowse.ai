@@ -1,7 +1,7 @@
 {
   "name": "drowse-ai",
   "private": true,
-  "description": "drowse.ai: the hosted browser edition of drowse. Dependencies install here so the drowse submodule's shared dashboard source resolves them too.",
+  "description": "drowse.ai: the hosted browser edition of drowse. Dependencies install here, the drowse package among them, so its shared dashboard source resolves them too.",
   "workspaces": [
     "webui"
   ],
