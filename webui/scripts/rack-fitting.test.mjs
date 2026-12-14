@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
+import { drowsePath } from "./drowse-package.mjs";
 
-const source = await readFile("../drowse/webui/src/drawers/RackDrawer.svelte", "utf8");
+const source = await readFile(drowsePath("webui/src/drawers/RackDrawer.svelte"), "utf8");
 const fit = source.slice(source.indexOf("  function onFit("), source.indexOf("  function onDeleteClick("));
 const inspect = source.slice(source.indexOf("  async function toggleInspect("), source.indexOf("</script>"));
 const { outputText } = ts.transpileModule(`${fit}\n${inspect}\nreturn { onFit, toggleInspect };`, {

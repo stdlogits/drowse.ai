@@ -1,14 +1,15 @@
 import { resolve } from "node:path";
 import { expect, type Locator, type Page } from "@playwright/test";
+import { dashboardSource } from "../scripts/drowse-package.mjs";
 
 // Shared steps for drowse 6.0's workbench under the hosted shell. The dashboard is drowse's
-// (drowse/webui/src): a header with the rooms as tabs (in the Menu on a phone), the workbench
+// (@stdlogits/drowse/webui): a header with the rooms as tabs (in the Menu on a phone), the workbench
 // (Thread | Conversation | Inspector), and tools that open as one dialog over the page.
 
 export const devUrl = "http://127.0.0.1:4176";
 
 /** A module of the shared dashboard, importable from a dev-server page. */
-export const sourceUrl = (path: string) => `/@fs${resolve("../drowse/webui/src", path)}`;
+export const sourceUrl = (path: string) => `/@fs${resolve(dashboardSource, path)}`;
 export const storesUrl = sourceUrl("lib/stores.svelte.ts");
 
 export const composer = (page: Page): Locator => page.getByRole("textbox", { name: /^Compose as / });

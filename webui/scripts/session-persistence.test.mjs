@@ -24,7 +24,7 @@ try {
     BrowserSessionStateStore,
     SessionPersistenceError,
     validatePersistedHostedSession,
-  } = await server.ssrLoadModule("/../drowse/webui/src/lib/sessionPersistence.ts");
+  } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/sessionPersistence.ts");
   const legacyConversationsModule = await server.ssrLoadModule("/src/lib/runtime/legacyConversations.ts");
   const { LegacyStashingSessionStateStore, findLegacyAutosaves, clearLegacyAutosaves } =
     await server.ssrLoadModule("/src/lib/runtime/legacyAutosaves.ts");

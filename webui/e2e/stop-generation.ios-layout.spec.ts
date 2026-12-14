@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
-import { resolve } from "node:path";
+import { dashboardSource } from "../scripts/drowse-package.mjs";
 
-const sourceRoot = `/@fs${resolve("../drowse/webui/src")}`;
+const sourceRoot = `/@fs${dashboardSource}`;
 
 for (const width of [390, 1440]) {
   for (const focused of [false, true]) {

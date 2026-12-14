@@ -62,7 +62,7 @@ try {
     clearConversationOpen,
     peekConversationOpen,
     queueConversationOpen,
-  } = await server.ssrLoadModule("/../drowse/webui/src/lib/conversationOpen.ts");
+  } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/conversationOpen.ts");
   const {
     forgetEntryModel,
     readEntryMemory,

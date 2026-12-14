@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { resolve } from "node:path";
+import { dashboardSource } from "../scripts/drowse-package.mjs";
 
 // The theme is Ledger's: auto (the system's look, stored nowhere), or light or dark, stepped by the
 // one theme button. theme-init.js applies a stored choice before first paint; createTheme owns it
@@ -57,7 +57,7 @@ test("the runtime follows the system when storage is unavailable", async ({ page
     const { startTheme, theme } = await import(url);
     startTheme();
     return { choice: theme.choice, mode: theme.mode };
-  }, `/@fs${resolve("../drowse/webui/src/lib/theme.ts")}?bootstrap-test`);
+  }, `/@fs${dashboardSource}/lib/theme.ts?bootstrap-test`);
   expect(mode).toEqual({ choice: "auto", mode: "light" });
   await expect(page.locator("html")).not.toHaveAttribute("data-theme", /.+/);
 });

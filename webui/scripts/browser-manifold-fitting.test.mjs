@@ -135,9 +135,9 @@ try {
     defaultTuning,
     maxDimensionValidationMessage,
     tuningMessages,
-  } = await server.ssrLoadModule("/../drowse/webui/src/drawers/manifold/shared.ts");
+  } = await server.ssrLoadModule("@stdlogits/drowse/webui/drawers/manifold/shared.ts");
   const { installRuntimeCapabilities } = await server.ssrLoadModule(
-    "/../drowse/webui/src/lib/runtime/registry.ts",
+    "@stdlogits/drowse/webui/lib/runtime/registry.ts",
   );
   assert.equal(defaultTuning().maxDim, 8);
   assert.equal(defaultTuning(null).maxDim, 8);

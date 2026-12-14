@@ -3,7 +3,8 @@ import { resolve } from "node:path";
 import type {
   HostedModelOption,
   HostedShellSnapshot,
-} from "../../drowse/webui/src/lib/shell";
+} from "@stdlogits/drowse/webui/lib/shell";
+import { dashboardSource } from "../scripts/drowse-package.mjs";
 
 const devUrl = "http://127.0.0.1:4176";
 const hostedAppModuleUrl = `/@fs/${resolve("src/hosted/ui/HostedApp.svelte")}`;
@@ -132,11 +133,11 @@ async function mountHostedApp(
   await page.route("**/main.ts*", route => route.fulfill({
     contentType: "application/javascript",
     body: `
-      import "/@fs/${resolve("../drowse/webui/src/lib/style/fonts.css")}";
-      import "/@fs/${resolve("../drowse/webui/src/lib/style/tokens.css")}";
-      import "/@fs/${resolve("../drowse/webui/src/lib/style/global.css")}";
-      import { initializeTheme } from "/@fs/${resolve("../drowse/webui/src/lib/theme.ts")}";
-      import { initializeInputModality } from "/@fs/${resolve("../drowse/webui/src/lib/inputModality.ts")}";
+      import "/@fs/${dashboardSource}/lib/style/fonts.css";
+      import "/@fs/${dashboardSource}/lib/style/tokens.css";
+      import "/@fs/${dashboardSource}/lib/style/global.css";
+      import { initializeTheme } from "/@fs/${dashboardSource}/lib/theme.ts";
+      import { initializeInputModality } from "/@fs/${dashboardSource}/lib/inputModality.ts";
       initializeTheme();
       initializeInputModality();
     `,

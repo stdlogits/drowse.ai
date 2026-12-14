@@ -2,10 +2,11 @@ import { expect, test, type Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 import { resolve } from "node:path";
 import { settle } from "./workbench-navigation";
+import { dashboardSource } from "../scripts/drowse-package.mjs";
 
 const modules = {
   home: `/@fs${resolve("src/hosted/ui/HostedHome.svelte")}`,
-  saved: `/@fs${resolve("../drowse/webui/src/lib/stores/savedConversations.svelte.ts")}`,
+  saved: `/@fs${dashboardSource}/lib/stores/savedConversations.svelte.ts`,
 };
 
 async function mountHome(page: Page) {

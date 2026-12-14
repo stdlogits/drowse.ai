@@ -5,13 +5,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { contributeLinks, guidePages, homeSummary, htmlGuidePaths, sitePages } from "./site-content.mjs";
 import { discoveryLinks, discoveryTags, guideMarkdown, hiddenPaths, markdownPath, publicationAssets, publicPaths, sitemapPaths, sitePublication } from "./site-publication.mjs";
 import { prefersMarkdown } from "./discovery-worker.mjs";
 import { agentCatalogPaths, agentResources, contentSignals } from "./agent-discovery.mjs";
 import { prerenderLanding } from "./prerender-hosted.mjs";
+import { drowseRoot } from "./drowse-package.mjs";
 
 const origin = "https://drowse.example";
 const lastmod = "2026-10-29";
@@ -370,9 +371,12 @@ test("prerender preserves the actual landing content without visible machine-res
 });
 
 test("every source link in the guides names a file at the pin or in this repository, and its heading", async () => {
-  // drowse's files resolve in the pinned submodule, this site's in its own tree; a #fragment must be
+  // drowse's files resolve in the pinned package, this site's in its own tree; a #fragment must be
   // a Markdown heading of that file as GitHub slugs it.
-  const roots = { "https://github.com/stdlogits/drowse/blob/main/": "../drowse/", "https://github.com/stdlogits/drowse.ai/blob/main/": "../" };
+  const roots = {
+    "https://github.com/stdlogits/drowse/blob/main/": pathToFileURL(`${drowseRoot}/`),
+    "https://github.com/stdlogits/drowse.ai/blob/main/": new URL("../../", import.meta.url),
+  };
   const slug = heading => heading.trim().toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, "").replace(/\s/g, "-");
   const links = [...homeSummary.links, ...guidePages.flatMap(page => page.sections.flatMap(section => section.links ?? []))];
   const hrefs = [...links.map(link => link.href), ...Object.values(contributeLinks)];
@@ -381,7 +385,7 @@ test("every source link in the guides names a file at the pin or in this reposit
     const prefix = Object.keys(roots).find(root => href.startsWith(root));
     if (!prefix) continue;
     const [path, fragment] = href.slice(prefix.length).split("#");
-    const text = await readFile(new URL(roots[prefix] + path, new URL("../", import.meta.url)), "utf8").catch(() => null);
+    const text = await readFile(new URL(path, roots[prefix]), "utf8").catch(() => null);
     assert.ok(text !== null, `${href} names a file that does not exist`);
     if (fragment) {
       const headings = [...text.matchAll(/^#{1,6}\s+(.+)$/gmu)].map(match => slug(match[1]));

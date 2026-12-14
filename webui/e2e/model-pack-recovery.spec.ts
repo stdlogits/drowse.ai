@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { resolve } from "node:path";
 import { chooseFixtureModel, devUrl, openMenuItem, waitForReply } from "./workbench-navigation";
+import { dashboardSource } from "../scripts/drowse-package.mjs";
 
 test("a stale lens pack is repaired without downloading the model or losing chats", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
@@ -38,7 +39,7 @@ test("a stale lens pack is repaired without downloading the model or losing chat
   const fitted = await page.evaluate(async url => {
     const { getRuntimeClient } = await import(url);
     return (await getRuntimeClient().sessions.get()).jlens_fitted;
-  }, `/@fs${resolve("../drowse/webui/src/lib/runtime/registry.ts")}`);
+  }, `/@fs${dashboardSource}/lib/runtime/registry.ts`);
   expect(fitted).toBe(true);
 });
 
@@ -61,7 +62,7 @@ test("missing instrument actions use the guarded Models route", async ({ page })
   await page.evaluate(async url => {
     const { genStatus } = await import(url);
     genStatus.active = true;
-  }, `/@fs${resolve("../drowse/webui/src/lib/stores.svelte.ts")}`);
+  }, `/@fs${dashboardSource}/lib/stores.svelte.ts`);
   page.once("dialog", async dialog => {
     expect(dialog.message()).toContain("Stop the current reply and open Models");
     await dialog.dismiss();
@@ -71,7 +72,7 @@ test("missing instrument actions use the guarded Models route", async ({ page })
   await page.evaluate(async url => {
     const { genStatus } = await import(url);
     genStatus.active = false;
-  }, `/@fs${resolve("../drowse/webui/src/lib/stores.svelte.ts")}`);
+  }, `/@fs${dashboardSource}/lib/stores.svelte.ts`);
   await recovery.getByRole("button", { name: "Open Models", exact: true }).click();
   // Models opens once the chat is saved; the shell's heading can show before the route changes.
   await expect(page).toHaveURL(/[?&]model=qwen3-1\.7b-fixture(&|$)/);

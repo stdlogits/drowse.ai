@@ -3,6 +3,7 @@ import { expect, test, type Locator, type Page, type TestInfo } from "@playwrigh
 import { resolve } from "node:path";
 import { composer, openMenuItem, selectRoom, sendMessage, settle, toolDialog } from "./workbench-navigation";
 import { waitForReply } from "./workbench-navigation";
+import { dashboardSource } from "../scripts/drowse-package.mjs";
 
 const devUrl = "http://127.0.0.1:4176";
 const moduleUrl = (path: string) => `/@fs${resolve(path)}`;
@@ -20,7 +21,7 @@ async function openPage(page: Page, path: string) {
 
 async function setTheme(page: Page, theme: string) {
   await page.evaluate(async ({ url, theme }) => (await import(url)).setTheme(theme), {
-    url: moduleUrl("../drowse/webui/src/lib/theme.ts"), theme,
+    url: moduleUrl(`${dashboardSource}/lib/theme.ts`), theme,
   });
 }
 

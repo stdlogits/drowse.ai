@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "fflate";
 import { createServer } from "vite";
+import { drowsePath, drowseRoot } from "./drowse-package.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const server = await createServer({
@@ -1008,7 +1009,6 @@ try {
 
   test("mirrors drowse's reserved namespaces", async () => {
     const { RESERVED_NAMESPACES } = await server.ssrLoadModule("/src/hosted/runtime/steeringExpression.ts");
-    const drowseRoot = fileURLToPath(new URL("../../drowse", import.meta.url));
     const result = spawnSync(
       process.env.PYTHON ?? "python3",
       ["-c", [
@@ -1113,9 +1113,7 @@ function manifoldFixture(options = {}) {
 
 function runPythonPackBridge(action, fixturePath, homePath, archivePath) {
   const repository = fileURLToPath(new URL("../..", import.meta.url));
-  const bridge = fileURLToPath(
-    new URL("../../drowse/tests/browser_drowse_archive_bridge.py", import.meta.url),
-  );
+  const bridge = drowsePath("tests/browser_drowse_archive_bridge.py");
   const result = spawnSync(
     process.env.PYTHON ?? "python3",
     [bridge, action, fixturePath, homePath, archivePath],

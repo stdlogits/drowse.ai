@@ -29,7 +29,7 @@ try {
     migrateLegacyStorageItem,
     removeLegacyStorageItem,
     drowseStorageRoot,
-  } = await server.ssrLoadModule("/../drowse/webui/src/lib/brandMigration.ts");
+  } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/brandMigration.ts");
 
   const values = new Map([["saklas.hosted.theme", "dark"]]);
   const storage = {

@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { createServer } from "vite";
 import { readFile } from "node:fs/promises";
 import { parse } from "svelte/compiler";
+import { drowsePath } from "./drowse-package.mjs";
 
 const server = await createServer({
   appType: "custom", logLevel: "silent",
   server: { middlewareMode: true, watch: null },
 });
 try {
-  const { completionAnchor } = await server.ssrLoadModule("/../drowse/webui/src/lib/completionSelection.ts");
+  const { completionAnchor } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/completionSelection.ts");
   const turns = [{ nodeId: "prompt", text: "Once " }, { nodeId: "reply", text: "upon a moon." }];
   assert.deepEqual(completionAnchor([], "root", 0), { parentNodeId: "root" });
   assert.deepEqual(completionAnchor(turns, "root", 0), { parentNodeId: "root" });
@@ -19,7 +20,7 @@ try {
   assert.deepEqual(completionAnchor([{ nodeId: "unicode", text: "A 🌙 moon" }], "root", 4), { parentNodeId: "root", branch: { nodeId: "unicode", text: "A 🌙" } });
   assert.throws(() => completionAnchor([{ text: "draft" }], "root", 1), /not saved/);
   const { render } = await server.ssrLoadModule("svelte/server");
-  const { completionTokenViews, projectEditedTokens } = await server.ssrLoadModule("/../drowse/webui/src/lib/rawTokenInspection.ts");
+  const { completionTokenViews, projectEditedTokens } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/rawTokenInspection.ts");
   const capturedTokens = ["I ", "love ", "marmots", "."].map((text, tokenId) => ({ text, tokenId, logprob: -tokenId - 0.1 }));
   const originalViews = completionTokenViews([
     { role: "user", generated: false, text: "Prompt: ", nodeId: "prompt" },
@@ -54,7 +55,7 @@ try {
   }
   const emojiViews = projectEditedTokens([], "😀");
   assert.equal(projectEditedTokens(emojiViews, "😁")[0].text, "😁");
-  const { tokenProbabilityRows } = await server.ssrLoadModule("/../drowse/webui/src/lib/tokenProbabilities.ts");
+  const { tokenProbabilityRows } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/tokenProbabilities.ts");
   const candidateRows = tokenProbabilityRows({ text: " mean", tokenId: 6, logprob: Math.log(0.001), topAlts: [
     { id: 1, text: " love", logprob: Math.log(0.451) },
     { id: 2, text: " wear", logprob: Math.log(0.047) },
@@ -64,19 +65,19 @@ try {
   assert.equal(tokenProbabilityRows({ text: " mean", tokenId: 6, logprob: -1, topAlts: [{ id: 6, text: " mean", logprob: -1 }] }).length, 1);
   assert.deepEqual(tokenProbabilityRows({ text: "unknown" }), []);
   console.log("Token inspection: draft provenance, unchanged scores, changed-context labels, Unicode, and chosen-token probabilities passed");
-  const { default: BaseModelTag } = await server.ssrLoadModule("/../drowse/webui/src/lib/ui/BaseModelTag.svelte");
+  const { default: BaseModelTag } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/ui/BaseModelTag.svelte");
   assert.match(render(BaseModelTag, { props: { plain: true } }).body, /class="[^"]*plain/);
   assert.doesNotMatch(render(BaseModelTag).body, /class="[^"]*plain/);
-  const tagSource = await readFile(new URL("../../drowse/webui/src/lib/ui/BaseModelTag.svelte", import.meta.url), "utf8");
+  const tagSource = await readFile(drowsePath("webui/src/lib/ui/BaseModelTag.svelte"), "utf8");
   assert.match(tagSource, /\.base-tag\.plain\s*\{[^}]*padding: 0;[^}]*background: none;/);
   const pickerSource = await readFile(new URL("../src/hosted/ui/HostedApp.svelte", import.meta.url), "utf8");
   assert.match(pickerSource, /<strong><span id=\{`model-name-\$\{model.id\}`\}>\{model.name\}<\/span>\{#if model.modelType === "base"\}<BaseModelTag plain \/>/);
   assert.match(pickerSource, /aria-labelledby=\{`model-name-\$\{model.id\}`\}/,
     "model cards are named by the model name alone; tier, size, and fit are descriptions");
   assert.match(pickerSource, /modelsBySize\(snapshot.models.filter\(\(model\) => model.modelType === "base"\)\)/);
-  const { installRuntimeClient } = await server.ssrLoadModule("/../drowse/webui/src/lib/runtime/registry.ts");
+  const { installRuntimeClient } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/runtime/registry.ts");
   installRuntimeClient({ mode: "browser" });
-  const { default: TokenLogitsPopover } = await server.ssrLoadModule("/../drowse/webui/src/lib/ui/TokenLogitsPopover.svelte");
+  const { default: TokenLogitsPopover } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/ui/TokenLogitsPopover.svelte");
   const probabilityTable = render(TokenLogitsPopover, { props: {
     token: { text: " mean", tokenId: 6, logprob: Math.log(0.001), topAlts: [
       { id: 1, text: " love", logprob: Math.log(0.451) },
@@ -93,9 +94,9 @@ try {
   assert.match(probabilityTable, /Recorded before your edit/);
   assert.match(probabilityTable, /not raw logits/);
   assert.match(probabilityTable, /this token/);
-  const { sessionState } = await server.ssrLoadModule("/../drowse/webui/src/lib/stores/session.svelte.ts");
+  const { sessionState } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/stores/session.svelte.ts");
   const { genUiMode, effectiveRawMode, loadGenUiMode, setGenUiMode } =
-    await server.ssrLoadModule("/../drowse/webui/src/lib/stores/chat.svelte.ts");
+    await server.ssrLoadModule("@stdlogits/drowse/webui/lib/stores/chat.svelte.ts");
   sessionState.info = { model_id: "fixture/base", is_base_model: true, config: {} };
   genUiMode.mode = "chat";
   assert.equal(effectiveRawMode(), true, "stale chat state cannot override a base model");
@@ -110,9 +111,9 @@ try {
   assert.equal(effectiveRawMode(), true, "instruct models retain optional raw mode");
   console.log("Base mode enforcement and instruct-mode compatibility passed");
 
-  const { chatLog, genStatus } = await server.ssrLoadModule("/../drowse/webui/src/lib/stores/chat.svelte.ts");
-  const { default: RawBuffer } = await server.ssrLoadModule("/../drowse/webui/src/panels/RawBuffer.svelte");
-  const { default: StatusFooter } = await server.ssrLoadModule("/../drowse/webui/src/panels/StatusFooter.svelte");
+  const { chatLog, genStatus } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/stores/chat.svelte.ts");
+  const { default: RawBuffer } = await server.ssrLoadModule("@stdlogits/drowse/webui/panels/RawBuffer.svelte");
+  const { default: StatusFooter } = await server.ssrLoadModule("@stdlogits/drowse/webui/panels/StatusFooter.svelte");
   sessionState.info = { model_id: "fixture/base", is_base_model: true, config: {} };
   chatLog.turns = [{ role: "assistant", text: "I love marmots because", generated: true,
     tokens: [{ text: "I", logprob: -0.2 }] }];
@@ -133,7 +134,7 @@ try {
   const plain = html => textContent(parse(html, { modern: true }).fragment).replace(/\s+/g, " ").trim();
   const stopped = plain(render(StatusFooter).body);
   assert.match(render(StatusFooter).body, /morph-source/, "current text exists independently of animation");
-  const statusSource = await readFile(new URL("../../drowse/webui/src/panels/StatusFooter.svelte", import.meta.url), "utf8");
+  const statusSource = await readFile(drowsePath("webui/src/panels/StatusFooter.svelte"), "utf8");
   assert.match(statusSource, /MorphText/, "status slots share the accessible motion renderer");
   genStatus.tokensSoFar = 24;
   genStatus.tokPerSec = 7.34;
@@ -158,10 +159,10 @@ try {
   assert.doesNotMatch(render(RawBuffer).body, /Edit saved/, "zero-token model output is not an authored save");
   console.log("Base completion rendering: streaming lock, inspection guard, visible label, finish reasons, and save status passed");
 
-  const { highlightState } = await server.ssrLoadModule("/../drowse/webui/src/lib/stores/probes.svelte.ts");
-  const { tokenRowToScore } = await server.ssrLoadModule("/../drowse/webui/src/lib/stores/loom.svelte.ts");
-  const { highlightStyleString } = await server.ssrLoadModule("/../drowse/webui/src/lib/highlight.ts");
-  const { SURPRISE_TARGET, ENTROPY_TARGET } = await server.ssrLoadModule("/../drowse/webui/src/lib/tokens.ts");
+  const { highlightState } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/stores/probes.svelte.ts");
+  const { tokenRowToScore } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/stores/loom.svelte.ts");
+  const { highlightStyleString } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/highlight.ts");
+  const { SURPRISE_TARGET, ENTROPY_TARGET } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/tokens.ts");
   const measured = [
     { text: " likely", logprob: -0.1, sampler_entropy: 0.2 },
     { text: " unusual", logprob: -3, sampler_entropy: 1.4 },
@@ -222,7 +223,7 @@ try {
   assert.doesNotMatch(render(RawBuffer).body, /class="color-mirror |class="color-notice /, "No color removes the mirror and notices");
   highlightState.compareTarget = null;
   highlightState.smoothBlend = false;
-  const { default: Chat } = await server.ssrLoadModule("/../drowse/webui/src/panels/Chat.svelte");
+  const { default: Chat } = await server.ssrLoadModule("@stdlogits/drowse/webui/panels/Chat.svelte");
   assert.doesNotMatch(render(Chat, { props: { headersVisible: false } }).body, /aria-label="Active model"/);
   sessionState.info = { model_id: "fixture/instruct", is_base_model: false, config: {} };
   setGenUiMode("chat");

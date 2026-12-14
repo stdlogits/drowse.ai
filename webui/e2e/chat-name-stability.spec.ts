@@ -1,11 +1,12 @@
 import { expect, test, type Page } from "@playwright/test";
 import { resolve } from "node:path";
 import { waitForReply } from "./workbench-navigation";
+import { dashboardSource } from "../scripts/drowse-package.mjs";
 
 const modules = {
-  stores: `/@fs${resolve("../drowse/webui/src/lib/stores.svelte.ts")}`,
-  saved: `/@fs${resolve("../drowse/webui/src/lib/stores/savedConversations.svelte.ts")}`,
-  workspace: `/@fs${resolve("../drowse/webui/src/lib/conversationWorkspace.ts")}`,
+  stores: `/@fs${dashboardSource}/lib/stores.svelte.ts`,
+  saved: `/@fs${dashboardSource}/lib/stores/savedConversations.svelte.ts`,
+  workspace: `/@fs${dashboardSource}/lib/conversationWorkspace.ts`,
   home: `/@fs${resolve("src/hosted/ui/HostedHome.svelte")}`,
 };
 async function seed(page: Page) {

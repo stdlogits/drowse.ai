@@ -4,12 +4,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
+import { drowsePath } from "./drowse-package.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const fixture = async (name) => JSON.parse(await readFile(
-  new URL(`../../drowse/tests/fixtures/${name}`, import.meta.url),
-  "utf8",
-));
+const fixture = async (name) => JSON.parse(await readFile(drowsePath("tests/fixtures", name), "utf8"));
 const server = await createServer({
   root,
   configFile: false,
@@ -244,7 +242,7 @@ try {
   // astral character inside a clause no longer shifts later columns, a lone surrogate never shows
   // in a message, NEL and the information separators are spaces and U+FEFF is not. Each input is
   // stripped as the validate route strips it. The outcomes are drowse 6.0's own
-  // (`_Parser(_lex(text.strip())).parse()` on the pinned submodule, run from the venv).
+  // (`_Parser(_lex(text.strip())).parse()` on the pinned drowse, run from the venv).
   const { pythonStrip } = grammar;
   for (const [input, expected] of [
     ["0.5 calm{\ud83d\ude00} $", {"error": "unexpected character '$' (col 12)"}],

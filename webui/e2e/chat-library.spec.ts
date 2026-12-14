@@ -6,6 +6,7 @@ import {
   chooseFixtureModel, composer, devUrl, inspector, openFixtureWorkbench, openMenuItem, returnToChats,
   selectRoom, sendMessage, settle, sourceUrl, storesUrl, toolDialog, waitForReply,
 } from "./workbench-navigation";
+import { dashboardSource } from "../scripts/drowse-package.mjs";
 
 // Saved chats through the hosted shell and the 6.0 workbench: backups, import, Your chats,
 // Download chat, and the model's settings (reset, version).
@@ -49,7 +50,7 @@ test("chat backups download, import separately, and reopen the entire Loom", asy
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(page.locator('.chat[aria-label="Chat"]')).toContainText("This is a deterministic local Drowse runtime fixture.");
   await waitForReply(page);
-  const libraryUrl = `/@fs${resolve("../drowse/webui/src/lib/stores/savedConversations.svelte.ts")}`;
+  const libraryUrl = `/@fs${dashboardSource}/lib/stores/savedConversations.svelte.ts`;
   const original = await page.evaluate(async ({ libraryUrl, workspaceUrl }) => {
     const { conversationLibrary, flushConversationAutosave } = await import(libraryUrl);
     await flushConversationAutosave();
@@ -62,7 +63,7 @@ test("chat backups download, import separately, and reopen the entire Loom", asy
     snapshot.tree.children_of[branch.parent_id].push(branch.id);
     snapshot.tree.children_of[branch.id] = [];
     return conversationLibrary.create({ name: "Backup experiment", avatarSeed: "backup-avatar", snapshot });
-  }, { libraryUrl, workspaceUrl: `/@fs${resolve("../drowse/webui/src/lib/conversationWorkspace.ts")}` });
+  }, { libraryUrl, workspaceUrl: `/@fs${dashboardSource}/lib/conversationWorkspace.ts` });
   await page.goto(`${devUrl}/app?fixture=1`);
   const source = page.locator(`[data-saved-conversation="${original.id}"]`);
   await expect(source).toBeVisible();
@@ -259,7 +260,7 @@ test.describe("saved chat card interactions", () => {
         snapshot: { phase: "supported", models: [{ id: modelId, modelId, name: "Qwen3 1.7B", setupComplete: true, fit: "recommended" }], download: { available: true, phase: "idle", reason: "Ready" }, runtime: { available: true }, storage: { persisted: true } },
         onChooseModels() {},
       } });
-    }, { home: `/@fs${resolve("src/hosted/ui/HostedHome.svelte")}`, saved: `/@fs${resolve("../drowse/webui/src/lib/stores/savedConversations.svelte.ts")}`, stores: `/@fs${resolve("../drowse/webui/src/lib/stores.svelte.ts")}`, workspace: `/@fs${resolve("../drowse/webui/src/lib/conversationWorkspace.ts")}` });
+    }, { home: `/@fs${resolve("src/hosted/ui/HostedHome.svelte")}`, saved: `/@fs${dashboardSource}/lib/stores/savedConversations.svelte.ts`, stores: `/@fs${dashboardSource}/lib/stores.svelte.ts`, workspace: `/@fs${dashboardSource}/lib/conversationWorkspace.ts` });
     await workbench(page);
     await page.getByRole("textbox", { name: /^Compose as / }).fill("Hello, I love marmots!");
     await page.getByRole("button", { name: /^(Send|Generate reply)$/ }).click();
@@ -324,7 +325,7 @@ test.describe("saved chat card interactions", () => {
     const imported = await page.evaluate(async ({ url, id }) => {
       const { conversations } = await (await import(url)).conversationLibrary.list();
       return conversations.find((record: any) => record.name === "Marmot research (copy)" && record.id !== id);
-    }, { url: `/@fs${resolve("../drowse/webui/src/lib/stores/savedConversations.svelte.ts")}`, id: backup.conversation.id });
+    }, { url: `/@fs${dashboardSource}/lib/stores/savedConversations.svelte.ts`, id: backup.conversation.id });
     expectCopiedConversation(imported, backup.conversation);
   });
 });

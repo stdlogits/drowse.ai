@@ -6,12 +6,13 @@ import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import { themeInitScript } from "./site-publication.mjs";
 import { themeColors } from "./site-metadata.mjs";
+import { drowsePath } from "./drowse-package.mjs";
 
 const [hosted, ledger, index, theme, tokens] = await Promise.all([
   readFile("public-hosted/theme-init.js", "utf8"),
   readFile("../node_modules/@stdlogits/ledger/src/theme-preflight.js", "utf8"),
   readFile("hosted/index.html", "utf8"),
-  readFile("../drowse/webui/src/lib/theme.ts", "utf8"),
+  readFile(drowsePath("webui/src/lib/theme.ts"), "utf8"),
   readFile("../node_modules/@stdlogits/ledger/src/styles/tokens.css", "utf8"),
 ]);
 

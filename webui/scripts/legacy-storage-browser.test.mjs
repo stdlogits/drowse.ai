@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { createServer } from "vite";
+import { dashboardSource } from "./drowse-package.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-// Shared dashboard modules sit in the drowse submodule, outside this root; the page imports them by file path.
-const dashboard = `/@fs${fileURLToPath(new URL("../../drowse/webui/src", import.meta.url))}`;
+// Shared dashboard modules sit in the drowse package, outside this root; the page imports them by file path.
+const dashboard = `/@fs${dashboardSource}`;
 const server = await createServer({
   root, configFile: false, appType: "custom", logLevel: "error",
   optimizeDeps: { noDiscovery: true },

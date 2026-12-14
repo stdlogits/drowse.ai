@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
 import { inspectToken, openLayoutWorkbench, sendMessage, sourceUrl } from "./workbench-navigation";
+import { dashboardSource } from "../scripts/drowse-package.mjs";
 
 // SAE feature labels in the Token view's Features: published Gemma Scope labels come from the
 // bundled index (no request leaves the device, and they stay once offline); labels for any other
@@ -58,7 +58,7 @@ async function open(page: Page) {
 
 for (const [size, layer] of [["270m", 12], ["1b", 13], ["4b", 17]] as const) {
   test(`published SAE labels for Gemma ${size} come from the bundled index and stay offline`, async ({ page }) => {
-    const index = JSON.parse(await readFile(resolve(`../drowse/webui/src/lib/data/sae-descriptions/gemma-3-${size}-it.json`), "utf8"));
+    const index = JSON.parse(await readFile(`${dashboardSource}/lib/data/sae-descriptions/gemma-3-${size}-it.json`, "utf8"));
     const label = (id: number): string => index.explanations[String(id)][0];
     const external: string[] = [];
     await page.route("https://www.neuronpedia.org/**", async route => {

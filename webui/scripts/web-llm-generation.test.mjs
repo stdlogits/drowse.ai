@@ -13,7 +13,7 @@ const server = await createServer({
 });
 
 try {
-  const { normalizeSteeringPositions } = await server.ssrLoadModule("/../drowse/webui/src/lib/runtime/steeringPositions.ts");
+  const { normalizeSteeringPositions } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/runtime/steeringPositions.ts");
   let positionSeed = 739391;
   const nextPositionRandom = () => (positionSeed = (Math.imul(positionSeed, 1664525) + 1013904223) >>> 0);
   for (let trial = 0; trial < 256; trial++) {
@@ -85,7 +85,7 @@ try {
     tokenAlternativeDefault,
     tokenAlternativeLimit,
   } = await server.ssrLoadModule(
-    "/../drowse/webui/src/lib/runtime/samplingCapabilities.ts",
+    "@stdlogits/drowse/webui/lib/runtime/samplingCapabilities.ts",
   );
   const {
     STANDARD_STRUCTURED_HOOK_PROFILE_V5,

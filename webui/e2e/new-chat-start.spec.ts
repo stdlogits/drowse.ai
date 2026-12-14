@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { resolve } from "node:path";
+import { dashboardSource } from "../scripts/drowse-package.mjs";
 
 async function chats(page: Page) {
   await page.emulateMedia({ reducedMotion: "reduce" });
@@ -118,7 +119,7 @@ test("a fresh same-model chat discards the previous tree, status, and hidden gen
     Object.assign(samplingState, { stop_sequences: "Hello", seed: 42, assistant_role: "wrongrole" });
     steerRack.readOnlyRecipe = "0.5 jlens/fake";
     Object.assign(genStatus, { startedAt: 1, tokensSoFar: 17, finishReason: "stop" });
-  }, `/@fs${resolve("../drowse/webui/src")}`);
+  }, `/@fs${dashboardSource}`);
   await page.getByRole("button", { name: "Start new chat", exact: true }).click();
   await page.evaluate(() => (window as any).chatStart.finish());
   await expect(page.getByRole("textbox", { name: /^Compose as / })).toBeEnabled();
@@ -133,7 +134,7 @@ test("a fresh same-model chat discards the previous tree, status, and hidden gen
     return { stop: samplingState.stop_sequences, seed: samplingState.seed,
       role: samplingState.assistant_role, defaultRole: sessionState.info.default_assistant_role ?? "assistant",
       steering: steerRack.readOnlyRecipe, defaultSteering: sessionState.info.default_steering };
-  }, `/@fs${resolve("../drowse/webui/src")}`);
+  }, `/@fs${dashboardSource}`);
   expect(fresh.stop).toBe("");
   expect(fresh.seed).toBeNull();
   expect(fresh.role).toBe(fresh.defaultRole);

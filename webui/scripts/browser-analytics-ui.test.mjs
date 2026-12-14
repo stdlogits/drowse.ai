@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
+import { drowsePath } from "./drowse-package.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const server = await createServer({
@@ -27,7 +28,7 @@ const geometry = (name, { affine = true, dim = 1 } = {}) => ({
 });
 
 try {
-  const { savedProbeSummary } = await server.ssrLoadModule("/../drowse/webui/src/lib/probeHistory.ts");
+  const { savedProbeSummary } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/probeHistory.ts");
   const curve = geometry("curve", { affine: false, dim: 2 });
   assert.deepEqual(savedProbeSummary(curve, { curve: 2.5 }), {
     value: null, coordinates: [2.5], fraction: null,
@@ -45,16 +46,16 @@ try {
     value: null, coordinates: [], fraction: null,
   });
   const compareSource = readFileSync(
-    new URL("../../drowse/webui/src/drawers/CompareDrawer.svelte", import.meta.url),
+    drowsePath("webui/src/drawers/CompareDrawer.svelte"),
     "utf8",
   );
   const correlationSource = readFileSync(
-    new URL("../../drowse/webui/src/drawers/CorrelationDrawer.svelte", import.meta.url),
+    drowsePath("webui/src/drawers/CorrelationDrawer.svelte"),
     "utf8",
   );
   // The trail text lives with the fitted-geometry plot (the probe inspector's and the Probes room's).
   const geometryPlotSource = readFileSync(
-    new URL("../../drowse/webui/src/panels/manifold/ProbeGeometryPlot.svelte", import.meta.url),
+    drowsePath("webui/src/panels/manifold/ProbeGeometryPlot.svelte"),
     "utf8",
   );
   assert.match(compareSource, /comparisonProfileNames/);
@@ -71,13 +72,13 @@ try {
   const {
     comparisonProfileNames,
     omittedAnalyticsProbes,
-  } = await server.ssrLoadModule("/../drowse/webui/src/lib/profileAnalytics.ts");
+  } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/profileAnalytics.ts");
   const {
     manifoldSelectorOptions,
     manifoldUsage,
     manifoldUsageMessage,
     selectorReferencesManifold,
-  } = await server.ssrLoadModule("/../drowse/webui/src/lib/manifolds/selectors.ts");
+  } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/manifolds/selectors.ts");
   const { instrumentPackDependencies } = await server.ssrLoadModule(
     "/src/lib/runtime/instrumentPackSafety.ts",
   );
@@ -290,20 +291,20 @@ try {
     },
   };
   const { installRuntimeClient } = await server.ssrLoadModule(
-    "/../drowse/webui/src/lib/runtime/registry.ts",
+    "@stdlogits/drowse/webui/lib/runtime/registry.ts",
   );
   installRuntimeClient(runtime);
   const steering = await server.ssrLoadModule(
-    "/../drowse/webui/src/lib/stores/steering.svelte.ts",
+    "@stdlogits/drowse/webui/lib/stores/steering.svelte.ts",
   );
   const probes = await server.ssrLoadModule(
-    "/../drowse/webui/src/lib/stores/probes.svelte.ts",
+    "@stdlogits/drowse/webui/lib/stores/probes.svelte.ts",
   );
   const instruments = await server.ssrLoadModule(
-    "/../drowse/webui/src/lib/stores/instruments.svelte.ts",
+    "@stdlogits/drowse/webui/lib/stores/instruments.svelte.ts",
   );
   const session = await server.ssrLoadModule(
-    "/../drowse/webui/src/lib/stores/session.svelte.ts",
+    "@stdlogits/drowse/webui/lib/stores/session.svelte.ts",
   );
 
   for (let id = 0; id < instruments.MAX_SAE_HISTORY_FEATURES + 8; id += 1) {
@@ -438,7 +439,7 @@ try {
     cachedTokenReadout,
     invalidateTokenReadoutCache,
   } = await server.ssrLoadModule(
-    "/../drowse/webui/src/lib/runtime/tokenReadoutCache.ts",
+    "@stdlogits/drowse/webui/lib/runtime/tokenReadoutCache.ts",
   );
   const first = cachedTokenReadout("lens", "node-b", 4, {
     topK: 8,

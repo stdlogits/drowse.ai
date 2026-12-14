@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { CURRENT_CATALOG_URLS } from "./hosted-catalog-location.mjs";
-import { verifiedSaeDescriptionSource, parseSaeDescription, loadSaeDescription } from "../../drowse/webui/src/lib/saeDescriptions.ts";
+import { fileURLToPath } from "node:url";
+import { createServer } from "vite";
+
+// Node strips no types under node_modules, so the shared module loads through Vite.
+const server = await createServer({
+  root: fileURLToPath(new URL("..", import.meta.url)),
+  configFile: false,
+  optimizeDeps: { noDiscovery: true, include: [] },
+  appType: "custom",
+  logLevel: "silent",
+  server: { middlewareMode: true, watch: null },
+});
+const { verifiedSaeDescriptionSource, parseSaeDescription, loadSaeDescription } =
+  await server.ssrLoadModule("@stdlogits/drowse/webui/lib/saeDescriptions.ts");
 
 const headers = await readFile(new URL("../public-hosted/_headers", import.meta.url), "utf8");
 assert.match(headers, /connect-src[^;]*https:\/\/www\.neuronpedia\.org(?:\s|;)/);
@@ -110,3 +123,4 @@ if (process.argv.includes("--live-catalog")) {
     }
   }
 }
+await server.close();

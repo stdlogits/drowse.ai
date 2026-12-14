@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { resolve } from "node:path";
+import { dashboardSource } from "../scripts/drowse-package.mjs";
 
 const devUrl = "http://127.0.0.1:4176";
 
@@ -64,7 +65,7 @@ test("the theme button closes the header on its inline end in both directions", 
       await page.evaluate(async ({ direction, theme, themeUrl }) => {
         document.documentElement.dir = direction;
         (await import(themeUrl)).setTheme(theme);
-      }, { direction, theme, themeUrl: `/@fs${resolve("../drowse/webui/src/lib/theme.ts")}` });
+      }, { direction, theme, themeUrl: `/@fs${dashboardSource}/lib/theme.ts` });
       for (const width of [320, 390, 480, 760, 1440]) {
         await page.setViewportSize({ width, height: 900 });
         await expect.poll(() => header.evaluate(element => {

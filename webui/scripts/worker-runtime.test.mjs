@@ -9,6 +9,7 @@ import {
   catalogRuntimeLockModels,
   fixtureLibraryContract,
 } from "./catalog-fixture.mjs";
+import { drowsePath } from "./drowse-package.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const server = await createServer({
@@ -79,10 +80,10 @@ class FakeTransportWorker {
 }
 
 try {
-  const contracts = await server.ssrLoadModule("/../drowse/webui/src/lib/runtime/contracts.ts");
-  const { ApiError } = await server.ssrLoadModule("/../drowse/webui/src/lib/runtime/errors.ts");
+  const contracts = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/runtime/contracts.ts");
+  const { ApiError } = await server.ssrLoadModule("@stdlogits/drowse/webui/lib/runtime/errors.ts");
   const { isFittingCancellation } = await server.ssrLoadModule(
-    "/../drowse/webui/src/lib/runtime/fittingCancellation.ts",
+    "@stdlogits/drowse/webui/lib/runtime/fittingCancellation.ts",
   );
   const catalogModule = await server.ssrLoadModule("/src/lib/runtime/catalog.ts");
   const workerModule = await server.ssrLoadModule("/src/hosted/runtime/worker.ts");
@@ -163,8 +164,8 @@ try {
 
   test("hosted authoring forms expose one typed fitting cancel action without changing HTTP mode", async () => {
     const [templated, templateLab] = await Promise.all([
-      readFile("../drowse/webui/src/drawers/manifold/TemplatedForm.svelte", "utf8"),
-      readFile("../drowse/webui/src/drawers/TemplateLabDrawer.svelte", "utf8"),
+      readFile(drowsePath("webui/src/drawers/manifold/TemplatedForm.svelte"), "utf8"),
+      readFile(drowsePath("webui/src/drawers/TemplateLabDrawer.svelte"), "utf8"),
     ]);
     for (const source of [templated, templateLab]) {
       assert.match(source, /getHostedController\(\)/);

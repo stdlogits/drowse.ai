@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import puppeteer from "puppeteer";
+import { dashboardSource as source } from "./drowse-package.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, "");
 const server = await createServer({ configFile: `${root}/vite.hosted.config.ts`, logLevel: "error", server: { watch: null, host: "127.0.0.1", port: 0 } });
@@ -13,8 +14,8 @@ const errors = [];
 page.on("pageerror", error => errors.push(error.message));
 const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
 async function invoke(name, input = {}) {
-  return page.evaluate(async ({ root, name, input }) => {
-    const base = `/@fs${root}/../drowse/webui/src/lib/`;
+  return page.evaluate(async ({ source, name, input }) => {
+    const base = `/@fs${source}/lib/`;
     const { createWorkspaceTools, assertWorkspaceIdle } = await import(`${base}webmcp/workspaceTools.ts`);
     const { validateInput } = await import(`${base}webmcp/validation.ts`);
     const { getRuntimeClient } = await import(`${base}runtime/registry.ts`);
@@ -22,16 +23,16 @@ async function invoke(name, input = {}) {
     validateInput(tool.inputSchema, input);
     const value = await tool.execute(input, { runtime: getRuntimeClient(), jobs: { list: () => [] }, signal: new AbortController().signal, assertWorkspaceIdle });
     return JSON.parse(JSON.stringify(value));
-  }, { root, name, input });
+  }, { source, name, input });
 }
 async function mounted(form) {
-  await page.waitForFunction(async ({ root, form }) => !!(await import(`/@fs${root}/../drowse/webui/src/lib/workspaceController.ts`)).getInterfaceController(form), {}, { root, form });
+  await page.waitForFunction(async ({ source, form }) => !!(await import(`/@fs${source}/lib/workspaceController.ts`)).getInterfaceController(form), {}, { source, form });
 }
 try {
   await page.goto(`${origin}/app?layoutFixture=instruments`);
   await page.waitForSelector(".shell");
-  await page.evaluate(async root => {
-    const registry = await import(`/@fs${root}/../drowse/webui/src/lib/runtime/registry.ts`);
+  await page.evaluate(async source => {
+    const registry = await import(`/@fs${source}/lib/runtime/registry.ts`);
     const capabilities = registry.getRuntimeCapabilities();
     for (const operation of ["fitting", "manifold_artifacts"]) capabilities.operations[operation] = { available: true, reasons: [] };
     const runtime = registry.getRuntimeClient();
@@ -40,7 +41,7 @@ try {
     runtime.templates.get = async () => template;
     runtime.profiles.list = async () => ({ profiles: [{ name: "fixture/a" }, { name: "fixture/b" }] });
     runtime.manifolds.list = async () => ({ manifolds: ["a", "b"].map(name => ({ namespace: "fixture", name, fit_mode: "pca", is_discover: true, fitted_for_session: true, node_count: 2, intrinsic_dim: 1, node_labels: ["left", "right"] })) });
-  }, root);
+  }, source);
   await invoke("drowse_navigate", { drawer: "manifold_builder", params: { mode: "discover" } });
   await mounted("manifold_discover");
   await invoke("drowse_edit_form", { form: "manifold_builder", fields: { name: "pirate trial", description: "A human-reviewed draft" } });
@@ -59,17 +60,17 @@ try {
   assert.equal((await invoke("drowse_read_form", { form: "manifold_discover" })).forms.manifold_discover.values.concepts_text, "pirate, assistant", "hidden visited drafts survive tab switches");
   await invoke("drowse_edit_form", { form: "manifold_builder", fields: { mode: "templated" } });
   await mounted("manifold_templated");
-  await page.waitForFunction(async root => (await import(`/@fs${root}/../drowse/webui/src/lib/workspaceController.ts`)).getInterfaceController("manifold_templated")?.read().available_templates.length > 0, {}, root);
+  await page.waitForFunction(async source => (await import(`/@fs${source}/lib/workspaceController.ts`)).getInterfaceController("manifold_templated")?.read().available_templates.length > 0, {}, source);
   await invoke("drowse_edit_form", { form: "manifold_templated", fields: { selected_key: "local/directions", max_dim: 2, also_fit: false } });
   assert.equal((await invoke("drowse_read_form", { form: "manifold_templated" })).forms.manifold_templated.values.selected_key, "local/directions");
   await invoke("drowse_navigate", { drawer: "manifold_merge" });
   await mounted("manifold_merge");
-  await page.waitForFunction(async root => (await import(`/@fs${root}/../drowse/webui/src/lib/workspaceController.ts`)).getInterfaceController("manifold_merge")?.read().available_sources.length === 2, {}, root);
+  await page.waitForFunction(async source => (await import(`/@fs${source}/lib/workspaceController.ts`)).getInterfaceController("manifold_merge")?.read().available_sources.length === 2, {}, source);
   const merge = await invoke("drowse_edit_form", { form: "manifold_merge", fields: { sources: ["fixture/a", "fixture/b"], target_name: "merged", fit_mode: "pca" } });
   assert.equal(merge.can_submit, true);
   await invoke("drowse_navigate", { drawer: "compare" });
   await mounted("profile_compare");
-  await page.waitForFunction(async root => (await import(`/@fs${root}/../drowse/webui/src/lib/workspaceController.ts`)).getInterfaceController("profile_compare")?.read().available_profiles.length >= 2, {}, root);
+  await page.waitForFunction(async source => (await import(`/@fs${source}/lib/workspaceController.ts`)).getInterfaceController("profile_compare")?.read().available_profiles.length >= 2, {}, source);
   const compare = await invoke("drowse_set_analysis_view", { target: "profile_compare", fields: { profile_a: "fixture/b", profile_b: "fixture/a" } });
   assert.equal(compare.values.profile_a, "fixture/b");
   await invoke("drowse_navigate", { drawer: "template_lab", params: { tab: "build" } });
@@ -86,14 +87,14 @@ try {
   const before = (await invoke("drowse_read_workspace")).revision;
   await page.$eval(".dw-compose textarea", input => { input.value += " human edit"; input.dispatchEvent(new Event("input", { bubbles: true })); });
   assert.notEqual((await invoke("drowse_read_workspace")).revision, before, "human composer typing changes revision");
-  await page.evaluate(async root => {
-    const { applyTreeSnapshot, loomTree } = await import(`/@fs${root}/../drowse/webui/src/lib/stores.svelte.ts`);
+  await page.evaluate(async source => {
+    const { applyTreeSnapshot, loomTree } = await import(`/@fs${source}/lib/stores.svelte.ts`);
     // 6.0's loom shape: a generated node carries its recipe and token rows; an authored one (null
     // recipe) carries rows only where its prompt capture places them, so these carry none.
     const recipe = { steering: null, sampling: null, thinking: null, seed: null, probes: [], probe_hashes: {} };
     const make = (id, parent_id, text, role = "assistant") => ({ id, parent_id, text, role, role_label: null, recipe: role === "assistant" ? recipe : null, finish_reason: role === "assistant" ? "stop" : null, aggregate_measurements: null, prompt_capture: null, thinking_tokens: [], tokens: role === "assistant" ? (text.match(/\S+\s*/g) ?? []).map((text, raw_index) => ({ text, raw_index, token_id: raw_index + 1, logprob: -0.2 })) : [] });
     applyTreeSnapshot({ tree_format: 2, drowse_version: "test", session_id: loomTree.session_id, model_id: loomTree.modelId, root_id: "root", active_node_id: "a", rev: loomTree.rev + 100, nodes: [make("root", null, "", "system"), make("prompt", "root", "Reply", "user"), make("a", "prompt", "Ahoy pirate friend"), make("b", "prompt", "Hello friend")], children_of: { root: ["prompt"], prompt: ["a", "b"], a: [], b: [] }, cast: {} });
-  }, root);
+  }, source);
   await invoke("drowse_navigate", { drawer: null, loom_view: "map" });
   await page.waitForSelector(".loom-viewport");
   const filtered = await invoke("drowse_set_loom_view", { filter: { expression: "pirate", mode: "text" }, sort: "confidence", selected_node_ids: ["a", "b"], pin_node_id: "b" });
@@ -126,11 +127,11 @@ try {
     assert.equal(recorded.values.apply_recipe[family], true);
   }
   await assert.rejects(invoke("drowse_set_token_inspector", { branch: "shadow" }), /no shadow/);
-  await page.evaluate(async root => {
-    const { chatLog } = await import(`/@fs${root}/../drowse/webui/src/lib/stores/chat.svelte.ts`);
+  await page.evaluate(async source => {
+    const { chatLog } = await import(`/@fs${source}/lib/stores/chat.svelte.ts`);
     const primary = chatLog.turns[1];
     primary.abPair = { ...primary, nodeId: "b", tokens: primary.tokens.map(token => ({ ...token, text: "shadow" })) };
-  }, root);
+  }, source);
   const shadow = await invoke("drowse_set_token_inspector", { branch: "shadow", cursor: { turnIdx: 1, seg: "response", tokenIdx: 0 } });
   assert.equal(shadow.values.branch, "shadow");
   await invoke("drowse_set_token_inspector", { branch: "primary" });
@@ -145,28 +146,28 @@ try {
   await invoke("drowse_set_token_inspector", { presentation: "hide" });
   await invoke("drowse_navigate", { drawer: "probe_inspector", params: { name: "fixture/mobile-3d" } });
   await mounted("probe_geometry");
-  await page.waitForFunction(async root => (await import(`/@fs${root}/../drowse/webui/src/lib/workspaceController.ts`)).getInterfaceController("probe_geometry")?.read().available_layers.length > 0, {}, root);
+  await page.waitForFunction(async source => (await import(`/@fs${source}/lib/workspaceController.ts`)).getInterfaceController("probe_geometry")?.read().available_layers.length > 0, {}, source);
   const geometry = await invoke("drowse_set_analysis_view", { target: "probe_geometry", fields: { layer: 1, zoom: 2.1, rotate: { dx: 20, dy: -15 } } });
   assert.equal(geometry.values.layer, 1);
   assert.equal(geometry.values.zoom, 2.1);
   assert.equal(await page.$eval("canvas[data-orbit-zoom]", node => node.dataset.orbitZoom), "2.10");
   const reset = await invoke("drowse_set_analysis_view", { target: "probe_geometry", fields: { reset: true } });
-  const defaultZoom = await page.evaluate(async root => (await import(`/@fs${root}/../drowse/webui/src/lib/charts/probeGeometry.ts`)).DEFAULT_ORBIT_ZOOM, root);
+  const defaultZoom = await page.evaluate(async source => (await import(`/@fs${source}/lib/charts/probeGeometry.ts`)).DEFAULT_ORBIT_ZOOM, source);
   assert.equal(reset.values.zoom, defaultZoom, "reset returns to the geometry's default zoom");
   await assert.rejects(invoke("drowse_navigate", { drawer: "save_conversation", presentation: "sidebar" }), /unknown property/);
   await invoke("drowse_navigate", { drawer: "save_conversation" });
   await mounted("chat_identity");
-  await page.waitForFunction(async root => !(await import(`/@fs${root}/../drowse/webui/src/lib/workspaceController.ts`)).getInterfaceController("chat_identity")?.read().busy, {}, root);
+  await page.waitForFunction(async source => !(await import(`/@fs${source}/lib/workspaceController.ts`)).getInterfaceController("chat_identity")?.read().busy, {}, source);
   const saved = await invoke("drowse_save_chat", { name: "Saved fixture" });
   await invoke("drowse_edit_form", { form: "chat_identity", fields: { name: "Human unsaved metadata", accent: "mint" } });
   await assert.rejects(invoke("drowse_update_chat", { id: saved.chat.id, name: "overwrite" }), /open chat identity draft/);
   const metadataBefore = (await invoke("drowse_read_workspace")).revision;
   await page.$eval('.save-conversation input, [aria-label="Save conversation"] input, .drawer-shell input', input => { input.value += " human change"; input.dispatchEvent(new Event("input", { bubbles: true })); });
   assert.notEqual((await invoke("drowse_read_workspace")).revision, metadataBefore);
-  await page.evaluate(async root => {
-    const { pendingActions } = await import(`/@fs${root}/../drowse/webui/src/lib/stores/pending.svelte.ts`);
+  await page.evaluate(async source => {
+    const { pendingActions } = await import(`/@fs${source}/lib/stores/pending.svelte.ts`);
     pendingActions.queue.push({ id: "human-pending", label: "human queued reply", text: "human pending text", createdAt: Date.now(), awaitsGen: false, rebuild: null, apply() {}, onCancel() { window.cancelObserved = true; } });
-  }, root);
+  }, source);
   await invoke("drowse_cancel_pending_action", { id: "human-pending" });
   assert.equal(await page.evaluate(() => window.cancelObserved), true);
   await assert.rejects(invoke("drowse_cancel_pending_action", { id: "human-pending" }), /already ran/);
