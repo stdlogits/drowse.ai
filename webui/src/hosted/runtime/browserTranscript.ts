@@ -5,8 +5,8 @@ import type {
   LoomTreeJSON,
   RecipeJSON,
   SessionInfo,
-} from "../../../../drowse/webui/src/lib/types";
-import { FINISH_REASONS } from "../../../../drowse/webui/src/lib/types";
+} from "@stdlogits/drowse/webui/lib/types";
+import { FINISH_REASONS } from "@stdlogits/drowse/webui/lib/types";
 
 // drowse's `loom/transcript.py` v3: the cast model plus each generated turn's finish reason.
 const TRANSCRIPT_VERSION = 3;

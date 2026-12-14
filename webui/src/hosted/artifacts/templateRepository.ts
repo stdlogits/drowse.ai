@@ -1,4 +1,4 @@
-import { migrateLegacyDatabase } from "../../../../drowse/webui/src/lib/brandMigration";
+import { migrateLegacyDatabase } from "@stdlogits/drowse/webui/lib/brandMigration";
 
 const DATABASE_NAME = "drowse-hosted-authoring";
 const DATABASE_VERSION = 1;

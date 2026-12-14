@@ -3,6 +3,7 @@ import { extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
+import { resolveDrowse } from "./drowse-package.mjs";
 
 const webuiRoot = fileURLToPath(new URL("../", import.meta.url));
 const ui = path => fileURLToPath(new URL(`../src/hosted/ui/${path}`, import.meta.url));
@@ -83,7 +84,7 @@ export function prerender(key, props) { return render(components[key], { props }
         },
       },
       svelte({
-        configFile: fileURLToPath(new URL("../../drowse/webui/svelte.config.js", import.meta.url)),
+        configFile: resolveDrowse("@stdlogits/drowse/webui/svelte.config"),
         emitCss: false,
         compilerOptions: { dev: false, hmr: false },
       }),

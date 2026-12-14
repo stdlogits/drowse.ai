@@ -1,7 +1,7 @@
 <script lang="ts">
   import { MorphText, Segmented, fadeOut, rise } from "@stdlogits/ledger";
   import DemoReply from "./DemoReply.svelte";
-  import Slider from "../../../../drowse/webui/src/lib/Slider.svelte";
+  import Slider from "@stdlogits/drowse/webui/lib/Slider.svelte";
   import RecordedTokenText from "./RecordedTokenText.svelte";
   import recording from "../data/neighbor-example.json";
 

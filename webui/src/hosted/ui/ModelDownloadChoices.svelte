@@ -2,10 +2,10 @@
   import { MorphText } from "@stdlogits/ledger";
   import TipText from "./TipText.svelte";
   import { formatEtaRange } from "../../lib/runtime/eta";
-  import { userFacingError } from "../../../../drowse/webui/src/lib/runtime/userFacingError";
+  import { userFacingError } from "@stdlogits/drowse/webui/lib/runtime/userFacingError";
   import { formatBytes } from "../../lib/format/bytes";
   import { modelsForChooser } from "./modelSelection";
-  import type { HostedModelOption, HostedShellController, HostedShellSnapshot } from "../../../../drowse/webui/src/lib/shell";
+  import type { HostedModelOption, HostedShellController, HostedShellSnapshot } from "@stdlogits/drowse/webui/lib/shell";
 
   let { controller, snapshot, disabled = false, onSelect }: {
     controller: HostedShellController;

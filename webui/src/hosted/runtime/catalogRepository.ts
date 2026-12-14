@@ -2,7 +2,7 @@ import type {
   CatalogWorkerRequest,
   DetachedCatalogSignature,
   VerifiedCatalog,
-} from "../../../../drowse/webui/src/lib/runtime/contracts";
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import {
   CatalogValidationError,
   WebCryptoEd25519Verifier,
@@ -14,7 +14,7 @@ import {
   HOSTED_DISTRIBUTION_CONFIG,
   type HostedDistributionConfig,
 } from "./distributionConfig";
-import { migrateLegacyDatabase } from "../../../../drowse/webui/src/lib/brandMigration";
+import { migrateLegacyDatabase } from "@stdlogits/drowse/webui/lib/brandMigration";
 
 const DATABASE_NAME = "drowse-hosted-catalog";
 const DATABASE_VERSION = 1;

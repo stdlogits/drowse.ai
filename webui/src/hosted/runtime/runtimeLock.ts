@@ -2,7 +2,7 @@ import runtimeLock from "../../../../browser-runtime/runtime-lock.json";
 import type {
   ModelThinkingProfile,
   StructuredHookProfileId,
-} from "../../../../drowse/webui/src/lib/runtime/contracts";
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import { validateBlockSpec, type BlockSpec } from "./structuredHookProfile";
 
 export type BrowserRuntimeReleaseStatus = "feasibility-required" | "verified";

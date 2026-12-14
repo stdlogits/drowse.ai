@@ -3,7 +3,7 @@
 // neutral pass for the statistics and means, the hand-built lenses, the token mask over the
 // byte vocabulary, an identity whitener and no null basis). Answers are drowse-shaped and
 // deterministic, not a model's: they let the Units room, token anatomy and the S lens render.
-import type { LoomTreeJSON } from "../../../../../drowse/webui/src/lib/types";
+import type { LoomTreeJSON } from "@stdlogits/drowse/webui/lib/types";
 import { STANDARD_STRUCTURED_HOOK_PROFILE_V5, STANDARD_STRUCTURED_HOOK_PROFILE_V5_RESIDUAL } from "../structuredHookProfile";
 import { cpuBlockSitesBackend } from "./cpuBackend";
 import { DenseSequence, finalLogits, rmsScale, type DenseModelWeights } from "./denseModel";

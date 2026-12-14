@@ -6,7 +6,7 @@
   "engines": {
     "node": "24.x"
   },
-  "description": "The drowse.ai hosted shell and browser runtime; builds the dashboard from the drowse submodule's webui/src.",
+  "description": "The drowse.ai hosted shell and browser runtime; builds the dashboard from the source in the drowse package (@stdlogits/drowse/webui).",
   "scripts": {
     "dev:hosted": "vite --config vite.hosted.config.ts",
     "dev:hosted:ios": "node ./scripts/dev-hosted-ios.mjs",
@@ -74,6 +74,7 @@
   "dependencies": {
     "@drowse/web-llm": "file:../browser-runtime/vendor/drowse-web-llm-0.2.84-drowse.50.tgz",
     "@noble/hashes": "2.3.0",
+    "@stdlogits/drowse": "file:../../../../../private/tmp/claude-501/s/984049300978/scratchpad/drowse-pkg/drowse-8473bb8.tgz",
     "@stdlogits/ledger": "https://codeload.github.com/stdlogits/ledger/tar.gz/refs/tags/v0.1.13",
     "fflate": "0.8.3",
     "yaml": "2.9.0"

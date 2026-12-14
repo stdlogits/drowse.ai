@@ -11,6 +11,7 @@ import { sitePublication, discoveryTags, themeInitScript } from "./scripts/site-
 import { guidePages, htmlGuidePaths, sitePages } from "./scripts/site-content.mjs";
 import { prerenderPages } from "./scripts/prerender-hosted.mjs";
 import { thirdPartyLicenseText } from "./scripts/third-party-licenses.mjs";
+import { dashboardSourcePlugin, drowseVersion } from "./scripts/drowse-package.mjs";
 
 const fromRoot = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 const releaseBuild = process.env.npm_lifecycle_event === "build:hosted:release";
@@ -27,8 +28,6 @@ const sourceDate = execFileSync("git", ["log", "-1", "--format=%cs", artifactSou
   cwd: fromRoot("../"),
   encoding: "utf8",
 }).trim();
-const drowseSource = await readFile(fromRoot("../drowse/drowse/__init__.py"), "utf8");
-const drowseVersion = /__version__\s*=\s*"([^"]+)"/.exec(drowseSource)?.[1];
 if (!drowseVersion) throw new Error("Hosted build could not resolve the Drowse version");
 const runtimeLock = JSON.parse(
   await readFile(fromRoot("../browser-runtime/runtime-lock.json"), "utf8"),
@@ -295,6 +294,7 @@ export default defineConfig({
     sitePagesPlugin,
     notFoundPage,
     offlineRuntimeAssets,
+    dashboardSourcePlugin(),
     svelte({ configFile: fromRoot("./svelte.config.js") }),
     VitePWA({
       strategies: "generateSW",
@@ -453,13 +453,15 @@ export default defineConfig({
       "@runtime-jlens-missing": fromRoot("./src/hosted/ui/JLensMissingState.svelte"),
       "@runtime-local-drawer": fromRoot("./src/drawers/LocalRuntimeDrawer.svelte"),
       "@runtime-sae-source": fromRoot("./src/hosted/ui/SaeSourceSection.svelte"),
-      "@runtime-session-drawer": fromRoot("../drowse/webui/src/drawers/UnavailableRuntimeDrawer.svelte"),
+      "@runtime-session-drawer": "@stdlogits/drowse/webui/drawers/UnavailableRuntimeDrawer.svelte",
     },
   },
   optimizeDeps: {
     // This vendored ESM bundle must not outlive an inference-runtime update in Vite's cache. Ledger
-    // ships TypeScript and .svelte sources the optimizer can't strip, so it goes through the plugins.
-    exclude: ["@drowse/web-llm", "@stdlogits/ledger"],
+    // ships TypeScript and .svelte sources the optimizer can't strip, so it goes through the plugins,
+    // and so does drowse's dashboard source, which the build compiles like this repository's own;
+    // the seam aliased into it would otherwise be taken for a dependency of its own.
+    exclude: ["@drowse/web-llm", "@stdlogits/ledger", "@stdlogits/drowse", "@runtime-session-drawer"],
     include: [
       "@noble/hashes/blake2.js",
       "@noble/hashes/sha2.js",
@@ -481,7 +483,8 @@ export default defineConfig({
       },
     },
   },
-  // The shared dashboard source is served from the drowse submodule, outside this root.
+  // The shared dashboard source is served from the drowse package in the repository's node_modules,
+  // outside this root.
   server: { headers: isolationHeaders, https, fs: { allow: [fromRoot("..")] } },
   preview: { headers: isolationHeaders, https },
   build: {

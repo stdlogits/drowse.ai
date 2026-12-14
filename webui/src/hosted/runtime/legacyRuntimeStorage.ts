@@ -1,4 +1,4 @@
-import { LEGACY_PRODUCT_SLUGS, legacyDatabaseNames } from "../../../../drowse/webui/src/lib/brandMigration";
+import { LEGACY_PRODUCT_SLUGS, legacyDatabaseNames } from "@stdlogits/drowse/webui/lib/brandMigration";
 
 const PRODUCT_CACHE_SCOPES = ["drowse", ...LEGACY_PRODUCT_SLUGS].map((slug) => `${slug}-hosted`);
 

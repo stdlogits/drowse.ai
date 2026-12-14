@@ -3,7 +3,7 @@ import { parseExactJson } from "./json";
 import { validateDrowseArchive } from "./drowseArchive";
 import { RESERVED_NAMESPACES } from "../runtime/steeringExpression";
 import { randomUuid } from "../runtime/randomId";
-import { migrateLegacyDatabase, drowseStorageRoot } from "../../../../drowse/webui/src/lib/brandMigration";
+import { migrateLegacyDatabase, drowseStorageRoot } from "@stdlogits/drowse/webui/lib/brandMigration";
 import {
   DROWSE_ARCHIVE_FORMAT_VERSION,
   DROWSE_ARCHIVE_MANIFEST_MAX_BYTES,

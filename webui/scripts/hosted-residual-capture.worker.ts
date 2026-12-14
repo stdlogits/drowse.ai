@@ -1,6 +1,6 @@
 import { contextBindingSha256, runtimeIdentitySha256 } from "../src/lib/runtime/catalog";
 import type { BlockSpec } from "../src/hosted/runtime/structuredHookProfile";
-import type { ModelVariant, RuntimeIdentity } from "../../drowse/webui/src/lib/runtime/contracts";
+import type { ModelVariant, RuntimeIdentity } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import {
   DrowseWebLlmRuntime,
   type DrowseWebLlmModule,

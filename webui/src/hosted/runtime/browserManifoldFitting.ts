@@ -1,8 +1,8 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import baselinePrompts from "../../../../drowse/drowse/data/baseline_prompts.json";
-import type { RuntimeProgressEvent, RuntimeServiceRequest } from "../../../../drowse/webui/src/lib/runtime/contracts";
-import type { ExtractRequest, FitManifoldRequest, GenerateManifoldRequest } from "../../../../drowse/webui/src/lib/types";
+import baselinePrompts from "@stdlogits/drowse/data/baseline_prompts.json";
+import type { RuntimeProgressEvent, RuntimeServiceRequest } from "@stdlogits/drowse/webui/lib/runtime/contracts";
+import type { ExtractRequest, FitManifoldRequest, GenerateManifoldRequest } from "@stdlogits/drowse/webui/lib/types";
 import type {
   ChoiceScore,
   ChoiceScores,
@@ -10,7 +10,7 @@ import type {
   ScoreTemplateResponse,
   TemplateDetail,
   VectorInfo,
-} from "../../../../drowse/webui/src/lib/types.gen";
+} from "@stdlogits/drowse/webui/lib/types.gen";
 import {
   browserFittedCurvedDiscoverPack,
   browserFittedFlatDiscoverPack,

@@ -9,7 +9,7 @@ import { domainLabel } from "../artifacts/authoring";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { BrowserModelArtifact, BrowserModelLoadRequest } from "./modelBackend";
-import { LEGACY_PRODUCT_SLUGS } from "../../../../drowse/webui/src/lib/brandMigration";
+import { LEGACY_PRODUCT_SLUGS } from "@stdlogits/drowse/webui/lib/brandMigration";
 import {
   BrowserInstrumentRegistry,
   isNeutralStatisticsPath,
@@ -38,7 +38,7 @@ import type {
   ProfileListResponse,
   SteeringPartJSON,
   VectorInfo,
-} from "../../../../drowse/webui/src/lib/types";
+} from "@stdlogits/drowse/webui/lib/types";
 import {
   compileStructuredHookProgram,
   saeFeatureProbe,

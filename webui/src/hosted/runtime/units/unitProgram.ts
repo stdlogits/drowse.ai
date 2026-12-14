@@ -1,7 +1,7 @@
 // The unit part of a browser steering program (B1 §2.2, §3.1-§3.3): unit references as the
 // compiler resolves them, the soft reading scale a tap divides by, the units channel's readings
 // from a forward's taps (native `UnitsInstrument.readings`), and the gate scores unit gates read.
-import type { ScalarReadingJSON } from "../../../../../drowse/webui/src/lib/types";
+import type { ScalarReadingJSON } from "@stdlogits/drowse/webui/lib/types";
 import { UnsupportedBlockError, type BlockSitesForwardReadback } from "../modelBackend";
 import { roundReading } from "../measurementRows";
 import type {

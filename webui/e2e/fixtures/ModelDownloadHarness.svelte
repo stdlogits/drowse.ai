@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import HostedHome from "../../src/hosted/ui/HostedHome.svelte";
-  import type { HostedShellController } from "../../../drowse/webui/src/lib/shell";
+  import type { HostedShellController } from "@stdlogits/drowse/webui/lib/shell";
 
   let { controller, onChooseModels }: { controller: HostedShellController; onChooseModels: () => void } = $props();
   let snapshot = $state(controller.current());

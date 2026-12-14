@@ -7,7 +7,12 @@
     "types": [],
     "strict": true,
     "skipLibCheck": true,
-    "noEmit": true
+    "noEmit": true,
+    // The shared contact validation is TypeScript source in the drowse package (installed at the
+    // repository root), whose exports name it without an extension.
+    "paths": {
+      "@stdlogits/drowse/webui/*": ["../../node_modules/@stdlogits/drowse/webui/src/*"]
+    }
   },
   "include": ["src/**/*.ts", "worker-configuration.d.ts"]
 }

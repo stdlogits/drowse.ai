@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CONTACT_ADDRESS } from "../../../../drowse/webui/src/lib/contact";
+  import { CONTACT_ADDRESS } from "@stdlogits/drowse/webui/lib/contact";
   import { Icon } from "@stdlogits/ledger";
 
   type Current = "home" | "credits" | "contact" | "learn" | "privacy" | "about" | "contribute";

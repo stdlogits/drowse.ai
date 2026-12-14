@@ -1,7 +1,7 @@
-import type { RemoteManifoldInfo } from "../../../../drowse/webui/src/lib/types";
+import type { RemoteManifoldInfo } from "@stdlogits/drowse/webui/lib/types";
 import { domainLabel } from "./authoring";
 import { DROWSE_ARCHIVE_MAX_TOTAL_BYTES } from "./types";
-import { drowseStorageRoot } from "../../../../drowse/webui/src/lib/brandMigration";
+import { drowseStorageRoot } from "@stdlogits/drowse/webui/lib/brandMigration";
 import { randomUuid } from "../runtime/randomId";
 
 const HF_ORIGIN = "https://huggingface.co";

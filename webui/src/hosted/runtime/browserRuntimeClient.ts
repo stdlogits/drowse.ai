@@ -1,4 +1,4 @@
-import { RuntimeRequestJournal, replayRequest } from "../../../../drowse/webui/src/lib/runtime/requestJournal";
+import { RuntimeRequestJournal, replayRequest } from "@stdlogits/drowse/webui/lib/runtime/requestJournal";
 import type {
   RuntimeClient,
   RuntimeEventChannel,
@@ -18,13 +18,13 @@ import type {
   WorkerScopedFailure,
   WorkerMessage,
   WorkerRequest,
-} from "../../../../drowse/webui/src/lib/runtime/contracts";
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import {
   isRuntimeServiceMethod,
   RUNTIME_PROTOCOL_VERSION,
-} from "../../../../drowse/webui/src/lib/runtime/contracts";
-import { ApiError } from "../../../../drowse/webui/src/lib/runtime/errors";
-import type { WSClientMessage, WSServerMessage } from "../../../../drowse/webui/src/lib/types";
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
+import { ApiError } from "@stdlogits/drowse/webui/lib/runtime/errors";
+import type { WSClientMessage, WSServerMessage } from "@stdlogits/drowse/webui/lib/types";
 
 export interface WorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void;

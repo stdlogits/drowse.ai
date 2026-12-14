@@ -4,8 +4,8 @@
   // use chosen among those installed, and the way to a pack for a family with none loaded. The
   // runtime offers no fit or fetch, so it renders drowse's LensQuad with the default column (no fit
   // form) rather than the native section, and the shared columns show sources and coverage only.
-  import LensQuad from "../../../../drowse/webui/src/panels/rooms/lens/LensQuad.svelte";
-  import { lensSourceState, sessionState } from "../../../../drowse/webui/src/lib/stores.svelte";
+  import LensQuad from "@stdlogits/drowse/webui/panels/rooms/lens/LensQuad.svelte";
+  import { lensSourceState, sessionState } from "@stdlogits/drowse/webui/lib/stores.svelte";
   import InstrumentPackRecovery from "./InstrumentPackRecovery.svelte";
 
   const rLoaded = $derived(sessionState.info?.jlens_fitted === true);

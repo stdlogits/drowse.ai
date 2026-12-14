@@ -15,7 +15,7 @@ import type {
   TopologyResult,
 } from "./workerContracts";
 import { applySerializedInverse } from "./mahalanobis";
-import type { ManifoldDomain } from "../../../../drowse/webui/src/lib/types";
+import type { ManifoldDomain } from "@stdlogits/drowse/webui/lib/types";
 
 /**
  * drowse's `MANIFOLD_FIT_POLICY_VERSION`, stamped on every browser fit and required of a cached
@@ -2005,7 +2005,7 @@ function identity(value: ActivationSpoolIdentity): ActivationSpoolIdentity {
     captureSha256: value.captureSha256,
   };
 }
-import { requireBrowserDomain } from "../../../../drowse/webui/src/lib/manifolds/surfaceGeometry";
+import { requireBrowserDomain } from "@stdlogits/drowse/webui/lib/manifolds/surfaceGeometry";
 
 async function forEachFittingLayer<T>(
   source: Iterable<T>,

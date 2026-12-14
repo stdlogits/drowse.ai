@@ -1,14 +1,14 @@
 <script lang="ts">
   import { Expander, IconButton, MorphText } from "@stdlogits/ledger";
-  import RollingNumber from "../../../drowse/webui/src/lib/ui/RollingNumber.svelte";
-  import ResetSettings from "../../../drowse/webui/src/lib/ui/ResetSettings.svelte";
+  import RollingNumber from "@stdlogits/drowse/webui/lib/ui/RollingNumber.svelte";
+  import ResetSettings from "@stdlogits/drowse/webui/lib/ui/ResetSettings.svelte";
   import { onMount } from "svelte";
   import {
     getHostedController,
     getRuntimeCapabilities,
-  } from "../../../drowse/webui/src/lib/runtime/registry";
+  } from "@stdlogits/drowse/webui/lib/runtime/registry";
   import { initialRuntimeSnapshot } from "../lib/runtime/state";
-  import { userFacingError } from "../../../drowse/webui/src/lib/runtime/userFacingError";
+  import { userFacingError } from "@stdlogits/drowse/webui/lib/runtime/userFacingError";
   import { formatEtaRange } from "../lib/runtime/eta";
   import { hostedNetworkIsOffline } from "../hosted/runtime/networkState";
   import { optionalPackHardwareBlock } from "../hosted/runtime/optionalPackCompatibility";
@@ -22,13 +22,13 @@
     ModelVariant,
     RuntimeSnapshot,
     VerifiedCatalog,
-  } from "../../../drowse/webui/src/lib/runtime/contracts";
+  } from "@stdlogits/drowse/webui/lib/runtime/contracts";
   import {
     closeDrawer,
     currentSteeringExpression,
     probeRack,
     steerRack,
-  } from "../../../drowse/webui/src/lib/stores.svelte";
+  } from "@stdlogits/drowse/webui/lib/stores.svelte";
 
   let { params = null }: { params?: unknown } = $props();
   const embedded = $derived(

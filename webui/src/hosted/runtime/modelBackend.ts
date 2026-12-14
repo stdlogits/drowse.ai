@@ -6,12 +6,12 @@ import type {
   ModelVariant,
   RuntimeProgressEvent,
   RuntimeServiceRequest,
-} from "../../../../drowse/webui/src/lib/runtime/contracts";
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import type {
   WSGenerateRequest,
   WSServerMessage,
   WSSubmitRequest,
-} from "../../../../drowse/webui/src/lib/types";
+} from "@stdlogits/drowse/webui/lib/types";
 import type { ActivationSpool } from "../fitting/activationSpool";
 import type { GpuAdapterLike } from "./capabilities";
 import type { SteeringManifoldEntry } from "./steeringExpression";

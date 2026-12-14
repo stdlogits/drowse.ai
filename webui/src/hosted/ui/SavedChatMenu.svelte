@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { Icon } from "@stdlogits/ledger";
-  import { dropdownMotion } from "../../../../drowse/webui/src/lib/dropdownMotion.svelte";
+  import { dropdownMotion } from "@stdlogits/drowse/webui/lib/dropdownMotion.svelte";
 
   let { name, disabled = false, duplicateDisabled = false, busy = false, onduplicate, ondelete }: {
     name: string;

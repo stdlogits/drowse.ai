@@ -1,6 +1,6 @@
 /** Which model the hosted entry flow last finished onboarding with, so a
  *  returning visitor lands on their chats instead of the model picker. */
-import { migrateLegacyStorageItem, removeLegacyStorageItem } from "../../../../drowse/webui/src/lib/brandMigration";
+import { migrateLegacyStorageItem, removeLegacyStorageItem } from "@stdlogits/drowse/webui/lib/brandMigration";
 
 const ENTRY_MEMORY_KEY = "drowse.entry.v1";
 

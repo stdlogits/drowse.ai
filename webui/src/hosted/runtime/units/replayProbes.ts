@@ -3,7 +3,7 @@
 // a `jlens/` probe's per-layer probability of its token through the R lens and the model's
 // readout (`token_readout_rows`), an `slens/` probe's footprint z through the S lens
 // (`_InputBlock.readings`).
-import type { ProbeInfo, ScalarReadingJSON } from "../../../../../drowse/webui/src/lib/types";
+import type { ProbeInfo, ScalarReadingJSON } from "@stdlogits/drowse/webui/lib/types";
 import { f32Tensor, i32Tensor } from "../modelBackend";
 import { roundReading } from "../measurementRows";
 import { layerDepth, outputTransport, transport, type UnitsReadContext } from "./lensReads";

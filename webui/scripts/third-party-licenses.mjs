@@ -4,6 +4,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dashboardSource } from "./drowse-package.mjs";
 
 const webuiRoot = fileURLToPath(new URL("../", import.meta.url));
 // The npm workspace installs at the repository root.
@@ -42,8 +43,8 @@ async function sourceFiles(directory) {
 export async function importedDependencies() {
   const manifest = JSON.parse(await readFile(resolve(webuiRoot, "package.json"), "utf8"));
   const dependencies = Object.keys(manifest.dependencies ?? {});
-  // The hosted build also compiles the shared dashboard source from the drowse submodule.
-  const sources = (await Promise.all(["src", "hosted", "../drowse/webui/src"].map(root => sourceFiles(resolve(webuiRoot, root)))))
+  // The hosted build also compiles the shared dashboard source from the drowse package.
+  const sources = (await Promise.all(["src", "hosted", dashboardSource].map(root => sourceFiles(resolve(webuiRoot, root)))))
     .flat();
   const text = (await Promise.all(sources.map(file => readFile(file, "utf8")))).join("\n");
   return dependencies.filter(name => new RegExp(`(?:from\\s*|import\\s*\\(\\s*)["']${name.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}(?:/[^"']*)?["']`).test(text));
@@ -54,6 +55,8 @@ export async function thirdPartyLicenseText(moduleIds = []) {
   for (const name of [...await importedDependencies(), "svelte", "workbox-window", ...serviceWorkerPackages]) {
     if (!directories.has(name)) directories.set(name, resolve(nodeModules, ...name.split("/")));
   }
+  // The drowse package is the site's own source, under the project license (/LICENSE).
+  directories.delete("@stdlogits/drowse");
   const sections = [];
   for (const [name, directory] of [...directories].sort(([a], [b]) => a.localeCompare(b))) {
     let manifest;

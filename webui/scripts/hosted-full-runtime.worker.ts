@@ -10,7 +10,7 @@ import type {
   ModelVariant,
   RuntimeIdentity,
   RuntimeProgressEvent,
-} from "../../drowse/webui/src/lib/runtime/contracts";
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import { BrowserDrowseArchiveService } from "../src/hosted/artifacts/service";
 import { BrowserActivationSpool } from "../src/hosted/fitting/activationSpool";
 import { BrowserCapabilityChecker } from "../src/hosted/runtime/capabilities";

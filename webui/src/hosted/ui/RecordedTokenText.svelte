@@ -2,9 +2,9 @@
   import { onMount, tick } from "svelte";
   import { flip } from "svelte/animate";
   import { GLIDE, IN, MorphText, OUT, reducedMotion } from "@stdlogits/ledger";
-  import { tokenProbabilityRows, visibleTokenText } from "../../../../drowse/webui/src/lib/tokenProbabilities";
-  import { probabilityScore, scoreToRgb as highlightColor, surpriseScore } from "../../../../drowse/webui/src/lib/tokens";
-  import type { TokenScore } from "../../../../drowse/webui/src/lib/types";
+  import { tokenProbabilityRows, visibleTokenText } from "@stdlogits/drowse/webui/lib/tokenProbabilities";
+  import { probabilityScore, scoreToRgb as highlightColor, surpriseScore } from "@stdlogits/drowse/webui/lib/tokens";
+  import type { TokenScore } from "@stdlogits/drowse/webui/lib/types";
 
   let { tokens, highlights = true, layout = "message", coloring = "surprisal" }: {
     tokens: TokenScore[];

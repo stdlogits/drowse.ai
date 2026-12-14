@@ -6,8 +6,8 @@
     refreshSaeSources,
     saeLoaded,
     saeSourceState,
-  } from "../../../../drowse/webui/src/lib/stores.svelte";
-  import InstrumentSourceSection from "../../../../drowse/webui/src/panels/rack/InstrumentSourceSection.svelte";
+  } from "@stdlogits/drowse/webui/lib/stores.svelte";
+  import InstrumentSourceSection from "@stdlogits/drowse/webui/panels/rack/InstrumentSourceSection.svelte";
   import InstrumentPackRecovery from "./InstrumentPackRecovery.svelte";
 
   const loaded = $derived(saeLoaded());

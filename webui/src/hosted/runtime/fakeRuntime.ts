@@ -1,4 +1,4 @@
-import { RuntimeRequestJournal, replayRequest } from "../../../../drowse/webui/src/lib/runtime/requestJournal";
+import { RuntimeRequestJournal, replayRequest } from "@stdlogits/drowse/webui/lib/runtime/requestJournal";
 import type {
   CatalogInstrumentPack,
   InstalledInstrumentPackActivationRequest,
@@ -13,7 +13,7 @@ import type {
   RuntimeSessionsService,
   RuntimeTemplatesService,
   RuntimeTreeService,
-} from "../../../../drowse/webui/src/lib/runtime/contracts";
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import type {
   InstrumentFamily,
   InstrumentFamilyBlock,
@@ -31,7 +31,7 @@ import type {
   WSGenerateRequest,
   WSServerMessage,
   WSSubmitRequest,
-} from "../../../../drowse/webui/src/lib/types";
+} from "@stdlogits/drowse/webui/lib/types";
 import { STANDARD_STRUCTURED_HOOK_PROFILE_V5 } from "./structuredHookProfile";
 import {
   compileStructuredHookProgram,
@@ -117,7 +117,7 @@ export class DeterministicFakeRuntime implements RuntimeClient {
       validateSteering: (
         expression: string,
         _id?: string,
-        options?: import("../../../../drowse/webui/src/lib/runtime/contracts").SteeringValidationOptions,
+        options?: import("@stdlogits/drowse/webui/lib/runtime/contracts").SteeringValidationOptions,
       ) => this.loomRequest(
           "sessions",
           "validateSteering",

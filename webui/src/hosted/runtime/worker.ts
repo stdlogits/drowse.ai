@@ -19,17 +19,17 @@ import type {
   WorkerEventEnvelope,
   WorkerRequest,
   WorkerSuccessResponse,
-} from "../../../../drowse/webui/src/lib/runtime/contracts";
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import { isUnitsServiceMethod } from "./units/unitsService";
 import {
   isRuntimeServiceMethod,
   RUNTIME_PROTOCOL_VERSION,
-} from "../../../../drowse/webui/src/lib/runtime/contracts";
-import { MEBIBYTE } from "../../../../drowse/webui/src/lib/runtime/contracts";
-import { selectorReferencesManifold } from "../../../../drowse/webui/src/lib/manifolds/selectors";
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
+import { MEBIBYTE } from "@stdlogits/drowse/webui/lib/runtime/contracts";
+import { selectorReferencesManifold } from "@stdlogits/drowse/webui/lib/manifolds/selectors";
 import { initialRuntimeSnapshot, runtimeFailure } from "../../lib/runtime/state";
 import { assessModelVariant } from "../../lib/runtime/recommendation";
-import { outputTokenLimitForSignals } from "../../../../drowse/webui/src/lib/runtime/outputTokenPolicy";
+import { outputTokenLimitForSignals } from "@stdlogits/drowse/webui/lib/runtime/outputTokenPolicy";
 import {
   CatalogValidationError,
   lockedLibraryContract,
@@ -73,7 +73,7 @@ import {
   type BrowserSessionCoordinatorOptions,
   type SessionCoordinatorPersistencePort,
 } from "./sessionCoordinator";
-import { BrowserSessionPersistence } from "../../../../drowse/webui/src/lib/sessionPersistence";
+import { BrowserSessionPersistence } from "@stdlogits/drowse/webui/lib/sessionPersistence";
 import { LegacyStashingSessionStateStore } from "../../lib/runtime/legacyAutosaves";
 import {
   isFittingLifecycleRequest,
@@ -97,7 +97,7 @@ import type {
   WSGenerateRequest,
   WSSubmitRequest,
   WSTreeMutatedEvent,
-} from "../../../../drowse/webui/src/lib/types";
+} from "@stdlogits/drowse/webui/lib/types";
 
 export interface WorkerScopeLike {
   postMessage(message: unknown): void;

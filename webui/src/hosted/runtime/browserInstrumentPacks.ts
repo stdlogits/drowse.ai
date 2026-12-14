@@ -1,8 +1,8 @@
 import { decodeFp32Safetensors, type Fp32SafetensorsReader } from "../artifacts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import type { ProbeInfo } from "../../../../drowse/webui/src/lib/types";
-import { LEGACY_PRODUCT_SLUGS } from "../../../../drowse/webui/src/lib/brandMigration";
+import type { ProbeInfo } from "@stdlogits/drowse/webui/lib/types";
+import { LEGACY_PRODUCT_SLUGS } from "@stdlogits/drowse/webui/lib/brandMigration";
 import type {
   BrowserInstrumentPackArtifacts,
   BrowserModelArtifact,
@@ -14,8 +14,8 @@ import type {
   BrowserFittingLayerCentroids,
 } from "../fitting/coordinator";
 import { jLensTokenDirection } from "./structuredHookProgram";
-import { verifiedSaeDescriptionSource, type SaeDescriptionSource } from "../../../../drowse/webui/src/lib/saeDescriptions";
-import type { CatalogFile } from "../../../../drowse/webui/src/lib/runtime/contracts";
+import { verifiedSaeDescriptionSource, type SaeDescriptionSource } from "@stdlogits/drowse/webui/lib/saeDescriptions";
+import type { CatalogFile } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import { packFileResidency, packInstallFiles } from "./optionalPackCompatibility";
 
 const LOCAL_SAE_V1_KEYS = [

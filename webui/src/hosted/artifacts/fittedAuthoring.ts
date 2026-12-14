@@ -6,7 +6,7 @@ import type {
 } from "../fitting/coordinator";
 import type { AffineFisherResult, TopologyResult } from "../fitting/workerContracts";
 import type { BrowserMergedDiscoverManifold } from "./authoring";
-import type { ManifoldDomain } from "../../../../drowse/webui/src/lib/types";
+import type { ManifoldDomain } from "@stdlogits/drowse/webui/lib/types";
 import type { DrowseArchiveManifest } from "./types";
 import { buildDrowseArchive, jsonBytes } from "./builder";
 import { encodeFp32Safetensors, type Fp32TensorInput } from "./safetensors";
@@ -1221,4 +1221,4 @@ function fp32(values: Float64Array, label: string): Float32Array {
   }
   return output;
 }
-import { requireBrowserDomain } from "../../../../drowse/webui/src/lib/manifolds/surfaceGeometry";
+import { requireBrowserDomain } from "@stdlogits/drowse/webui/lib/manifolds/surfaceGeometry";

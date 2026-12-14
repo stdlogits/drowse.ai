@@ -1,4 +1,4 @@
-import type { LoomNodeJSON, LoomTokenRowJSON } from "../../../../drowse/webui/src/lib/types";
+import type { LoomNodeJSON, LoomTokenRowJSON } from "@stdlogits/drowse/webui/lib/types";
 
 type AggregateOperator = "agg" | "any" | "last";
 type ComparisonOperator = ">" | ">=" | "<" | "<=";

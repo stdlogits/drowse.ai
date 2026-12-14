@@ -3,7 +3,7 @@
 // routes do it, the host ports over the loaded library's block-sites backend, B6's packs, and
 // the loom's node replays. A library without unit sites answers native's 422 refusal.
 import type { SerializedMahalanobisWhitener } from "../../fitting/workerContracts";
-import type { ScalarReadingJSON } from "../../../../../drowse/webui/src/lib/types";
+import type { ScalarReadingJSON } from "@stdlogits/drowse/webui/lib/types";
 import {
   f32Tensor,
   u32Tensor,

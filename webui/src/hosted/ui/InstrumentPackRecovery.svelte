@@ -2,11 +2,11 @@
   // A lens or SAE source section with nothing loaded: one plain sentence and one way out (Models,
   // where the model's packs download).
   import { onMount } from "svelte";
-  import { sessionState } from "../../../../drowse/webui/src/lib/stores/session.svelte";
+  import { sessionState } from "@stdlogits/drowse/webui/lib/stores/session.svelte";
   import {
     currentCatalogInstrumentAvailability,
     type CatalogInstrumentAvailability,
-  } from "../../../../drowse/webui/src/lib/runtime/instrumentAvailability";
+  } from "@stdlogits/drowse/webui/lib/runtime/instrumentAvailability";
 
   let { kind }: { kind: "jlens" | "slens" | "units" | "sae" } = $props();
   let availability = $state<CatalogInstrumentAvailability>("unknown");

@@ -8,9 +8,9 @@
 // bare atoms resolved against the installed manifolds. `formatSteering` is `format_expr` and
 // `steeringParts` is `term_parts` on the wire (`SteeringPartJSON`).
 
-import { formatG } from "../../../../drowse/webui/src/lib/expression";
-import { formatLayerIndices } from "../../../../drowse/webui/src/lib/steering/layers";
-import type { SteeringPartJSON } from "../../../../drowse/webui/src/lib/types";
+import { formatG } from "@stdlogits/drowse/webui/lib/expression";
+import { formatLayerIndices } from "@stdlogits/drowse/webui/lib/steering/layers";
+import type { SteeringPartJSON } from "@stdlogits/drowse/webui/lib/types";
 
 export const DEFAULT_STEERING_COEFFICIENT = 0.5;
 export const DEFAULT_ABLATION_COEFFICIENT = 1;

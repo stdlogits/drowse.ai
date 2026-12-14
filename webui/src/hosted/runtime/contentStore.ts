@@ -1,5 +1,5 @@
-import type { DeviceLoadRecord } from "../../../../drowse/webui/src/lib/runtime/contracts";
-import { migrateLegacyDatabase, drowseStorageRoot } from "../../../../drowse/webui/src/lib/brandMigration";
+import type { DeviceLoadRecord } from "@stdlogits/drowse/webui/lib/runtime/contracts";
+import { migrateLegacyDatabase, drowseStorageRoot } from "@stdlogits/drowse/webui/lib/brandMigration";
 
 const DATABASE_NAME = "drowse-hosted-runtime";
 const DATABASE_VERSION = 5;

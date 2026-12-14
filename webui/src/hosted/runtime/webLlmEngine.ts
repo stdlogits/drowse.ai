@@ -7,11 +7,11 @@ import type {
   BrowserModelLoadRequest,
   BrowserModelLoadResult,
 } from "./modelBackend";
-import type { ModelVariantRequirements } from "../../../../drowse/webui/src/lib/runtime/contracts";
+import type { ModelVariantRequirements } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import {
   MAX_OUTPUT_TOKEN_COUNT,
   outputTokenLimitForRuntime,
-} from "../../../../drowse/webui/src/lib/runtime/outputTokenPolicy";
+} from "@stdlogits/drowse/webui/lib/runtime/outputTokenPolicy";
 import type { GpuAdapterLike } from "./capabilities";
 import {
   assertStructuredTapGramsBound,

@@ -8,9 +8,9 @@ import type {
   ModelTier,
   ModelVariant,
   RuntimeCapabilities,
-} from "../../../../drowse/webui/src/lib/runtime/contracts";
-import { MEBIBYTE } from "../../../../drowse/webui/src/lib/runtime/contracts";
-import { userFacingError } from "../../../../drowse/webui/src/lib/runtime/userFacingError";
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
+import { MEBIBYTE } from "@stdlogits/drowse/webui/lib/runtime/contracts";
+import { userFacingError } from "@stdlogits/drowse/webui/lib/runtime/userFacingError";
 
 export function requiredStorageBytes(
   downloadBytes: number,

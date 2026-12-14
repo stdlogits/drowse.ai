@@ -2,10 +2,10 @@
   import { tips } from "@stdlogits/ledger";
   import SiteHeader from "./SiteHeader.svelte";
   import PageFooter from "./PageFooter.svelte";
-  import ContactForm from "../../../../drowse/webui/src/lib/ui/ContactForm.svelte";
+  import ContactForm from "@stdlogits/drowse/webui/lib/ui/ContactForm.svelte";
   import PwaUpdatePrompt from "./PwaUpdatePrompt.svelte";
-  import { CONTACT_ADDRESS, CONTACT_REASONS, contactTopics } from "../../../../drowse/webui/src/lib/contact";
-  import { contactDrafts } from "../../../../drowse/webui/src/lib/stores/contact.svelte";
+  import { CONTACT_ADDRESS, CONTACT_REASONS, contactTopics } from "@stdlogits/drowse/webui/lib/contact";
+  import { contactDrafts } from "@stdlogits/drowse/webui/lib/stores/contact.svelte";
   import { onMount } from "svelte";
 
   // Links such as /contact?reason=teaching preselect a reason, unless a draft is already in progress.

@@ -2,8 +2,8 @@
   // No lens for this model yet: the Artifacts room's Lenses section (#/artifacts/lenses) shows the
   // browser runtime's lens packs and the way to one. Swapped in for the dashboard's own through
   // @runtime-jlens-missing, with the same prop.
-  import { goto } from "../../../../drowse/webui/src/lib/stores/rooms.svelte";
-  import EmptyState from "../../../../drowse/webui/src/drawers/token/EmptyState.svelte";
+  import { goto } from "@stdlogits/drowse/webui/lib/stores/rooms.svelte";
+  import EmptyState from "@stdlogits/drowse/webui/drawers/token/EmptyState.svelte";
 
   let { modelId }: { modelId: string | null } = $props();
 </script>

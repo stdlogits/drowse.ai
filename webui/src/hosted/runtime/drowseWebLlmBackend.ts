@@ -1,7 +1,7 @@
 import type {
   RuntimeProgressEvent,
   RuntimeServiceRequest,
-} from "../../../../drowse/webui/src/lib/runtime/contracts";
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import type {
   InstrumentFamilyBlock,
   ProbeRequest,
@@ -9,7 +9,7 @@ import type {
   WSGenerateRequest,
   WSServerMessage,
   WSSubmitRequest,
-} from "../../../../drowse/webui/src/lib/types";
+} from "@stdlogits/drowse/webui/lib/types";
 import { BrowserLoomRuntime, type BrowserGenerationPort } from "./browserLoom";
 import {
   rejectingBlockSitesBackend,
@@ -32,7 +32,7 @@ import type { BrowserInstrumentRuntime } from "./browserInstrumentRuntime";
 import { BrowserUnitsService } from "./units/unitsService";
 import { sTokenResolver } from "./units/packSource";
 import { geometryGateScores, type WebLlmRuntimeCapabilities, type WebLlmThinkingProfile } from "./webLlmGeneration";
-import { defaultOutputTokenCount, outputTokenLimitForRuntime } from "../../../../drowse/webui/src/lib/runtime/outputTokenPolicy";
+import { defaultOutputTokenCount, outputTokenLimitForRuntime } from "@stdlogits/drowse/webui/lib/runtime/outputTokenPolicy";
 
 interface DrowseWebLlmRuntimePort extends BrowserGenerationPort, WebLlmCaptureRuntimePort {
   load(request: BrowserModelLoadRequest): Promise<BrowserModelLoadResult>;

@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import { ThemeButton } from "@stdlogits/ledger";
-  import { theme } from "../../../../drowse/webui/src/lib/theme";
+  import { theme } from "@stdlogits/drowse/webui/lib/theme";
 
   // The site's header, drawn as the dashboard's is: the name set in type is the mark, then the
   // pages as quiet links, then the one way in and the theme. Inside /app (Chats and Models) the

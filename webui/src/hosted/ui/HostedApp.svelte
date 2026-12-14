@@ -1,9 +1,9 @@
 <script lang="ts">
   import { Expander, Icon, MorphText, fadeIn, fadeOut, rise, tips } from "@stdlogits/ledger";
-  import BaseModelTag from "../../../../drowse/webui/src/lib/ui/BaseModelTag.svelte";
-  import RollingNumber from "../../../../drowse/webui/src/lib/ui/RollingNumber.svelte";
+  import BaseModelTag from "@stdlogits/drowse/webui/lib/ui/BaseModelTag.svelte";
+  import RollingNumber from "@stdlogits/drowse/webui/lib/ui/RollingNumber.svelte";
   import { onMount } from "svelte";
-  import { registerModelPicker } from "../../../../drowse/webui/src/lib/webmcp/lifecycle";
+  import { registerModelPicker } from "@stdlogits/drowse/webui/lib/webmcp/lifecycle";
   import TipText from "./TipText.svelte";
   import SiteHeader from "./SiteHeader.svelte";
   import PageFooter from "./PageFooter.svelte";
@@ -13,11 +13,11 @@
     HostedModelOption,
     HostedShellController,
     HostedShellSnapshot,
-  } from "../../../../drowse/webui/src/lib/shell";
-  import type { BrowserRuntimeClass } from "../../../../drowse/webui/src/lib/runtime/contracts";
-  import { userFacingError } from "../../../../drowse/webui/src/lib/runtime/userFacingError";
+  } from "@stdlogits/drowse/webui/lib/shell";
+  import type { BrowserRuntimeClass } from "@stdlogits/drowse/webui/lib/runtime/contracts";
+  import { userFacingError } from "@stdlogits/drowse/webui/lib/runtime/userFacingError";
   import { reloadInstructions, appRefreshSafetyMessage } from "../runtime/chunkRecovery";
-  import { clearConversationOpen } from "../../../../drowse/webui/src/lib/conversationOpen";
+  import { clearConversationOpen } from "@stdlogits/drowse/webui/lib/conversationOpen";
   import {
     defaultModelSelection,
     downloadSizeSummary,

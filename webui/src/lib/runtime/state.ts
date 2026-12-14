@@ -2,7 +2,7 @@ import type {
   RuntimeFailure,
   RuntimeOperationState,
   RuntimeSnapshot,
-} from "../../../../drowse/webui/src/lib/runtime/contracts";
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
 
 export function idleOperation(): RuntimeOperationState {
   return {

@@ -8,10 +8,10 @@ import type {
   ScalarReadingJSON,
   TokenAltJSON,
   WSSampling,
-} from "../../../../drowse/webui/src/lib/types";
+} from "@stdlogits/drowse/webui/lib/types";
 import { aggregateEnvelope, MEASUREMENTS_VERSION, roundReading } from "./measurementRows";
-import { BROWSER_RETURN_TOP_K_MAX, BROWSER_SAMPLING_TOP_K_MAX } from "../../../../drowse/webui/src/lib/runtime/samplingCapabilities";
-import { MAX_OUTPUT_TOKEN_COUNT } from "../../../../drowse/webui/src/lib/runtime/outputTokenPolicy";
+import { BROWSER_RETURN_TOP_K_MAX, BROWSER_SAMPLING_TOP_K_MAX } from "@stdlogits/drowse/webui/lib/runtime/samplingCapabilities";
+import { MAX_OUTPUT_TOKEN_COUNT } from "@stdlogits/drowse/webui/lib/runtime/outputTokenPolicy";
 import {
   geometryCoordinateMean,
   createStructuredHookControlEvaluator,
@@ -21,8 +21,8 @@ import {
   type StructuredSlensProbe,
 } from "./structuredHookProgram";
 import { unitTapReadings } from "./units/unitProgram";
-import { isRoleSlug } from "../../../../drowse/webui/src/lib/roleSlug";
-import { normalizeSteeringPositions, type SteeringPositionSelection } from "../../../../drowse/webui/src/lib/runtime/steeringPositions";
+import { isRoleSlug } from "@stdlogits/drowse/webui/lib/roleSlug";
+import { normalizeSteeringPositions, type SteeringPositionSelection } from "@stdlogits/drowse/webui/lib/runtime/steeringPositions";
 
 export const BROWSER_EXACT_READOUT_TOP_K_CAPACITY = 8;
 

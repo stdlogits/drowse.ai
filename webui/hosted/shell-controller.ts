@@ -3,7 +3,7 @@ import type {
   HostedModelOption,
   HostedShellController,
   HostedShellSnapshot,
-} from "../../drowse/webui/src/lib/shell";
+} from "@stdlogits/drowse/webui/lib/shell";
 import {
   createHostedRuntime,
   type HostedRuntimeBundle,
@@ -16,7 +16,7 @@ import type {
   ModelVariant,
   RuntimeCapabilities,
   RuntimeSnapshot,
-} from "../../drowse/webui/src/lib/runtime/contracts";
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import {
   conservativeDownlinkBytesPerSecond,
   roundedEtaRange,
@@ -30,7 +30,7 @@ import {
 
 type FirstRunPack = HostedModelOption["firstRunPacks"][number];
 import { hostedNetworkIsOffline } from "../src/hosted/runtime/networkState";
-import { userFacingError } from "../../drowse/webui/src/lib/runtime/userFacingError";
+import { userFacingError } from "@stdlogits/drowse/webui/lib/runtime/userFacingError";
 
 const releaseBuild = typeof __DROWSE_HOSTED_RELEASE__ !== "undefined" &&
   __DROWSE_HOSTED_RELEASE__;

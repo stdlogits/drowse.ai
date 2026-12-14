@@ -28,7 +28,10 @@
         "src/hosted/ui/SaeSourceSection.svelte"
       ],
       "@runtime-session-drawer": [
-        "../drowse/webui/src/drawers/UnavailableRuntimeDrawer.svelte"
+        "../node_modules/@stdlogits/drowse/webui/src/drawers/UnavailableRuntimeDrawer.svelte"
+      ],
+      "@stdlogits/drowse/webui/*": [
+        "../node_modules/@stdlogits/drowse/webui/src/*"
       ]
     }
   },

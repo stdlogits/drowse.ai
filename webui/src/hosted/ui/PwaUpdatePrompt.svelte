@@ -1,9 +1,9 @@
 <script lang="ts">
   import { MorphText, fadeOut, rise } from "@stdlogits/ledger";
   import { onDestroy, onMount } from "svelte";
-  import { registerUpdateActions } from "../../../../drowse/webui/src/lib/webmcp/lifecycle";
+  import { registerUpdateActions } from "@stdlogits/drowse/webui/lib/webmcp/lifecycle";
   import { registerSW } from "virtual:pwa-register";
-  import { userFacingError } from "../../../../drowse/webui/src/lib/runtime/userFacingError";
+  import { userFacingError } from "@stdlogits/drowse/webui/lib/runtime/userFacingError";
   import { hostedNetworkIsOffline } from "../runtime/networkState";
   import {
     UPDATE_REMINDER_KEY, readUpdateReminder, markUpdateShown,

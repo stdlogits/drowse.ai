@@ -9,9 +9,9 @@ import type {
   ScalarReadingJSON,
   TokenRowEnvelopeJSON,
   TokenRowMeasurementsJSON,
-} from "../../../../drowse/webui/src/lib/types";
-import { formatG } from "../../../../drowse/webui/src/lib/expression";
-import { ROW_MEASUREMENTS_VERSION } from "../../../../drowse/webui/src/lib/tokenRows";
+} from "@stdlogits/drowse/webui/lib/types";
+import { formatG } from "@stdlogits/drowse/webui/lib/expression";
+import { ROW_MEASUREMENTS_VERSION } from "@stdlogits/drowse/webui/lib/tokenRows";
 
 /** The measurement envelope version (drowse's `MEASUREMENTS_VERSION`). */
 export const MEASUREMENTS_VERSION = ROW_MEASUREMENTS_VERSION;
