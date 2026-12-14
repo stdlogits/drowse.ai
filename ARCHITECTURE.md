@@ -1,16 +1,19 @@
 # Architecture
 
 The engine-wide design (extraction, composition, injection, reads, and the
-dashboard) is in drowse's [ARCHITECTURE.md](drowse/ARCHITECTURE.md). This file
+dashboard) is in drowse's [ARCHITECTURE.md](https://github.com/stdlogits/drowse/blob/main/ARCHITECTURE.md)
+(installed with the pinned package at `node_modules/@stdlogits/drowse`). This file
 covers what the browser edition adds on top of it.
 
 ## Hosted browser build
 
 The hosted Svelte entry is isolated from the Python dashboard: it has its own
 Vite configuration and public assets and writes only to `webui/dist-hosted`.
-It compiles the dashboard source from the `drowse` submodule; the
-`@runtime-*` aliases in `webui/vite.hosted.config.ts` select the browser
-implementations of the runtime seams.
+It compiles the dashboard source from the drowse package (`@stdlogits/drowse`,
+the whole drowse repository at the commit `webui/package.json` pins) as source,
+never as a prebundled dependency; the `@runtime-*` aliases in
+`webui/vite.hosted.config.ts` select the browser implementations of the runtime
+seams.
 `HostedController` owns compatibility, catalog, download, storage, and model
 lifecycle; the workbench talks through the same `RuntimeClient` contract used by
 the HTTP implementation. Browser orchestration is assigned to a dedicated

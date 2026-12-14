@@ -1,12 +1,11 @@
 # Hosted Drowse shell
 
-This Vite root wraps the dashboard source from the `drowse` submodule
-(`../drowse/webui/src`) with the browser runtime. Dependencies install once at
-the repository root (an npm workspace), so the submodule's shared files resolve
-them too.
+This Vite root wraps the dashboard source from the drowse package
+(`@stdlogits/drowse/webui`) with the browser runtime. Dependencies install once at
+the repository root (an npm workspace), the package among them, so its shared
+files resolve them too.
 
 ```bash
-git submodule update --init   # once, after cloning
 npm ci                        # from the repository root
 cd webui
 npm run check:hosted
@@ -15,7 +14,7 @@ npm run preview:hosted
 ```
 
 Cloudflare Pages preview projects use the repository root as the project
-root (with submodules), `npm ci && npm run build:hosted -w webui` as the build
+root, `npm ci && npm run build:hosted -w webui` as the build
 command, and `webui/dist-hosted` as the output directory. `webui/wrangler.jsonc`
 carries the equivalent static Pages configuration.
 

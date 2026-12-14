@@ -11,14 +11,16 @@ the browser.
 
 | Path | What it holds |
 | --- | --- |
-| `drowse/` | Submodule pinned to [stdlogits/drowse](https://github.com/stdlogits/drowse): the shared dashboard source (`drowse/webui/src`) and the Python reference implementation the browser runtime follows. |
 | `webui/` | The hosted shell (`hosted/`), site-only UI and runtime (`src/`), static assets (`public-hosted/`), build, release, and test scripts (`scripts/`), Playwright specs (`e2e/`), and the `/api/contact` Worker (`contact-worker/`). |
 | `browser-runtime/` | The WebGPU runtime: WebLLM/MLC forks and compiler, the Rust/WASM fitting kernel, runtime and distribution locks, and release inputs. |
 | `tests/` | Python tests for the browser-runtime build and validation tools. |
 
-The hosted Vite config swaps the dashboard's HTTP runtime for the browser one
-through the `@runtime-*` seams; site code imports shared modules by their path in
-the submodule. [ARCHITECTURE.md](ARCHITECTURE.md) describes the runtime;
+[stdlogits/drowse](https://github.com/stdlogits/drowse) comes in as the npm package
+`@stdlogits/drowse`, pinned in `webui/package.json` to one drowse commit: the
+shared dashboard source (exported as `@stdlogits/drowse/webui/*`) and the Python
+reference implementation the browser runtime follows. The hosted Vite config
+swaps the dashboard's HTTP runtime for the browser one through the `@runtime-*`
+seams. [ARCHITECTURE.md](ARCHITECTURE.md) describes the runtime;
 [browser-runtime/README.md](browser-runtime/README.md) covers artifacts, locks,
 and release.
 
@@ -27,9 +29,9 @@ and release.
 Use Node 24.
 
 ```bash
-git clone --recurse-submodules https://github.com/stdlogits/drowse.ai
+git clone https://github.com/stdlogits/drowse.ai
 cd drowse.ai
-npm ci                    # one workspace install at the root
+npm ci                    # one workspace install at the root, drowse included
 cd webui
 npm run dev:hosted        # hosted app dev server
 npm run check             # shared UI policy, landing, metadata, and WebMCP checks
@@ -38,25 +40,31 @@ npm run test:hosted       # runtime tests and a preview build into dist-hosted/
 npm run test:e2e          # Playwright, against the dev and preview servers
 ```
 
-Python tooling and its tests run against the submodule:
+Python tooling and its tests run against the pinned drowse, installed from the
+package (drowse builds one Rust extension, so this needs a Rust toolchain):
 
 ```bash
-pip install -e "./drowse[dev]"
+pip install "./node_modules/@stdlogits/drowse[dev]"
 pytest
 ```
 
 ### Changing shared dashboard code
 
-Dashboard source shared with `drowse serve` lives in the drowse repository. Land
-the change there, then move the pin here:
+Dashboard source shared with `drowse serve` lives in the drowse repository. A
+change lands there first: commit it in drowse, push it to drowse's `main`, then
+bump the pin here. The pin is the codeload URL of a release tag
+(`refs/tags/vX.Y.Z`), or of a commit on `main` until a release tags it:
 
 ```bash
-git -C drowse fetch origin && git -C drowse checkout <commit-on-main>
-git add drowse && git commit -m "bump drowse to <commit>"
+# in webui/package.json: "@stdlogits/drowse": "https://codeload.github.com/stdlogits/drowse/tar.gz/<ref>"
+npm install                                   # at the root; records the tarball's integrity
+node webui/scripts/sync-core-concepts.mjs     # refresh the core concepts copied from drowse
+git commit -am "drowse at <ref>: ..."
 ```
 
-Dependabot proposes the bump weekly. To try an unmerged drowse branch, check it
-out inside `drowse/`; commit only pins that exist on drowse's `main`.
+To try unpushed drowse work, install a tarball of it laid out as codeload's
+(`npm install -w webui @stdlogits/drowse@file:<tarball>`); commit only pins that
+exist on drowse's `main`.
 
 ## Browser edition status
 
