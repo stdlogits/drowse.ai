@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
+import { drowsePath } from "./drowse-package.mjs";
 
-// Provenance names the prompts by their path in the drowse repository, mounted here as the submodule.
+// Provenance names the prompts by their path in the drowse repository, installed here as the npm package.
 const BASELINE_PROMPTS_PATH = "drowse/data/baseline_prompts.json";
 const ROOT_ENTRIES = ["LICENSE.txt", "manifold.json", "nodes", "provenance.json"];
 const MANIFEST_KEYS = [
@@ -31,10 +32,10 @@ const NODE_KEYS = ["kind", "label", "role"];
 const LABEL = /^[a-z][a-z0-9_-]{0,63}$/;
 const KINDS = new Set([null, "abstract", "concrete", "custom"]);
 // `local`: written for the hosted site (the starter); `bundled`: drowse's own default concept,
-// copied from the submodule by sync-core-concepts.mjs.
+// copied from the drowse package by sync-core-concepts.mjs.
 const SOURCES = new Set(["local", "bundled"]);
 
-export async function readCoreManifoldSource(directory, repositoryRoot) {
+export async function readCoreManifoldSource(directory) {
   const root = resolve(directory);
   const rootEntries = await readdir(root, { withFileTypes: true });
   if (
@@ -47,7 +48,7 @@ export async function readCoreManifoldSource(directory, repositoryRoot) {
     readJson(resolve(root, "manifold.json"), "manifold.json"),
     readJson(resolve(root, "provenance.json"), "provenance.json"),
     readFile(resolve(root, "LICENSE.txt"), "utf8"),
-    readFile(resolve(repositoryRoot, "drowse", BASELINE_PROMPTS_PATH)),
+    readFile(drowsePath(BASELINE_PROMPTS_PATH)),
   ]);
   const baselinePrompts = parseJson(baselineBytes, BASELINE_PROMPTS_PATH);
   if (

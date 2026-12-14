@@ -9,7 +9,8 @@ import torch
 
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "browser-runtime"))
-sys.path.insert(0, str(ROOT / "drowse"))
+# The pinned drowse source: the npm package webui/package.json names, installed at the root.
+sys.path.insert(0, str(ROOT / "node_modules" / "@stdlogits" / "drowse"))
 
 from build_hosted_packs import mask_words, split_population, unpack_mask_words  # noqa: E402
 

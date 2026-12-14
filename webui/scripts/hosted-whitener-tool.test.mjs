@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { createServer } from "vite";
 import { readCoreManifoldSource } from "./hosted-core-manifold-source.mjs";
 import { lockedModelExecutionProfiles } from "./hosted-model-profiles.mjs";
+import { drowsePath, drowseRoot } from "./drowse-package.mjs";
 
 const exec = promisify(execFile);
 const webuiRoot = resolve(import.meta.dirname, "..");
@@ -75,7 +76,7 @@ const seedSource = resolve(
   repositoryRoot,
   "browser-runtime/release-inputs/core-manifolds/welcoming.detached",
 );
-const seed = await readCoreManifoldSource(seedSource, repositoryRoot);
+const seed = await readCoreManifoldSource(seedSource);
 assert.equal(seed.name, "welcoming.detached");
 assert.equal(seed.fitMode, "pca");
 assert.deepEqual(seed.tags, ["starter", "tone"]);
@@ -89,7 +90,7 @@ try {
   await cp(seedSource, invalidSource, { recursive: true });
   await writeFile(join(invalidSource, "fitted.safetensors"), "not allowed");
   await assert.rejects(
-    readCoreManifoldSource(invalidSource, repositoryRoot),
+    readCoreManifoldSource(invalidSource),
     /unexpected file closure/,
   );
   await rm(join(invalidSource, "fitted.safetensors"));
@@ -97,7 +98,7 @@ try {
   provenance.baseline_prompts_sha256 = "0".repeat(64);
   await writeFile(join(invalidSource, "provenance.json"), `${JSON.stringify(provenance, null, 2)}\n`);
   await assert.rejects(
-    readCoreManifoldSource(invalidSource, repositoryRoot),
+    readCoreManifoldSource(invalidSource),
     /source provenance is invalid/,
   );
 } finally {
@@ -115,7 +116,7 @@ const loaded = await exec(python, [
     "print(json.dumps({'name': folder.name, 'fit_mode': folder.fit_mode, 'nodes': folder.node_labels, 'groups': [len(rows) for _, rows in folder.node_groups()]}))",
   ].join("; "),
   seedSource,
-], { cwd: repositoryRoot, env: { ...process.env, PYTHONPATH: resolve(repositoryRoot, "drowse") } });
+], { cwd: repositoryRoot, env: { ...process.env, PYTHONPATH: drowseRoot } });
 assert.deepEqual(JSON.parse(loaded.stdout), {
   name: "welcoming.detached",
   fit_mode: "pca",
@@ -223,7 +224,7 @@ try {
       "print(json.dumps({str(L): {'basis': s.basis.reshape(-1).tolist(), 'read': s.read.reshape(-1).tolist(), 'mean': s.mean.tolist(), 'coord': float(s.node_coords.reshape(-1)[0]), 'share': m.mahalanobis_share[L]} for L, s in m.layers.items()}))",
     ].join("\n"), join(scratch, "inputs.json")], {
       cwd: repositoryRoot,
-      env: { ...process.env, PYTHONPATH: resolve(repositoryRoot, "drowse") },
+      env: { ...process.env, PYTHONPATH: drowseRoot },
     })).stdout);
     const close = (actual, expected, label) => {
       for (let i = 0; i < expected.length; i += 1) {
@@ -254,7 +255,6 @@ try {
   // A one-node core concept (6.0's deceptive) authors and validates as a monopolar archive.
   const deceptive = await readCoreManifoldSource(
     resolve(repositoryRoot, "browser-runtime/release-inputs/core-manifolds/deceptive"),
-    repositoryRoot,
   );
   const { browserFittedFlatDiscoverPack: buildFlat } = await vite.ssrLoadModule("/src/hosted/artifacts/fittedAuthoring.ts");
   const { validateDrowseArchive: validateArchive } = await vite.ssrLoadModule("/src/hosted/artifacts/drowseArchive.ts");
@@ -366,7 +366,7 @@ assert.match(validatorSource, /readRuntimeLock\(runtimeLockPath\)/);
 // drowse 6.0's default concepts, as core sources: the checked-in copies equal the pinned drowse's
 // bundled corpora, and every one reads as a core source (three of them one-node).
 const { coreConceptSources, DEFAULT_PROBE_CATEGORIES } = await import("./sync-core-concepts.mjs");
-const sessionSource = await readFile(resolve(repositoryRoot, "drowse/drowse/session/session.py"), "utf8");
+const sessionSource = await readFile(drowsePath("drowse/session/session.py"), "utf8");
 assert.deepEqual(
   [...sessionSource.match(/PROBE_CATEGORIES = \[([^\]]*)\]/u)[1].matchAll(/"([a-z]+)"/gu)].map((match) => match[1]),
   [...DEFAULT_PROBE_CATEGORIES],
@@ -379,7 +379,7 @@ for (const [name, files] of Object.entries(concepts)) {
   for (const [path, text] of Object.entries(files)) {
     assert.equal(await readFile(resolve(directory, path), "utf8"), text, `${name}/${path} is drowse's (sync-core-concepts.mjs)`);
   }
-  const concept = await readCoreManifoldSource(directory, repositoryRoot);
+  const concept = await readCoreManifoldSource(directory);
   assert.equal(`${concept.namespace}/${concept.name}`, `default/${name}`);
 }
 for (const name of ["deceptive", "refusing", "manipulative"]) {

@@ -27,6 +27,7 @@ import {
 import { readRuntimeLock } from "./runtime-lock-document.mjs";
 import { verifyArtifactFile } from "./verify-artifact-file.mjs";
 import { validatePublishDirectory } from "./publish-hosted-model.mjs";
+import { drowsePath, drowseVersion } from "./drowse-package.mjs";
 
 const options = parseArguments(process.argv.slice(2));
 if (options.help) {
@@ -55,9 +56,6 @@ const sourceRevision = execFileSync("git", ["rev-parse", "HEAD"], {
 if (!/^[0-9a-f]{40}$/.test(sourceRevision)) {
   throw new Error("core-pack authoring requires an exact Drowse source revision");
 }
-const drowseVersion = /__version__\s*=\s*"([^"]+)"/.exec(
-  await readFile(resolve(repositoryRoot, "drowse/drowse/__init__.py"), "utf8"),
-)?.[1];
 if (!drowseVersion) throw new Error("core-pack authoring could not resolve the Drowse version");
 const artifactProvenance = {
   schemaVersion: 1,
@@ -103,8 +101,8 @@ for (const artifact of artifacts) {
 }
 
 const [baselinePrompts, neutralStatements] = await Promise.all([
-  readJson(resolve(repositoryRoot, "drowse/drowse/data/baseline_prompts.json")),
-  readJson(resolve(repositoryRoot, "drowse/drowse/data/neutral_statements.json")),
+  readJson(drowsePath("drowse/data/baseline_prompts.json")),
+  readJson(drowsePath("drowse/data/neutral_statements.json")),
 ]);
 if (
   !Array.isArray(baselinePrompts) || baselinePrompts.length === 0 ||
@@ -136,7 +134,7 @@ const runtimeIdentity = {
 };
 const manifolds = [];
 for (const source of options.manifoldSources) {
-  manifolds.push(await readCoreManifoldSource(resolve(source), repositoryRoot));
+  manifolds.push(await readCoreManifoldSource(resolve(source)));
 }
 if (new Set(manifolds.map((manifold) => `${manifold.namespace}/${manifold.name}`)).size !== manifolds.length) {
   throw new Error("the core concept sources repeat a manifold identity");

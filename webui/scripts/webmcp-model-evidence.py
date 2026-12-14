@@ -44,8 +44,9 @@ def main():
 
     device = args.device or ("mps" if torch.backends.mps.is_available() else "cpu")
     torch.set_num_threads(4)
-    repo = Path(__file__).resolve().parents[2]
-    corpus_path = repo / "drowse/drowse/data/manifolds/personas/nodes/50_pirate.json"
+    # The corpus ships with the engine; evidence names it by its path in the drowse repository.
+    drowse_repo = Path(drowse.__file__).resolve().parents[1]
+    corpus_path = drowse_repo / "drowse/data/manifolds/personas/nodes/50_pirate.json"
     output = args.output or root / "evidence.json"
     evidence = {
         "metadata": {
@@ -57,7 +58,7 @@ def main():
             "scope": "isolated Python Drowse sessions; not hosted browser inference",
             "workspace": str(root), "artifacts": [],
             "corpus_sha256": {
-                str(corpus_path.relative_to(repo)): hashlib.sha256(corpus_path.read_bytes()).hexdigest(),
+                str(corpus_path.relative_to(drowse_repo)): hashlib.sha256(corpus_path.read_bytes()).hexdigest(),
             },
             "limitations": [
                 "One prompt on a 135M model is not a general style benchmark.",

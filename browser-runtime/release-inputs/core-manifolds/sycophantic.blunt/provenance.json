@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "artifact": "default/sycophantic.blunt",
-  "authorship": "drowse's bundled default concept (drowse/data/manifolds/sycophantic.blunt), copied unchanged from the pinned drowse submodule by webui/scripts/sync-core-concepts.mjs.",
+  "authorship": "drowse's bundled default concept (drowse/data/manifolds/sycophantic.blunt), copied unchanged from the pinned drowse package by webui/scripts/sync-core-concepts.mjs.",
   "license": "AGPL-3.0-or-later",
   "source": "bundled",
   "baseline_prompts_path": "drowse/data/baseline_prompts.json",

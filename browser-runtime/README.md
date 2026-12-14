@@ -325,7 +325,7 @@ The core concepts are drowse 6.0's default roster: every bundled concept tagged 
 default probe category (epistemic, alignment, register, cultural; `session.py`
 `PROBE_CATEGORIES`), seventeen in all, among them the one-node `deceptive`,
 `refusing` and `manipulative`, which fold against the neutral mean.
-`webui/scripts/sync-core-concepts.mjs` copies them from the pinned submodule into
+`webui/scripts/sync-core-concepts.mjs` copies them from the pinned drowse package into
 `release-inputs/core-manifolds/` (rerun it after a pin bump; the release-tool tests
 fail while the copies drift). Beside them sits the hosted starter `welcoming.detached`
 (original text, CC0-1.0), which the recorded landing demo steers. Every source's

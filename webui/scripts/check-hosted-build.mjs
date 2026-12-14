@@ -7,6 +7,7 @@ import { siteDescription, siteAccent, themeColors, socialImagePath, socialImageT
 import { guidePages, htmlGuidePaths, sitePages } from "./site-content.mjs";
 import { themeInitScript } from "./site-publication.mjs";
 import { agentCatalogPaths, agentResources, releaseRobots } from "./agent-discovery.mjs";
+import { drowseVersion } from "./drowse-package.mjs";
 
 const root = resolve("dist-hosted");
 const release = process.argv.includes("--release");
@@ -56,8 +57,6 @@ const runtimeLock = JSON.parse(await readFile(
   resolve("..", "browser-runtime", "runtime-lock.json"),
   "utf8",
 ));
-const drowseSource = await readFile(resolve("..", "drowse", "drowse", "__init__.py"), "utf8");
-const drowseVersion = /__version__\s*=\s*"([^"]+)"/.exec(drowseSource)?.[1];
 assert.ok(drowseVersion, "could not resolve the Drowse source version");
 const fittingManifest = JSON.parse(await readFile(
   resolve(root, "wasm", "fitting-kernel.json"),

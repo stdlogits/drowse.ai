@@ -8,7 +8,8 @@
 #         PARITY_ROOT   ~/.drowse-parity: exports/<id> holds the q4 models' browser weights
 #         PACKS         $PARITY_ROOT/packs: output goes to $PACKS/<id>/<runtime sha256[:16]>
 #         RUNTIME_LOCK  browser-runtime/runtime-lock.json: the identity the packs bind
-#         PY            python with torch and safetensors (drowse is the submodule's)
+#         PY            python with torch and safetensors (drowse is the npm package's source,
+#                       node_modules/@stdlogits/drowse, the commit webui/package.json pins)
 #         DEVICE        cpu (default) | mps | cuda;  THREADS  torch threads (default 8)
 #         KINDS         jlens,slens,units,core
 # Exit:   0 when every pack built and validated.
@@ -39,7 +40,7 @@ fi
 OUT="$PACKS/$ID/${SHA:0:16}"
 if [ -e "$OUT" ]; then echo "$OUT exists; remove it to rebuild" >&2; exit 1; fi
 echo "=== [$ID] packs for runtime $SHA from $MODEL ($KINDS)"
-PYTHONPATH="$REPO/drowse${PYTHONPATH:+:$PYTHONPATH}" PYTHONUNBUFFERED=1 "$PY" "$HERE/build_hosted_packs.py" "$MODEL" \
+PYTHONPATH="$REPO/node_modules/@stdlogits/drowse${PYTHONPATH:+:$PYTHONPATH}" PYTHONUNBUFFERED=1 "$PY" "$HERE/build_hosted_packs.py" "$MODEL" \
   --runtime-identity "$IDENTITY" --output "$OUT" --kinds "$KINDS" \
   --device "${DEVICE:-cpu}" --threads "${THREADS:-8}" > /dev/null
 cp "$IDENTITY" "$OUT/runtime-identity.json"

@@ -160,7 +160,7 @@ try {
   const rosterDirectory = resolve(repositoryRoot, "browser-runtime/release-inputs/core-manifolds");
   const roster = [];
   for (const name of (await readdir(rosterDirectory)).sort()) {
-    const source = await readCoreManifoldSource(resolve(rosterDirectory, name), repositoryRoot);
+    const source = await readCoreManifoldSource(resolve(rosterDirectory, name));
     roster.push(`${source.namespace}/${source.name}`);
   }
   const manifoldIdentities = new Set(roster);

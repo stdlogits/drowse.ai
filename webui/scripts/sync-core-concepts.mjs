@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // drowse 6.0's default concepts as hosted core sources: every bundled manifold tagged in a default
 // probe category (drowse `session.py` PROBE_CATEGORIES: epistemic, alignment, register, cultural;
-// the one-node deceptive, refusing and manipulative among them) copied from the submodule into
+// the one-node deceptive, refusing and manipulative among them) copied from the drowse package into
 // browser-runtime/release-inputs/core-manifolds/<name>/, which the core pack builder fits in the
 // browser runtime for each model (`build-hosted-whitener.mjs --manifold-source`). Rerun after a
 // drowse pin bump; `--check` fails when the checked-in sources differ from the pinned drowse.
@@ -10,17 +10,18 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { drowsePath } from "./drowse-package.mjs";
 
 export const DEFAULT_PROBE_CATEGORIES = Object.freeze(["epistemic", "alignment", "register", "cultural"]);
 const LICENSE = "AGPL-3.0-or-later";
 
 const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
-const bundledRoot = resolve(repositoryRoot, "drowse/drowse/data/manifolds");
+const bundledRoot = drowsePath("drowse/data/manifolds");
 const targetRoot = resolve(repositoryRoot, "browser-runtime/release-inputs/core-manifolds");
 
 /** `{name: {path: text}}` for every default concept, as the release inputs hold them. */
 export async function coreConceptSources() {
-  const baselineBytes = await readFile(resolve(repositoryRoot, "drowse/drowse/data/baseline_prompts.json"));
+  const baselineBytes = await readFile(drowsePath("drowse/data/baseline_prompts.json"));
   const baselinePrompts = JSON.parse(baselineBytes.toString("utf8"));
   const sources = {};
   for (const name of (await readdir(bundledRoot)).sort()) {
@@ -42,7 +43,7 @@ export async function coreConceptSources() {
     files["provenance.json"] = `${JSON.stringify({
       schema_version: 1,
       artifact: `default/${name}`,
-      authorship: `drowse's bundled default concept (drowse/data/manifolds/${name}), copied unchanged from the pinned drowse submodule by webui/scripts/sync-core-concepts.mjs.`,
+      authorship: `drowse's bundled default concept (drowse/data/manifolds/${name}), copied unchanged from the pinned drowse package by webui/scripts/sync-core-concepts.mjs.`,
       license: LICENSE,
       source: "bundled",
       baseline_prompts_path: "drowse/data/baseline_prompts.json",
