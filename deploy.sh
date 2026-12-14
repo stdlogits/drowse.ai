@@ -34,6 +34,9 @@ if ! git merge-base --is-ancestor HEAD origin/main; then
 fi
 rev=$(git rev-parse HEAD)
 
+# The build compiles drowse's dashboard (and Ledger) from node_modules, which git status does not
+# see, so install exactly what package-lock.json pins: a local tarball tried earlier must not ship.
+npm ci --no-audit --no-fund
 
 wrangler="$PWD/webui/contact-worker/node_modules/.bin/wrangler"
 [[ -x "$wrangler" ]] || npm ci --prefix webui/contact-worker

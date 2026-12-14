@@ -1,6 +1,7 @@
 # Tooling config for the site's Python: browser-runtime build/validation tools,
-# webui release scripts, and their tests.  The Python engine itself is the
-# drowse submodule, installed with `pip install -e ./drowse`.
+# webui release scripts, and their tests.  The Python engine itself is drowse at
+# the commit webui/package.json pins (the @stdlogits/drowse package is the whole
+# repository), installed with `pip install ./node_modules/@stdlogits/drowse`.
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -13,8 +14,6 @@ filterwarnings = [
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-# The submodule carries its own ruff configuration and CI.
-extend-exclude = ["drowse"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "T20"]
