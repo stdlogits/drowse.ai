@@ -25,6 +25,14 @@
 //                     (browser-runtime/melatonin_lens_reference.py's readouts-reference.json,
 //                     hidden.bin and the linked pack files): native's residual rows through the
 //                     browser's readout code, then a generation with both families live.
+//   --unit-readings ID=DIR
+//                     DIR holds a checkpoint and browser-runtime/melatonin_units_reference.py's output
+//                     (units-reference.json, hidden-*.bin, atom-*.bin, the core and S-lens pack files
+//                     linked flat): the S read on native's rows (math isolation), the slens/ atom's
+//                     footprint and raised profile, and per case a greedy generation with two unit
+//                     probes and two slens/ probes measuring (the steered case under native's
+//                     program, gated on an slens/ probe): tokens, per-token readings, gate scores and
+//                     the aggregate against native's.
 //   --out FILE        the report as JSON (it is printed either way).
 //
 // ID names the runtime-lock model whose context and prefill chunk the run uses. The checkpoint is
@@ -51,7 +59,7 @@ const vite = await createViteServer({
   // prebundle would move away from.
   optimizeDeps: { exclude: ["@stdlogits/drowse", "@stdlogits/melatonin"] },
 });
-const directories = [...options.parity, ...options.perf, ...options.units, ...options.reuse, ...options.readouts].map((entry) => entry.directory);
+const directories = [...options.parity, ...options.perf, ...options.units, ...options.reuse, ...options.readouts, ...options.unitReadings].map((entry) => entry.directory);
 const server = createHttpServer(async (request, response) => {
   try {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
@@ -78,7 +86,7 @@ const browser = await launchReleaseToolContext({
   channel: options.channel,
   args: releaseToolGpuArgs(),
 });
-const report = { browser: browser.version(), parity: [], perf: [], units: [], reuse: [], readouts: [] };
+const report = { browser: browser.version(), parity: [], perf: [], units: [], reuse: [], readouts: [], unitReadings: [] };
 let failed = false;
 try {
   const page = browser.page;
@@ -162,6 +170,17 @@ try {
     if (!result.honestAbsence || math.layerIdsMismatched > 0 || math.aggregateIdsMismatched > 0 || math.saeIdsMismatched > 0 ||
       math.maxProbRel > 1e-3 || math.maxStrengthRel > 1e-3 || math.maxActRel > 1e-3 || math.readingsOff > 0 ||
       math.saeProbesOff > 0 || math.uncertified > 0) failed = true;
+  }
+  for (const [index, entry] of options.unitReadings.entries()) {
+    const result = await run("unitReadings", options.parity.length + options.perf.length + options.units.length + options.reuse.length + options.readouts.length + index, profile(entry.id));
+    report.unitReadings.push({ id: entry.id, ...result });
+    printUnitReadings(entry.id, result);
+    if (
+      !result.promptIdsMatch || result.atom.tokenId !== result.atom.nativeTokenId ||
+      result.cases.some((item) => !item.tokensMatch || item.maxGateErr > 1e-3)
+    ) {
+      failed = true;
+    }
   }
 } finally {
   await browser.close();
@@ -338,19 +357,38 @@ function printReadouts(id, result) {
   );
 }
 
+function printUnitReadings(id, result) {
+  const share = (bucket) =>
+    `${bucket.equal}/${bucket.compared} equal (fields ${bucket.equalFields}/${bucket.fields}), rel ≤ ${bucket.maxRel.toExponential(1)}`;
+  console.log(`${id} unit readings (${result.adapter}): prompt ids ${result.promptIdsMatch ? "=" : "≠"}`);
+  for (const item of result.isolation) console.log(`  isolation ${item.id.padEnd(8)} slens on native rows: ${share(item)}`);
+  console.log(
+    `  atom      token ${result.atom.tokenId}${result.atom.tokenId === result.atom.nativeTokenId ? "=" : "≠"} ` +
+    `footprint rel ≤ ${result.atom.rawRel.toExponential(1)}, raised rel ≤ ${result.atom.raisedRel.toExponential(1)}; ` +
+    `scales ${Object.entries(result.scaleDiff).map(([name, diff]) => `${name} ${diff.toExponential(1)}`).join(", ")}`,
+  );
+  for (const item of result.cases) {
+    console.log(
+      `  ${item.id.padEnd(9)} tokens ${item.tokensMatch ? "=" : `≠ at ${item.firstDivergence}`} (${item.tokens}/${item.nativeTokens}) ` +
+      `units ${share(item.units)}; slens ${share(item.slens)}; aggregate ${share(item.aggregate)}` +
+      (item.gatesFired === null ? "" : `; gates ${item.gatesCompared} ≤ ${item.maxGateErr.toExponential(1)} fired ${item.gatesFired}`),
+    );
+  }
+}
+
 function parseArguments(argv) {
   const parsed = {
-    parity: [], perf: [], units: [], reuse: [], readouts: [], out: null, channel: "chromium", timeoutMs: 600_000,
+    parity: [], perf: [], units: [], reuse: [], readouts: [], unitReadings: [], out: null, channel: "chromium", timeoutMs: 600_000,
     reuseChunks: ["16", "lock"], reuseTokens: 24,
     decodeTokens: 128, prefillTokens: 512, repeats: 3,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     const value = argv[index + 1];
-    if (flag === "--parity" || flag === "--perf" || flag === "--units" || flag === "--reuse" || flag === "--readouts") {
+    if (flag === "--parity" || flag === "--perf" || flag === "--units" || flag === "--reuse" || flag === "--readouts" || flag === "--unit-readings") {
       const [id, directory] = (value ?? "").split("=");
       if (!id || !directory) throw new Error(`${flag} takes ID=DIRECTORY`);
-      parsed[flag.slice(2)].push({ id, directory: resolve(directory) });
+      parsed[flag.slice(2).replace(/-([a-z])/gu, (_, letter) => letter.toUpperCase())].push({ id, directory: resolve(directory) });
     } else if (flag === "--out") parsed.out = resolve(value);
     else if (flag === "--channel") parsed.channel = value;
     else if (flag === "--decode-tokens") parsed.decodeTokens = Number(value);
@@ -361,8 +399,8 @@ function parseArguments(argv) {
     else throw new Error(`unknown argument ${flag}`);
     index += 1;
   }
-  if (parsed.parity.length + parsed.perf.length + parsed.units.length + parsed.reuse.length + parsed.readouts.length === 0) {
-    throw new Error("nothing to check: pass --parity, --perf, --units, --reuse or --readouts");
+  if (parsed.parity.length + parsed.perf.length + parsed.units.length + parsed.reuse.length + parsed.readouts.length + parsed.unitReadings.length === 0) {
+    throw new Error("nothing to check: pass --parity, --perf, --units, --reuse, --readouts or --unit-readings");
   }
   return parsed;
 }

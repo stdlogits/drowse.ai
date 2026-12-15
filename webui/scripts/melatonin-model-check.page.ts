@@ -12,7 +12,8 @@ import {
   type MelatoninGenerationPlan,
 } from "../src/hosted/runtime/melatonin/melatoninGeneration";
 import { MelatoninRuntime } from "../src/hosted/runtime/melatonin/melatoninRuntime";
-import { PreparedSteering, type SteeringModelPort, type UnitGatePort } from "../src/hosted/runtime/melatonin/steering";
+import { PreparedSteering, type ResidualGatePort, type SteeringModelPort, type UnitGatePort } from "../src/hosted/runtime/melatonin/steering";
+import type { WireAction } from "../src/hosted/runtime/melatonin/instrumentReads";
 import { scoreSequences } from "../src/hosted/runtime/melatonin/sequenceScoring";
 import {
   melatoninBlockSitesBackend,
@@ -1012,6 +1013,391 @@ export async function reuse(base: string, options: { chunks: number[]; contextTo
     }
     steered.program.free();
     return { model: reference.model, adapter: runtime.context.adapterName, variants };
+  } finally {
+    runtime.free();
+  }
+}
+
+/** What melatonin_units_reference.py writes beside a model (`units-reference.json`). */
+interface UnitReading {
+  value: number;
+  unit: string;
+  per_layer: Record<string, number>;
+  depth: { center: number[]; spread: number[]; basis: string };
+  meta?: Record<string, unknown>;
+}
+
+interface UnitReadingsReferenceCase {
+  id: string;
+  expr: string;
+  tokens: number[];
+  forwards: number;
+  scores: (Record<string, number> | null)[];
+  program_json: string | null;
+  token_rows: { token_id: number; raw_index: number | null; units: Record<string, UnitReading> | null }[];
+  slens: Record<string, UnitReading>[];
+  aggregate: { instruments?: Record<string, { readings?: Record<string, UnitReading> }> } | null;
+}
+
+interface UnitReadingsReference {
+  model: string;
+  prompt: string;
+  chat: boolean;
+  thinking: boolean | null;
+  hidden_size: number;
+  n_layers: number;
+  s_layers: number[];
+  unit_probes: Record<string, string>;
+  unit_scales: Record<string, number[]>;
+  slens_probes: Record<string, number>;
+  atom: { word: string; token_id: number; raised_layers: number[] };
+  gate: { probe: string; threshold: number; alpha: number };
+  prompt_ids: number[];
+  cases: UnitReadingsReferenceCase[];
+}
+
+/** The largest difference between two readings' numbers (value, per-layer, depth, a unit's raw
+ *  meta), and whether every field is equal: a native reading is rounded to six significant digits
+ *  (a unit's raw meta to six decimals), and so is the browser's. */
+function readingDiff(
+  browser: UnitReading | undefined,
+  native: UnitReading | undefined,
+): { diff: number; equal: boolean; worst: string; fields: number; equalFields: number } {
+  if (browser === undefined || native === undefined) {
+    return { diff: Number.POSITIVE_INFINITY, equal: false, worst: "missing", fields: 0, equalFields: 0 };
+  }
+  const pairs: [string, number, number][] = [["value", browser.value, native.value]];
+  for (const [layer, value] of Object.entries(native.per_layer)) pairs.push([`z${layer}`, browser.per_layer[layer] ?? Number.NaN, value]);
+  pairs.push(["center", browser.depth.center[0], native.depth.center[0]], ["spread", browser.depth.spread[0], native.depth.spread[0]]);
+  for (const key of ["activation", "write_norm"]) {
+    if (native.meta?.[key] !== undefined) pairs.push([key, Number(browser.meta?.[key]), Number(native.meta[key])]);
+  }
+  let diff = 0;
+  let worst = "";
+  let equalFields = 0;
+  let equal = Object.keys(browser.per_layer).length === Object.keys(native.per_layer).length &&
+    browser.unit === native.unit && browser.depth.basis === native.depth.basis;
+  for (const [name, left, right] of pairs) {
+    let gap = Math.abs(left - right) / Math.max(1, Math.abs(right));
+    if (Number.isNaN(gap)) gap = Number.POSITIVE_INFINITY;
+    if (gap > diff) {
+      diff = gap;
+      worst = `${name} ${left} vs ${right}`;
+    }
+    if (left === right) equalFields += 1;
+    else equal = false;
+  }
+  return { diff, equal, worst, fields: pairs.length, equalFields };
+}
+
+/**
+ * Units and `slens/` parity against melatonin_units_reference.py: the browser's S read on native's
+ * own block-output rows (math isolation), the `slens/` atom's footprint and raised profile, then a
+ * greedy generation per case on melatonin with the units and `slens/` families measuring (native's
+ * program run as given; the gate on the `slens/` probe bound as the backend binds it), its tokens,
+ * per-token readings, gate scores and aggregate compared with native's.
+ */
+export async function unitReadings(base: string, options: { prefillChunk: number; contextTokens: number }) {
+  const { decodeFp32Safetensors } = await import("../src/hosted/artifacts/safetensors");
+  const { SlensReader, slensSource, slensReads, slensGatePort, slensReading } = await import("../src/hosted/runtime/melatonin/slensReads");
+  const { unitReads, rawUnitGateSpecs } = await import("../src/hosted/runtime/melatonin/unitReads");
+  const { GenerationMeasurements } = await import("../src/hosted/runtime/melatonin/instrumentReads");
+  const { melatoninSites } = await import("../src/hosted/runtime/melatonin/steering");
+  const { melatoninUnitSource } = await import("../src/hosted/runtime/melatonin/unitSource");
+  const { unitTapScale } = await import("../src/hosted/runtime/units/unitProgram");
+  const { DEFAULT_LENS_BAND } = await import("../src/hosted/runtime/units/lensReads");
+  const { sTokenResolver } = await import("../src/hosted/runtime/units/packSource");
+  const { parseSteeringExpression } = await import("../src/hosted/runtime/steeringExpression");
+  const { raiseLensRead } = await import("../src/hosted/runtime/browserCorePack");
+  const core = await loadDrowseCore();
+  const reference = await (await fetch(`${base}/units-reference.json`)).json() as UnitReadingsReference;
+  const bytes = async (name: string) => {
+    const response = await fetch(`${base}/${name}`);
+    if (!response.ok) throw new Error(`${name}: ${response.status}`);
+    return new Uint8Array(await response.arrayBuffer());
+  };
+  const json = async (name: string) => JSON.parse(new TextDecoder().decode(await bytes(name)));
+  const runtime = await MelatoninRuntime.load(new HttpRangeWeightSource(base), {
+    maxSequence: options.contextTokens,
+    prefillChunkSize: options.prefillChunk,
+  });
+  try {
+    const d = reference.hidden_size;
+    const nLayers = reference.n_layers;
+    // The packs, as the registry hands them to the units members (`compilerUnitsPackSource`).
+    const statsSidecar = await json("core-neutral-statistics.json");
+    // Any-rank fp32 tensors, flat (the neutral statistics hold rank-3 ones).
+    const stats = await bytes(`core-${statsSidecar.tensor_file}`);
+    const header = JSON.parse(new TextDecoder().decode(stats.subarray(8, 8 + Number(new DataView(stats.buffer, stats.byteOffset).getBigUint64(0, true)))));
+    const dataStart = 8 + Number(new DataView(stats.buffer, stats.byteOffset).getBigUint64(0, true));
+    const tensor = (name: string) => {
+      const [start, end] = header[name].data_offsets as [number, number];
+      return new Float32Array(stats.slice(dataStart + start, dataStart + end).buffer);
+    };
+    const slensPack = await json("slens-pack.json");
+    const embeddingRecord = await json("slens-embedding-statistics.json");
+    const embedding = decodeFp32Safetensors(await bytes("slens-embedding-statistics.safetensors"));
+    const maskBytes = await bytes("slens-embedding-statistics.mask.u32");
+    const matrices = new Map<number, Float32Array>();
+    const packs = {
+      band: DEFAULT_LENS_BAND,
+      async statistics() {
+        return {
+          statistics: {
+            documents: statsSidecar.n_documents,
+            neuronMean: tensor("neuron_mean"),
+            neuronScale: tensor("neuron_scale"),
+            headMean: tensor("head_mean"),
+            headScale: tensor("head_scale"),
+          },
+          absent: null,
+        };
+      },
+      async means() { return { out: tensor("out_mean"), mid: tensor("mid_mean") }; },
+      lens: (family: "R" | "S") => family !== "S" ? null : {
+        source: "pack:slens",
+        identity: slensPack.lens_identity as string,
+        sites: ["out" as const],
+        layers: () => reference.s_layers,
+        async fetch(_site: "out" | "mid", layer: number) {
+          let matrix = matrices.get(layer);
+          if (matrix === undefined) {
+            matrix = decodeFp32Safetensors(await bytes(`slens-out.layer-${layer}.safetensors`)).tensor(`layer_${layer}`, [d, d]).data;
+            matrices.set(layer, matrix);
+          }
+          return matrix;
+        },
+      },
+      async embeddingStatistics() {
+        return {
+          meanE: embedding.tensor("mean_E", [d]).data,
+          sigmaE: embedding.tensor("sigma_E", [d, d]).data,
+          mask: new Uint32Array(maskBytes.buffer, maskBytes.byteOffset, maskBytes.byteLength / 4),
+          embeddingScale: embeddingRecord.embedding_scale as number,
+          source: embeddingRecord.mask.source as string,
+          detail: embeddingRecord.mask.detail as string,
+          maskDigest: embeddingRecord.mask_digest as string,
+        };
+      },
+    };
+    const model = runtime.model;
+    const reader = new SlensReader(slensSource(packs, model)!);
+    const layers = reference.s_layers;
+    const probeIds = Object.values(reference.slens_probes);
+    const probeNames = Object.keys(reference.slens_probes);
+
+    // Math isolation: the S read on native's own rows, every forward of every case.
+    const isolation = [];
+    for (const entry of reference.cases) {
+      const hidden = await fetchF32(`${base}/hidden-${entry.id}.bin`);
+      let equal = 0;
+      let compared = 0;
+      let diff = 0;
+      let worst = "";
+      let fields = 0;
+      let equalFields = 0;
+      for (let forward = 0; forward < entry.forwards; forward += 1) {
+        const offset = forward * layers.length * d;
+        const rows = await reader.probeRows((layer) => {
+          const index = layers.indexOf(layer);
+          return hidden.subarray(offset + index * d, offset + (index + 1) * d);
+        }, probeIds);
+        probeNames.forEach((name, p) => {
+          const result = readingDiff(slensReading(rows[p], layers) as UnitReading, entry.slens[forward][name]);
+          compared += 1;
+          fields += result.fields;
+          equalFields += result.equalFields;
+          if (result.equal) equal += 1;
+          if (result.diff > diff) worst = result.worst;
+          diff = Math.max(diff, result.diff);
+        });
+      }
+      isolation.push({ id: entry.id, compared, equal, maxRel: diff, worst, fields, equalFields });
+    }
+
+    // The atom: its footprint K ẽ through the unit source (the token resolved by the runtime's
+    // tokenizer, as the backend resolves it) and its raised profile through the core pack's
+    // whitener (the compiler's `raisedLensReads`).
+    const unitSource = await melatoninUnitSource(model, packs, {
+      modelId: reference.model,
+      resolveToken: sTokenResolver(
+        { tokenizeText: async (text) => runtime.tokenize(text), tokenTexts: async (ids) => ids.map((id) => runtime.decode([id])) },
+        () => runtime.vocabSize,
+      ),
+    });
+    await unitSource.prepare(parseSteeringExpression(`1 slens/${reference.atom.word}`, { manifolds: [] }));
+    const atom = unitSource.slensAtom(reference.atom.word)!;
+    const nativeRaw = await fetchF32(`${base}/atom-raw.bin`);
+    const nativeRaised = await fetchF32(`${base}/atom-raised.bin`);
+    const whitenerSidecar = await json("core-neutral-whitener.json");
+    const whitenerTensors = decodeFp32Safetensors(await bytes("core-neutral-whitener.safetensors"));
+    let rawRel = 0;
+    let raisedRel = 0;
+    layers.forEach((layer, index) => {
+      const raw = atom.directions.get(layer)!;
+      rawRel = Math.max(rawRel, rel(raw, nativeRaw.subarray(index * d, (index + 1) * d)));
+      const prefix = `layer_${layer}`;
+      const rank = whitenerTensors.description.shapes.get(`${prefix}.basis`)![0];
+      const raised = raiseLensRead({
+        columns: d,
+        rank,
+        ridge: whitenerSidecar.ridge_per_layer[String(layer)],
+        mean: Float64Array.from(whitenerTensors.tensor(`${prefix}.mean`, [d]).data),
+        basis: Float64Array.from(whitenerTensors.tensor(`${prefix}.basis`, [rank, d]).data),
+        eigenvalues: Float64Array.from(whitenerTensors.tensor(`${prefix}.eigenvalues`, [rank]).data),
+        inverseScales: Float64Array.from(whitenerTensors.tensor(`${prefix}.inverse_scales`, [rank]).data),
+      }, raw);
+      const at = reference.atom.raised_layers.indexOf(layer);
+      raisedRel = Math.max(raisedRel, rel(raised, nativeRaised.subarray(at * d, (at + 1) * d)));
+    });
+
+    // The units: each probe's tap and scale as the compiler serves them, raw firing through
+    // drowse-core's UnitGate at scale 1.
+    const unitProbes = new Map<string, { unit: { kind: "neuron" | "head"; layer: number; index: number }; scale: ReturnType<typeof unitTapScale> }>();
+    const scaleDiff: Record<string, number> = {};
+    for (const [name, selector] of Object.entries(reference.unit_probes)) {
+      const match = /^(neuron|head)\/L(\d+)[nh](\d+)$/u.exec(selector)!;
+      const unit = { kind: match[1] as "neuron" | "head", layer: Number(match[2]), index: Number(match[3]) };
+      const scale = unitTapScale(unitSource.scales!, unitSource.spec!, unit);
+      unitProbes.set(name, { unit, scale });
+      const values = typeof scale.value === "number" ? [scale.value] : [...scale.value];
+      scaleDiff[name] = Math.max(...values.map((value, i) => Math.abs(value - reference.unit_scales[name][i]) / Math.abs(reference.unit_scales[name][i])));
+    }
+    const rawGates = await runtime.unitGates(rawUnitGateSpecs(unitProbes));
+    const sites = melatoninSites(model as unknown as SteeringModelPort);
+
+    const input: MelatoninGenerationPlan["input"] = reference.chat
+      ? { kind: "chat", messages: [{ role: "user", content: reference.prompt }] }
+      : { kind: "raw", prompt: reference.prompt };
+    const thinkingProfile = reference.chat ? runtime.thinkingProfile() : null;
+    const thinking = thinkingProfile !== null && reference.thinking !== false;
+    const promptIds = runtime.renderPrompt({ input, thinking }).ids;
+    const cases = [];
+    for (const entry of reference.cases) {
+      const program = entry.program_json === null ? null : core.Program.fromJson(entry.program_json);
+      const residual = new Map<string, ResidualGatePort>();
+      if (program !== null) {
+        for (const read of program.reads()) {
+          const tokenId = reference.slens_probes[read.probe];
+          if (tokenId !== undefined) residual.set(read.probe, slensGatePort(read.probe, tokenId, reader));
+        }
+      }
+      const families = [
+        unitReads(unitProbes, rawGates, { live: true, nLayers, sites }),
+        slensReads(new Map(Object.entries(reference.slens_probes)), reader, { live: true }),
+      ].filter((family) => family !== null);
+      const measurements = new GenerationMeasurements(families, {
+        bindings: { steering: entry.expr || null, lensSources: { S: "pack:slens" } },
+        returnAggregate: true,
+        specialTokenIds: runtime.specialTokenIds,
+      });
+      let prepared: PreparedSteering | null = null;
+      const engine: MelatoninGenerationEngine = Object.create(runtime, {
+        prepareSteering: {
+          value: async (compiled: CompiledMelatoninSteering | null, extraActions: readonly WireAction[] = []) => {
+            prepared?.free();
+            prepared = await PreparedSteering.prepare(
+              model as unknown as SteeringModelPort,
+              compiled?.program ?? null,
+              compiled?.gates ?? {},
+              { record: true, extraReads: extraActions },
+            );
+            return prepared;
+          },
+        },
+      });
+      const tokens: number[] = [];
+      const tokenReadings: { raw: number; units?: Record<string, UnitReading>; lens?: Record<string, UnitReading> }[] = [];
+      const result = await streamMelatoninGeneration(engine, {
+        input,
+        thinking,
+        thinkingProfile,
+        sampling: { temperature: 0, max_tokens: 32 },
+        hookProgram: program === null ? null : { program, gates: { residual } },
+        onRawToken: (row) => { if (row.tokenId !== null) tokens.push(row.tokenId); },
+      }, (token) => {
+        const envelope = token.measurements as { instruments?: Record<string, { readings?: Record<string, UnitReading> }> } | null | undefined;
+        tokenReadings.push({
+          raw: token.rawIndex ?? -1,
+          units: envelope?.instruments?.units?.readings,
+          lens: envelope?.instruments?.lens?.readings,
+        });
+      }, () => false, measurements);
+      const firstDivergence = entry.tokens.findIndex((token, index) => tokens[index] !== token);
+      const tokensMatch = firstDivergence === -1 && tokens.length === entry.tokens.length;
+      // Per-token readings over the tokens both runs emitted alike.
+      const agreeing = tokensMatch ? entry.tokens.length : Math.max(firstDivergence, 0);
+      type Bucket = { compared: number; equal: number; maxRel: number; worst: string; fields: number; equalFields: number };
+      const bucket = (): Bucket => ({ compared: 0, equal: 0, maxRel: 0, worst: "", fields: 0, equalFields: 0 });
+      const compare = { units: bucket(), slens: bucket() };
+      const add = (into: Bucket, result: ReturnType<typeof readingDiff>) => {
+        into.compared += 1;
+        into.fields += result.fields;
+        into.equalFields += result.equalFields;
+        if (result.equal) into.equal += 1;
+        if (result.diff > into.maxRel) into.worst = result.worst;
+        into.maxRel = Math.max(into.maxRel, result.diff);
+      };
+      const nativeByRaw = new Map(entry.token_rows.map((row) => [row.raw_index, row]));
+      for (const row of tokenReadings) {
+        if (row.raw < 0 || row.raw >= agreeing) continue;
+        const native = nativeByRaw.get(row.raw);
+        for (const name of unitProbes.keys()) add(compare.units, readingDiff(row.units?.[name], native?.units?.[name]));
+        for (const name of probeNames) add(compare.slens, readingDiff(row.lens?.[name], entry.slens[row.raw]?.[name]));
+      }
+      // Gate scores: each forward's, against native's (exact values, not rounded).
+      const records = (prepared as PreparedSteering | null)?.records ?? [];
+      let gateErr = 0;
+      let gatesCompared = 0;
+      records.forEach((record, index) => {
+        if (index >= agreeing) return;
+        for (const [key, value] of Object.entries(record.scores ?? {})) {
+          const native = entry.scores[index]?.[key];
+          if (native === undefined) {
+            gateErr = Number.POSITIVE_INFINITY;
+            continue;
+          }
+          gatesCompared += 1;
+          gateErr = Math.max(gateErr, Math.abs(value - native) / Math.max(1, Math.abs(native)));
+        }
+      });
+      // The aggregate (the last content token's forward).
+      const aggregate = bucket();
+      if (tokensMatch) {
+        const browserAggregate = result.measurements as { instruments?: Record<string, { readings?: Record<string, UnitReading> }> } | undefined;
+        for (const family of ["units", "lens"]) {
+          for (const [name, native] of Object.entries(entry.aggregate?.instruments?.[family]?.readings ?? {})) {
+            add(aggregate, readingDiff(browserAggregate?.instruments?.[family]?.readings?.[name], native));
+          }
+        }
+      }
+      cases.push({
+        id: entry.id,
+        expr: entry.expr,
+        tokensMatch,
+        firstDivergence,
+        tokens: tokens.length,
+        nativeTokens: entry.tokens.length,
+        units: compare.units,
+        slens: compare.slens,
+        gatesCompared,
+        maxGateErr: gateErr,
+        gatesFired: program === null ? null : records.slice(1, agreeing).map((record) => record.frame.slice(1).map(Number).join("")).join(""),
+        aggregate,
+        text: result.text,
+      });
+      (prepared as PreparedSteering | null)?.free();
+      program?.free();
+    }
+    return {
+      model: reference.model,
+      adapter: runtime.context.adapterName,
+      promptIdsMatch: JSON.stringify(promptIds) === JSON.stringify(reference.prompt_ids),
+      isolation,
+      atom: { tokenId: atom.tokenId, nativeTokenId: reference.atom.token_id, rawRel, raisedRel },
+      scaleDiff,
+      cases,
+    };
   } finally {
     runtime.free();
   }
