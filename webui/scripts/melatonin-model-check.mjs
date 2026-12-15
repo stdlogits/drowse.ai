@@ -21,6 +21,10 @@
 //                     16,lock: "lock" is the runtime lock's), and turn 2 under the naive
 //                     longest-prefix rule (a finding); tokens and every forward's logits are
 //                     compared with the fresh run, bit for bit.
+//   --readouts ID=DIR the live R-lens and SAE readouts against native drowse
+//                     (browser-runtime/melatonin_lens_reference.py's readouts-reference.json,
+//                     hidden.bin and the linked pack files): native's residual rows through the
+//                     browser's readout code, then a generation with both families live.
 //   --out FILE        the report as JSON (it is printed either way).
 //
 // ID names the runtime-lock model whose context and prefill chunk the run uses. The checkpoint is
@@ -47,7 +51,7 @@ const vite = await createViteServer({
   // prebundle would move away from.
   optimizeDeps: { exclude: ["@stdlogits/drowse", "@stdlogits/melatonin"] },
 });
-const directories = [...options.parity, ...options.perf, ...options.units, ...options.reuse].map((entry) => entry.directory);
+const directories = [...options.parity, ...options.perf, ...options.units, ...options.reuse, ...options.readouts].map((entry) => entry.directory);
 const server = createHttpServer(async (request, response) => {
   try {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
@@ -74,7 +78,7 @@ const browser = await launchReleaseToolContext({
   channel: options.channel,
   args: releaseToolGpuArgs(),
 });
-const report = { browser: browser.version(), parity: [], perf: [], units: [], reuse: [] };
+const report = { browser: browser.version(), parity: [], perf: [], units: [], reuse: [], readouts: [] };
 let failed = false;
 try {
   const page = browser.page;
@@ -149,6 +153,15 @@ try {
     report.reuse.push({ id: entry.id, ...result });
     printReuse(entry.id, result);
     if (result.variants.some((item) => item.turns.some((turn) => !turn.tokensMatch || !turn.logitsBitwise || turn.reuseStart <= 0))) failed = true;
+  }
+  for (const [index, entry] of options.readouts.entries()) {
+    const result = await run("readouts", options.parity.length + options.perf.length + options.units.length + options.reuse.length + index, profile(entry.id));
+    report.readouts.push({ id: entry.id, ...result });
+    printReadouts(entry.id, result);
+    const { math } = result;
+    if (!result.honestAbsence || math.layerIdsMismatched > 0 || math.aggregateIdsMismatched > 0 || math.saeIdsMismatched > 0 ||
+      math.maxProbRel > 1e-3 || math.maxStrengthRel > 1e-3 || math.maxActRel > 1e-3 || math.readingsOff > 0 ||
+      math.saeProbesOff > 0 || math.uncertified > 0) failed = true;
   }
 } finally {
   await browser.close();
@@ -290,16 +303,51 @@ function printReuse(id, result) {
   }
 }
 
+function printReadouts(id, result) {
+  const line = (label, tally) =>
+    `  ${label.padEnd(5)} lens rows ${tally.layerRows} ids exact ${tally.layerIdsExact} (non-tie ${tally.layerIdsMismatched}), ` +
+    `p rel ≤ ${tally.maxProbRel.toExponential(1)}; aggregate ${tally.aggregateRows} exact ${tally.aggregateIdsExact} ` +
+    `(non-tie ${tally.aggregateIdsMismatched}) strength rel ≤ ${tally.maxStrengthRel.toExponential(1)} ` +
+    `com ≤ ${tally.maxComAbs.toExponential(1)} spread ≤ ${tally.maxSpreadAbs.toExponential(1)}; readings ${tally.readings} ` +
+    `rounded ≠ ${tally.readingDiffs}, off > 1e-3 ${tally.readingsOff} (rel ≤ ${tally.maxReadingRel.toExponential(1)}); token text ≠ ${tally.textMismatches}; ` +
+    `sae ${tally.saeRows} exact ${tally.saeIdsExact} (non-tie ${tally.saeIdsMismatched}) act rel ≤ ${tally.maxActRel.toExponential(1)} ` +
+    `probes rounded ≠ ${tally.saeProbeDiffs}, off ${tally.saeProbesOff} (rel ≤ ${tally.maxSaeProbeRel.toExponential(1)}); uncertified ${tally.uncertified}; ` +
+    `median ${tally.medianMs === null ? "-" : tally.medianMs.toFixed(1)} ms`;
+  console.log(
+    `${id} readouts (${result.adapter}): lens ${result.lens} (${result.fitted} layers), sae ${result.sae}, ` +
+    `prompt ids ${result.promptIdsMatch ? "=" : "≠"}, absent families measure nothing ${result.honestAbsence ? "yes" : "NO"}`,
+  );
+  if (!result.lens && !result.sae) {
+    console.log(`  e2e   tokens ${result.e2e.tokensMatch ? "=" : `≠ at ${result.e2e.firstDivergence}`} (${result.e2e.tokens})`);
+    return;
+  }
+  console.log(
+    `  reads one lensRead ${result.timing.singleMs.toFixed(2)} ms, ${result.fitted} at once ${result.timing.concurrentMs.toFixed(1)} ms, ` +
+    `${result.timing.readsPerToken.toFixed(1)} per token; logit lens over ${result.fitted} rows in one read ${result.timing.multiRowMs.toFixed(1)} ms`,
+  );
+  console.log(line("math", result.math));
+  console.log(
+    `  e2e   tokens ${result.e2e.tokensMatch ? "=" : `≠ at ${result.e2e.firstDivergence}`} (${result.e2e.tokens}, compared ${result.e2e.compared}); ` +
+    `decode ${result.e2e.plainDecodeTokPerS?.toFixed(1)} → ${result.e2e.measuredDecodeTokPerS?.toFixed(1)} tok/s live`,
+  );
+  console.log(line("e2e", result.e2e));
+  const aggregate = result.aggregate;
+  console.log(
+    `  aggregate (token ${aggregate.index}): readings rounded ≠ ${aggregate.readingDiffs}/${aggregate.readings}, off ${aggregate.readingsOff}; ` +
+    `sae probes rounded ≠ ${aggregate.saeProbeDiffs}, off ${aggregate.saeProbesOff}`,
+  );
+}
+
 function parseArguments(argv) {
   const parsed = {
-    parity: [], perf: [], units: [], reuse: [], out: null, channel: "chromium", timeoutMs: 600_000,
+    parity: [], perf: [], units: [], reuse: [], readouts: [], out: null, channel: "chromium", timeoutMs: 600_000,
     reuseChunks: ["16", "lock"], reuseTokens: 24,
     decodeTokens: 128, prefillTokens: 512, repeats: 3,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     const value = argv[index + 1];
-    if (flag === "--parity" || flag === "--perf" || flag === "--units" || flag === "--reuse") {
+    if (flag === "--parity" || flag === "--perf" || flag === "--units" || flag === "--reuse" || flag === "--readouts") {
       const [id, directory] = (value ?? "").split("=");
       if (!id || !directory) throw new Error(`${flag} takes ID=DIRECTORY`);
       parsed[flag.slice(2)].push({ id, directory: resolve(directory) });
@@ -313,8 +361,8 @@ function parseArguments(argv) {
     else throw new Error(`unknown argument ${flag}`);
     index += 1;
   }
-  if (parsed.parity.length + parsed.perf.length + parsed.units.length + parsed.reuse.length === 0) {
-    throw new Error("nothing to check: pass --parity, --perf, --units or --reuse");
+  if (parsed.parity.length + parsed.perf.length + parsed.units.length + parsed.reuse.length + parsed.readouts.length === 0) {
+    throw new Error("nothing to check: pass --parity, --perf, --units, --reuse or --readouts");
   }
   return parsed;
 }

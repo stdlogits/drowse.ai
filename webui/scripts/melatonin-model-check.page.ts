@@ -25,6 +25,8 @@ import { parseUnit } from "../src/hosted/runtime/units/unitReader";
 import type { UnitScales } from "../src/hosted/runtime/units/scales";
 import { anatomyTapLayout, f32Tensor } from "../src/hosted/runtime/modelBackend";
 
+export { readouts } from "./melatonin-readouts-check.page";
+
 type Control = {
   prompt: boolean; generated: boolean; thinking: boolean; response: boolean;
   first_n: number | null; after_n: number | null;
