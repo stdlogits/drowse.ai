@@ -116,6 +116,23 @@ export class BrowserInstrumentRuntime {
     }
   }
 
+  /** Whether each token carries the R-lens readout and the attached `jlens/` and `slens/`
+   *  probes' readings (native's lens live switch). Not served on melatonin yet. */
+  lensLiveEnabled(): boolean {
+    return false;
+  }
+
+  /** The layers the live R-lens readout reads, or null for every fitted one. */
+  lensLiveLayers(): number[] | null {
+    return null;
+  }
+
+  /** Whether each token carries the SAE readout and the attached `sae/` probes' readings (native's
+   *  SAE live switch). Not served on melatonin yet. */
+  saeLiveEnabled(): boolean {
+    return false;
+  }
+
   hasLiveReadout(): boolean {
     const geometryLive = this.compiler.geometryLiveEnabled();
     return this.compiler.listProbes().some((probe) => probe.family !== "geometry" || geometryLive);

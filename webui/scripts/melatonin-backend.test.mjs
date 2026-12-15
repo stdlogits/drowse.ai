@@ -123,6 +123,7 @@ function scriptedCompiler(core) {
     geometryLiveEnabled: () => false,
     layerCount: () => 2,
     instrumentDescriptor: () => ({ jlens: null, sae: null }),
+    setProbeGates() {},
   };
 }
 

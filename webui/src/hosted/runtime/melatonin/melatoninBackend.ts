@@ -61,7 +61,7 @@ import { BrowserUnitsService, type UnitsNodeReplayPort } from "../units/unitsSer
 import { sTokenResolver } from "../units/packSource";
 import { scoreSequences, type SequenceScoringRequest } from "./sequenceScoring";
 import { loadDrowseCore } from "../drowseCore";
-import { generationMeasurements } from "./instrumentFamilies";
+import { generationMeasurements, probeGateSource } from "./instrumentFamilies";
 import type { ProbeRequest } from "@stdlogits/drowse/webui/lib/types";
 
 /** The slice of a `MelatoninRuntime` the backend drives (a test hands in a scripted one). */
@@ -146,6 +146,11 @@ export class MelatoninBackend implements BrowserModelBackend {
         : null;
       throwIfAborted(request.signal);
       this.blockSitesBackend = blockSites;
+      // Gates on attached lens and SAE probes read them through their families on this model.
+      compiler.setProbeGates(probeGateSource({
+        compiler: () => this.compiler ?? compiler,
+        model: runtime.model ?? null,
+      }));
       // Unit atoms compile from the core pack's neutral unit statistics and the loaded weights
       // (the compiler carries the source across manifold refreshes); the units service replaces
       // it below on a model with unit sites.
@@ -341,7 +346,7 @@ export class MelatoninBackend implements BrowserModelBackend {
       streamGeneration: async (plan, onToken) => {
         this.stopRequested = false;
         const measurements = this.compiler === null ? null : await generationMeasurements(
-          { compiler: this.compiler, instruments: this.instruments, plan },
+          { compiler: this.compiler, instruments: this.instruments, model: runtime.model ?? null, plan },
           runtime.specialTokenIds,
         );
         const result = await streamMelatoninGeneration(runtime, plan, onToken, () => this.stopRequested, measurements);

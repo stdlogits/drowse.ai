@@ -173,6 +173,10 @@ export interface BrowserMelatoninSteering {
   readonly steeringDepth: number;
 }
 
+/** A gate's reading of an attached lens or SAE probe on the loaded engine, or null where the
+ *  engine cannot read it. */
+export type BrowserProbeGateSource = (probe: Exclude<ProbeInfo, { family: "geometry" | "units" }>) => ResidualGatePort | null;
+
 /** The steering and probe capacities the hosted API answers with. melatonin has no fixed slot
  *  table; these are the limits the browser has always enforced (the block-sites-v6 standard
  *  profile's), kept so the same requests succeed and fail as before. Curves take up to
@@ -232,6 +236,7 @@ export class BrowserFeasibilityCorePackCompiler {
   private unitSource: BrowserUnitProgramSource | null = null;
   private unitSourceVersion = 0;
   private readonly attachedProbes = new Map<string, ProbeInfo>();
+  private probeGates: BrowserProbeGateSource | null = null;
   /** drowse-core's `GeometryProbe` of each attached geometry probe, by name. */
   private readonly coreGeometryProbes = new Map<
     string,
@@ -360,6 +365,7 @@ export class BrowserFeasibilityCorePackCompiler {
     // The loaded model's unit sites outlive a manifold refresh (unit and slens/ probes
     // re-attach to the new compiler through them).
     next.setUnitSource(this.unitSource);
+    next.setProbeGates(this.probeGates);
     return next;
   }
 
@@ -1062,6 +1068,14 @@ export class BrowserFeasibilityCorePackCompiler {
     this.melatoninProgram = null;
   }
 
+  /** How a gate reads an attached lens or SAE probe on the loaded engine (its instrument family's
+   *  residual reading, `melatonin/instrumentFamilies.ts`); null, or a source answering null for a
+   *  probe, leaves gates on that probe refused. A manifold refresh carries it over. */
+  setProbeGates(source: BrowserProbeGateSource | null): void {
+    this.probeGates = source;
+    this.melatoninProgram = null;
+  }
+
   /** `expression` composed by drowse-core for melatonin, with `probeRequests` attached for the
    *  compile (else the session's attached probes). The last result is kept: the same expression,
    *  probes and unit source answer the same objects. */
@@ -1175,7 +1189,8 @@ export class BrowserFeasibilityCorePackCompiler {
 
   /** The program's gates by the probe each reads (native `resolve_gates`): a unit tap for any
    *  unit, attached or not; an attached geometry probe through drowse-core's `GeometryProbe`. A
-   *  probe nothing attached never fires. Gates on lens and SAE probes are not served yet. */
+   *  probe nothing attached never fires; an attached lens or SAE probe through the engine's probe
+   *  gates (`setProbeGates`), refused where it has none. */
   private melatoninGates(program: CoreProgram): {
     unitGates: Map<string, MelatoninUnitGateSpec>;
     residualGates: Map<string, ResidualGatePort>;
@@ -1200,10 +1215,15 @@ export class BrowserFeasibilityCorePackCompiler {
       }
       if (attached === undefined) continue;
       if (attached.family !== "geometry") {
-        throw Object.assign(
-          coreError("STEERING_GATE_UNAVAILABLE", `Gates on ${attached.family} probes are not available on melatonin yet (${name})`),
-          { status: 422, recoverable: true },
-        );
+        const port = this.probeGates?.(attached) ?? null;
+        if (port === null) {
+          throw Object.assign(
+            coreError("STEERING_GATE_UNAVAILABLE", `Gates on ${attached.family} probes are not available on melatonin yet (${name})`),
+            { status: 422, recoverable: true },
+          );
+        }
+        residualGates.set(name, port);
+        continue;
       }
       const probe = this.coreGeometryProbe(name, attached);
       residualGates.set(name, {
