@@ -1,0 +1,281 @@
+// A drowse-core steering program prepared on one melatonin model: the TypeScript port of drowse's
+// reference host loop (`drowse/generation/melatonin.py`, `MelatoninSteering`).
+//
+// The program is emitted once as melatonin hook-program wire v1 (`Program.toMelatoninWire`) and
+// prepared once. Before each forward `begin` evaluates the program's controls (`Program.frame`)
+// from the prefill flag, the thinking phase, the decode step and the last forward's gate scores,
+// and sets melatonin's per-action mask (`MelatoninWire.mask`). After it, `score` turns the
+// forward's readbacks into the gate scores of the next forward: a unit tap through drowse-core's
+// `UnitGate`, a residual read through the probe's host reading (a geometry probe's
+// `GeometryProbe.gateValue`, a lens probe's scorer). No gate fires in the prefill (it has no last
+// forward), and a decode step's gates read the previous forward's last row: the one-forward lag
+// drowse's torch loop has.
+
+import type {
+  GateSource,
+  LayerVectors,
+  MelatoninSites,
+  ReadOp,
+  SparseDown,
+  WireRead,
+} from "@stdlogits/drowse/core";
+
+/** The slice of a drowse-core `Program` a generation drives. */
+export interface SteeringProgramPort {
+  readonly isEmpty: boolean;
+  frame(prefill: boolean, thinking: boolean, genStep: number, scores?: Map<string, number> | null): Uint8Array;
+  gateSources(): GateSource[];
+  reads(): ReadOp[];
+  melatoninDownNeeded(): Record<number, number[]>;
+  toMelatoninWire(sites: MelatoninSites, sparseDown?: SparseDown | null): SteeringWirePort;
+}
+
+/** The slice of a `MelatoninWire` a generation drives. */
+export interface SteeringWirePort {
+  readonly json: string;
+  readonly buffers: Float32Array[];
+  mask(frame: Uint8Array): Uint8Array;
+  reads(): WireRead[];
+  free(): void;
+}
+
+/** A unit probe's gate reading (drowse-core's `UnitGate`). */
+export interface UnitGatePort {
+  value(act: ArrayLike<number>, proj?: ArrayLike<number> | null): number;
+}
+
+/** A residual probe's gate reading: a geometry probe (drowse-core's `GeometryProbe`), or a lens
+ *  probe scored over its resident matrices. */
+export interface ResidualGatePort {
+  /** The layers the probe reads `resid_post` at. */
+  readonly layers: ArrayLike<number>;
+  gateValue(hidden: LayerVectors, key: string): number | undefined | Promise<number | undefined>;
+}
+
+/** What the program's gates read: each unit probe's reading and each residual probe's, by the
+ *  probe name the program reads (`Program.reads()[i].probe`). A gate on a probe neither covers
+ *  stays shut, as a gate naming no attached probe does in drowse. */
+export interface SteeringGateBindings {
+  readonly units?: ReadonlyMap<string, UnitGatePort>;
+  readonly residual?: ReadonlyMap<string, ResidualGatePort>;
+}
+
+export interface TensorReadPort {
+  data: Float32Array;
+  shape: number[];
+}
+
+export interface PreparedHooksPort {
+  setActive(mask: ArrayLike<boolean | number>): void;
+  free(): void;
+}
+
+/** The slice of a `MelatoninModel` a steering program is prepared on. */
+export interface SteeringModelPort {
+  readonly info: { num_layers: number; hidden_size: number };
+  sites(): { name: string; layer: number | null; unit_width: number | null }[];
+  neuronWeights(layer: number, neuronIds: number[]): Promise<{ dModel: number; down: Float32Array }>;
+  prepareHooksFromWire(json: string, buffers?: ArrayLike<Float32Array>): PreparedHooksPort;
+}
+
+/** One layer's sites for `toMelatoninWire`, from melatonin's `sites()`: a head's width in `attn.z`
+ *  (0 without heads to tap) and whether a norm follows `attn.proj` or `mlp.proj`. */
+export function melatoninSites(
+  model: SteeringModelPort,
+  residualProbes: ReadonlyMap<string, ResidualGatePort> = new Map(),
+): MelatoninSites {
+  const layers = model.info.num_layers;
+  const headDim = new Array<number>(layers).fill(0);
+  const names = new Set<string>();
+  for (const site of model.sites()) {
+    names.add(site.name);
+    if (site.layer !== null && site.name === `blocks.${site.layer}.attn.z`) {
+      headDim[site.layer] = site.unit_width ?? 0;
+    }
+  }
+  return {
+    dModel: model.info.hidden_size,
+    layers: headDim.map((width, layer) => ({
+      headDim: width,
+      attnProj: names.has(`blocks.${layer}.attn.proj`),
+      mlpProj: names.has(`blocks.${layer}.mlp.proj`),
+    })),
+    residualProbes: Object.fromEntries(
+      [...residualProbes].map(([name, probe]) => [name, Array.from(probe.layers)]),
+    ),
+  };
+}
+
+/** What one forward ran under, for a parity check or a trace. */
+export interface SteeringForwardRecord {
+  prefill: boolean;
+  thinking: boolean;
+  genStep: number;
+  frame: boolean[];
+  scores: Record<string, number> | null;
+}
+
+export class PreparedSteering {
+  readonly hooks: PreparedHooksPort;
+  private readonly wire: SteeringWirePort;
+  private readonly wireReads: WireRead[];
+  private readonly probeNames: string[];
+  private readonly sources: GateSource[];
+  private scores: Map<string, number> | null = null;
+  /** Each forward's frame and scores since the last `reset`, when recording. */
+  readonly records: SteeringForwardRecord[] | null;
+
+  private constructor(
+    private readonly program: SteeringProgramPort,
+    wire: SteeringWirePort,
+    hooks: PreparedHooksPort,
+    private readonly bindings: SteeringGateBindings,
+    private readonly extraActions: number,
+    record: boolean,
+  ) {
+    this.wire = wire;
+    this.hooks = hooks;
+    this.wireReads = wire.reads();
+    this.probeNames = program.reads().map((read) => read.probe);
+    this.sources = program.gateSources();
+    this.records = record ? [] : null;
+  }
+
+  /**
+   * Emit and prepare `program` on `model`. `extraReads` names sites read back at every position
+   * of every forward under their own names (a parity check's `resid_post`s), appended after the
+   * program's actions so its action ids and mask are unchanged.
+   */
+  static async prepare(
+    model: SteeringModelPort,
+    program: SteeringProgramPort,
+    bindings: SteeringGateBindings = {},
+    options: { extraReads?: readonly string[]; record?: boolean } = {},
+  ): Promise<PreparedSteering> {
+    const down: Record<number, Record<number, Float32Array>> = {};
+    for (const [layerKey, neurons] of Object.entries(program.melatoninDownNeeded())) {
+      const layer = Number(layerKey);
+      const weights = await model.neuronWeights(layer, [...neurons]);
+      const width = weights.dModel;
+      down[layer] = Object.fromEntries(neurons.map((neuron, index) => [
+        neuron,
+        weights.down.slice(index * width, (index + 1) * width),
+      ]));
+    }
+    const wire = program.toMelatoninWire(
+      melatoninSites(model, bindings.residual ?? new Map()),
+      down,
+    );
+    try {
+      let json = wire.json;
+      const extra = options.extraReads ?? [];
+      if (extra.length > 0) {
+        const body = JSON.parse(json) as { actions: unknown[] };
+        body.actions.push(...extra.map((site) => ({
+          op: "read",
+          site,
+          tag: site,
+          positions: { kind: "all" },
+        })));
+        json = JSON.stringify(body);
+      }
+      const hooks = model.prepareHooksFromWire(json, wire.buffers);
+      return new PreparedSteering(program, wire, hooks, bindings, extra.length, options.record === true);
+    } catch (error) {
+      wire.free();
+      throw error;
+    }
+  }
+
+  /** Start a generation: no scores (the session's reset zeroes the wire's state slots). */
+  reset(): void {
+    this.scores = null;
+    this.records?.splice(0);
+  }
+
+  /** Set the mask one forward runs under. */
+  begin(prefill: boolean, thinking: boolean, genStep: number): Uint8Array {
+    const frame = this.program.frame(prefill, thinking, genStep, this.scores);
+    const mask = this.wire.mask(frame);
+    if (this.extraActions === 0) {
+      this.hooks.setActive(mask);
+    } else {
+      const full = new Uint8Array(mask.length + this.extraActions);
+      full.set(mask);
+      full.fill(1, mask.length);
+      this.hooks.setActive(full);
+    }
+    this.records?.push({
+      prefill,
+      thinking,
+      genStep,
+      frame: Array.from(frame, (value) => value !== 0),
+      scores: this.scores === null ? null : Object.fromEntries(this.scores),
+    });
+    return frame;
+  }
+
+  /** Score the gates of the next forward from this forward's readbacks (a key whose probe is
+   *  unbound, or whose reading lacks it, stays absent: its gate stays shut). */
+  async score(reads: Readonly<Record<string, TensorReadPort>>): Promise<Map<string, number>> {
+    const out = new Map<string, number>();
+    const unitValues = new Map<number, number>();
+    for (const source of this.sources) {
+      const read = this.wireReads[source.read];
+      const probe = this.probeNames[source.read];
+      if (read.kind === "unit") {
+        const gate = this.bindings.units?.get(probe);
+        if (gate === undefined) continue;
+        let value = unitValues.get(source.read);
+        if (value === undefined) {
+          const act = requireRead(reads, read.tag);
+          const proj = read.proj_tag === null ? null : requireRead(reads, read.proj_tag);
+          value = gate.value(lastRow(act), proj === null ? null : lastRow(proj));
+          unitValues.set(source.read, value);
+        }
+        out.set(source.key, value);
+      } else if (read.kind === "residual") {
+        const reader = this.bindings.residual?.get(probe);
+        if (reader === undefined) continue;
+        const hidden: Record<number, Float32Array> = {};
+        for (const [layer, tag] of read.layers) hidden[layer] = lastRow(requireRead(reads, tag));
+        const value = await reader.gateValue(hidden, source.key);
+        if (value !== undefined && value !== null) out.set(source.key, value);
+      }
+    }
+    this.scores = out;
+    return out;
+  }
+
+  get gateKeys(): readonly string[] {
+    return this.sources.map((source) => source.key);
+  }
+
+  get hasGates(): boolean {
+    return this.sources.length > 0;
+  }
+
+  free(): void {
+    this.hooks.free();
+    this.wire.free();
+  }
+}
+
+function requireRead(reads: Readonly<Record<string, TensorReadPort>>, tag: string): TensorReadPort {
+  const read = reads[tag];
+  if (read === undefined) {
+    throw Object.assign(new Error(`melatonin returned no readback for ${tag}`), {
+      code: "STEERING_READBACK_MISSING",
+      status: 500,
+      recoverable: false,
+    });
+  }
+  return read;
+}
+
+/** A readback's last row (the wire reads gate taps at the last position). */
+function lastRow(read: TensorReadPort): Float32Array {
+  const width = read.shape.length === 0 ? read.data.length : read.shape[read.shape.length - 1];
+  if (width <= 0 || read.data.length < width) return read.data;
+  return read.data.subarray(read.data.length - width);
+}

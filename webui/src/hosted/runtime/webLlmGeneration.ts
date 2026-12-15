@@ -255,7 +255,7 @@ export interface WebLlmHookMeasurementBuffers {
   saeTopFeatures: WebLlmSaeTopFeatureReadout | undefined;
 }
 
-interface CapturedGenerationRow {
+export interface CapturedGenerationRow {
   text: string;
   tokenId: number | null;
   logprob: number;
@@ -274,12 +274,12 @@ interface CapturedGenerationRow {
   aggregateSource?: AggregateSource;
 }
 
-interface AggregateSource {
+export interface AggregateSource {
   readonly envelope: MeasurementsEnvelopeJSON | undefined;
   readonly hidden?: Float32Array;
 }
 
-interface ClassifiedGenerationRow extends CapturedGenerationRow {
+export interface ClassifiedGenerationRow extends CapturedGenerationRow {
   thinking: boolean;
 }
 
@@ -985,8 +985,8 @@ export function validateWebLlmGenerationSettings(
   return sampling;
 }
 
-function applyOutputTokenLimit(
-  plan: WebLlmGenerationPlan,
+export function applyOutputTokenLimit(
+  plan: Pick<WebLlmGenerationPlan, "maxOutputTokens" | "replay">,
   sampling: WSSampling,
 ): WSSampling {
   const limit = plan.maxOutputTokens;
@@ -1011,7 +1011,7 @@ function applyOutputTokenLimit(
   };
 }
 
-function validateInput(input: WebLlmGenerationInput): void {
+export function validateInput(input: WebLlmGenerationInput): void {
   if (input.kind === "chat") {
     if (!Array.isArray(input.messages) || input.messages.length === 0) {
       throw generationError("INVALID_GENERATION_INPUT", "Chat generation requires messages");
@@ -1086,7 +1086,7 @@ function requiresSceneStitching(plan: WebLlmGenerationPlan): boolean {
   return turns === 0 || expected !== "assistant";
 }
 
-function validateReplay(replay: WebLlmReplayRequest | null | undefined): void {
+export function validateReplay(replay: WebLlmReplayRequest | null | undefined): void {
   if (replay === null || replay === undefined) return;
   validateTokenIds(replay.forcedPrefixTokenIds, "forcedPrefixTokenIds");
   validateTokenIds(replay.scoreTokenIds, "scoreTokenIds");
@@ -1265,7 +1265,7 @@ function copySampling(target: Record<string, unknown>, sampling: WSSampling): vo
   }
 }
 
-function emittedToken(
+export function emittedToken(
   text: string,
   thinking: boolean,
   tokenId: number | null,
@@ -2401,13 +2401,13 @@ function equalUint32(left: Uint32Array, right: Uint32Array): boolean {
   return true;
 }
 
-interface ResponseLogprobRow {
+export interface ResponseLogprobRow {
   text: string;
   tokenId: number | null;
   logprob: number;
 }
 
-function responseContentLogprobs(
+export function responseContentLogprobs(
   rows: readonly ResponseLogprobRow[],
   specialTokenIds: readonly number[] | undefined,
 ): number[] {
@@ -2483,7 +2483,7 @@ export class ThinkingStreamState {
   }
 }
 
-class ResponseStopBuffer {
+export class ResponseStopBuffer {
   private readonly pending: ClassifiedGenerationRow[] = [];
   private didMatch = false;
 
@@ -3069,7 +3069,7 @@ function resolveTerminalReason(
   return localStopMatched ? "stop_sequence" : runtimeTerminalReason;
 }
 
-function rememberGenerationErrorUsage(
+export function rememberGenerationErrorUsage(
   error: unknown,
   usage: WebLlmGenerationUsage | null,
 ): void {

@@ -1,0 +1,352 @@
+// A model loaded on melatonin: its weights streamed from a `WeightSource` (the verified local
+// files, or a development snapshot), its tokenizer, one session, and the steering programs prepared
+// on it. It is the engine the generation loop drives (`MelatoninGenerationEngine`).
+
+import {
+  initMelatonin,
+  MelatoninModel,
+  PreparedHookProgram,
+  Tokenizer,
+  type LoadProgress,
+  type MelatoninContext,
+  type MelatoninSession,
+  type MemoryStats,
+  type WeightDtype,
+  type WeightSource,
+} from "@stdlogits/melatonin";
+import { melatoninFailure } from "./errors";
+import type {
+  CompiledMelatoninSteering,
+  MelatoninForwardResult,
+  MelatoninGenerationEngine,
+} from "./melatoninGeneration";
+import { PreparedSteering, type PreparedHooksPort, type SteeringModelPort } from "./steering";
+import type { WebLlmGenerationInput, WebLlmRuntimeCapabilities } from "../webLlmGeneration";
+
+/** The weight formats a melatonin variant names in its identity. */
+export const MELATONIN_WEIGHT_FORMATS = ["safetensors-f16"] as const;
+export type MelatoninWeightFormat = (typeof MELATONIN_WEIGHT_FORMATS)[number];
+
+/** A `WeightSource` over files already in hand (the verified OPFS copies, by catalog path). */
+export class BlobWeightSource implements WeightSource {
+  constructor(private readonly files: ReadonlyMap<string, Blob>) {}
+
+  async hasFile(path: string): Promise<boolean> {
+    return this.files.has(path);
+  }
+
+  async readText(path: string): Promise<string> {
+    return this.require(path).text();
+  }
+
+  async readRange(path: string, start: number, end: number): Promise<Uint8Array> {
+    return new Uint8Array(await this.require(path).slice(start, end).arrayBuffer());
+  }
+
+  private require(path: string): Blob {
+    const file = this.files.get(path);
+    if (file === undefined) {
+      throw Object.assign(new Error(`The model files have no ${path}`), {
+        code: "MODEL_ARTIFACT_MISSING",
+        status: 409,
+        recoverable: false,
+      });
+    }
+    return file;
+  }
+}
+
+/** What a model's tokenizer files say about its special tokens. */
+export interface TokenizerSettings {
+  /** The id the tokenizer's post-processor prepends to a single sequence, if any. */
+  bosTokenId: number | null;
+  /** The ids that end a generation: `eos_token_id` of the config and the generation config,
+   *  and the tokenizer config's `eos_token`. */
+  eosTokenIds: number[];
+  /** Every added token marked special. */
+  specialTokenIds: number[];
+  /** Whether the model ships no chat template (a base model: raw completion only). */
+  baseModel: boolean;
+}
+
+interface TokenizerJson {
+  added_tokens?: { id: number; content: string; special?: boolean }[];
+  post_processor?: {
+    type?: string;
+    single?: Array<{ SpecialToken?: { id: string } } | { Sequence?: unknown }>;
+    processors?: TokenizerJson["post_processor"][];
+  } | null;
+  model?: { vocab?: Record<string, number> };
+}
+
+export function tokenizerSettings(
+  tokenizerJson: string,
+  tokenizerConfig: string | null,
+  config: string,
+  generationConfig: string | null,
+  chatTemplate: string | null,
+): TokenizerSettings {
+  const tokenizer = JSON.parse(tokenizerJson) as TokenizerJson;
+  const idOf = (content: string): number | null =>
+    tokenizer.added_tokens?.find((token) => token.content === content)?.id ??
+    tokenizer.model?.vocab?.[content] ?? null;
+  const templates = [tokenizer.post_processor, ...(tokenizer.post_processor?.processors ?? [])];
+  let bosTokenId: number | null = null;
+  for (const processor of templates) {
+    if (processor?.type !== "TemplateProcessing") continue;
+    const first = processor.single?.[0];
+    if (first !== undefined && "SpecialToken" in first && first.SpecialToken) {
+      bosTokenId = idOf(first.SpecialToken.id);
+    }
+  }
+  const ids = (value: unknown): number[] =>
+    typeof value === "number" ? [value] : Array.isArray(value) ? value.filter((entry) => typeof entry === "number") : [];
+  const eos = new Set<number>([
+    ...ids((JSON.parse(config) as { eos_token_id?: unknown }).eos_token_id),
+    ...ids(generationConfig === null ? undefined : (JSON.parse(generationConfig) as { eos_token_id?: unknown }).eos_token_id),
+  ]);
+  const tokenizerConfiguration = tokenizerConfig === null
+    ? {}
+    : JSON.parse(tokenizerConfig) as { eos_token?: unknown; chat_template?: unknown };
+  const eosToken = tokenizerConfiguration.eos_token;
+  const eosContent = typeof eosToken === "string"
+    ? eosToken
+    : typeof eosToken === "object" && eosToken !== null && typeof (eosToken as { content?: unknown }).content === "string"
+      ? (eosToken as { content: string }).content
+      : null;
+  if (eosContent !== null) {
+    const id = idOf(eosContent);
+    if (id !== null) eos.add(id);
+  }
+  return {
+    bosTokenId,
+    eosTokenIds: [...eos].sort((a, b) => a - b),
+    specialTokenIds: (tokenizer.added_tokens ?? []).filter((token) => token.special).map((token) => token.id),
+    baseModel: tokenizerConfiguration.chat_template == null && chatTemplate === null,
+  };
+}
+
+export interface MelatoninLoadOptions {
+  weightDtype?: WeightDtype;
+  /** The session's `max_seq`: the context profile's tokens. */
+  maxSequence: number;
+  prefillChunkSize: number;
+  onProgress?: (progress: LoadProgress) => void;
+  context?: MelatoninContext;
+  signal?: AbortSignal;
+}
+
+let sharedContext: Promise<MelatoninContext> | null = null;
+
+/** The page's one melatonin context (wasm plus a WebGPU device). */
+export function melatoninContext(): Promise<MelatoninContext> {
+  sharedContext ??= initMelatonin().catch((error: unknown) => {
+    sharedContext = null;
+    throw melatoninFailure(error, "WEBGPU_UNAVAILABLE");
+  });
+  return sharedContext;
+}
+
+export class MelatoninRuntime implements MelatoninGenerationEngine {
+  readonly vocabSize: number;
+  readonly stopTokenIds: ReadonlySet<number>;
+  readonly specialTokenIds: readonly number[];
+  private prepared: { compiled: CompiledMelatoninSteering; steering: PreparedSteering } | null = null;
+  private freed = false;
+
+  private constructor(
+    readonly model: MelatoninModel,
+    readonly tokenizer: Tokenizer,
+    readonly settings: TokenizerSettings,
+    readonly session: MelatoninSession,
+    readonly maxSequence: number,
+    readonly prefillChunkSize: number,
+    readonly context: MelatoninContext,
+  ) {
+    this.vocabSize = model.info.vocab_size;
+    this.stopTokenIds = new Set(settings.eosTokenIds);
+    this.specialTokenIds = settings.specialTokenIds;
+  }
+
+  /** Load the model `source` holds (`config.json`, its safetensors and `tokenizer.json`, with the
+   *  tokenizer and generation configs and a chat template when it has them). */
+  static async load(source: WeightSource, options: MelatoninLoadOptions): Promise<MelatoninRuntime> {
+    if (!Number.isSafeInteger(options.maxSequence) || options.maxSequence < 2) {
+      throw Object.assign(new Error("A melatonin session needs a context of at least two tokens"), {
+        code: "INVALID_CONTEXT", status: 400, recoverable: false,
+      });
+    }
+    if (!Number.isSafeInteger(options.prefillChunkSize) || options.prefillChunkSize < 1) {
+      throw Object.assign(new Error("The prefill chunk must be a positive integer"), {
+        code: "INVALID_PREFILL_CHUNK", status: 400, recoverable: false,
+      });
+    }
+    const context = options.context ?? await melatoninContext();
+    const optional = async (path: string) =>
+      await (source.hasFile?.(path) ?? Promise.resolve(true)) ? source.readText(path).catch(() => null) : null;
+    const config = await source.readText("config.json");
+    assertAdapterLimits(context, config, options.weightDtype ?? "f16");
+    const settings = tokenizerSettings(
+      await source.readText("tokenizer.json"),
+      await optional("tokenizer_config.json"),
+      config,
+      await optional("generation_config.json"),
+      await optional("chat_template.jinja"),
+    );
+    const tokenizer = Tokenizer.fromJson(await source.readText("tokenizer.json"));
+    options.signal?.throwIfAborted();
+    let model: MelatoninModel;
+    try {
+      model = await MelatoninModel.load(source, {
+        context,
+        weightDtype: options.weightDtype ?? "f16",
+        onProgress: options.onProgress,
+      });
+    } catch (error) {
+      throw melatoninFailure(error, "MODEL_LOAD_FAILED");
+    }
+    try {
+      options.signal?.throwIfAborted();
+      const maxSequence = Math.min(options.maxSequence, model.info.max_position_embeddings);
+      const session = model.newSession(maxSequence);
+      return new MelatoninRuntime(
+        model,
+        tokenizer,
+        settings,
+        session,
+        maxSequence,
+        Math.min(options.prefillChunkSize, maxSequence),
+        context,
+      );
+    } catch (error) {
+      model.free();
+      throw melatoninFailure(error, "MODEL_LOAD_FAILED");
+    }
+  }
+
+  get info() {
+    return this.model.info;
+  }
+
+  get layerCount(): number {
+    return this.model.info.num_layers;
+  }
+
+  /** The prompt's token ids. Raw completion only: a chat prompt waits for drowse-core's renderer,
+   *  which owns every chat template, role and scene rule. */
+  promptTokenIds(input: WebLlmGenerationInput): number[] {
+    if (input.kind !== "raw") {
+      throw Object.assign(new Error("Chat prompts do not render on melatonin yet; use raw completion"), {
+        code: "PROMPT_RENDERER_UNAVAILABLE", status: 422, recoverable: false,
+      });
+    }
+    const ids = this.tokenizer.encode(input.prompt);
+    return this.settings.bosTokenId === null ? ids : [this.settings.bosTokenId, ...ids];
+  }
+
+  tokenize(text: string): number[] {
+    return this.tokenizer.encode(text);
+  }
+
+  decode(tokenIds: readonly number[]): string {
+    return this.tokenizer.decode(tokenIds);
+  }
+
+  tokenTexts(tokenIds: readonly number[]): string[] {
+    return tokenIds.map((id) => this.tokenizer.decode([id]));
+  }
+
+  resetSession(): void {
+    this.session.reset();
+  }
+
+  async forward(
+    tokenIds: readonly number[],
+    hooks: PreparedHooksPort | null,
+    logits: "none" | "last",
+  ): Promise<MelatoninForwardResult> {
+    try {
+      const out = await this.model.forward(Uint32Array.from(tokenIds), {
+        session: this.session,
+        ...(hooks === null ? {} : { hooks: hooks as PreparedHookProgram }),
+        logits,
+      });
+      return { logits: logits === "none" ? null : out.logits, reads: out.reads };
+    } catch (error) {
+      throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+    }
+  }
+
+  /** The prepared program `compiled` runs as: prepared once and kept until another replaces it. */
+  async prepareSteering(compiled: CompiledMelatoninSteering): Promise<PreparedSteering | null> {
+    if (compiled.program === null) return null;
+    if (this.prepared?.compiled === compiled) return this.prepared.steering;
+    const steering = await PreparedSteering.prepare(
+      this.model as unknown as SteeringModelPort,
+      compiled.program,
+      compiled.gates,
+    );
+    this.prepared?.steering.free();
+    this.prepared = { compiled, steering };
+    return steering;
+  }
+
+  memoryStats(): MemoryStats {
+    return this.model.memoryStats(this.session);
+  }
+
+  resetPoolPeak(): void {
+    this.model.resetPoolPeak();
+  }
+
+  /** What the loom may ask of this runtime. Chat rendering, forced replay, replay scoring,
+   *  position spans and unit sites are off on melatonin until they are ported. */
+  capabilities(baseModel: boolean): WebLlmRuntimeCapabilities {
+    return {
+      positionSpans: false,
+      topK: true,
+      forcedReplay: false,
+      replayScoring: false,
+      tokenizer: true,
+      namedRoles: false,
+      userSeatGeneration: false,
+      sceneStitching: false,
+      baseModel,
+      defaultUserRole: null,
+      defaultAssistantRole: null,
+    };
+  }
+
+  free(): void {
+    if (this.freed) return;
+    this.freed = true;
+    this.prepared?.steering.free();
+    this.prepared = null;
+    this.session.free();
+    this.model.free();
+  }
+}
+
+/**
+ * Refuse a model whose largest tensor (its embedding, `vocab × hidden`) does not fit one storage
+ * binding on this adapter, before streaming any weights.
+ */
+function assertAdapterLimits(context: MelatoninContext, configJson: string, dtype: WeightDtype): void {
+  const config = JSON.parse(configJson) as {
+    vocab_size?: number;
+    hidden_size?: number;
+    text_config?: { vocab_size?: number; hidden_size?: number };
+  };
+  const vocab = config.vocab_size ?? config.text_config?.vocab_size ?? 0;
+  const hidden = config.hidden_size ?? config.text_config?.hidden_size ?? 0;
+  const bytes = vocab * hidden * (dtype === "f16" ? 2 : 4);
+  const limit = Math.min(context.maxStorageBufferBindingSize, context.maxBufferSize);
+  if (bytes > limit) {
+    throw Object.assign(
+      new Error(
+        `This GPU binds at most ${limit} bytes per buffer; the model's embedding needs ${bytes}`,
+      ),
+      { code: "WEBGPU_LIMIT_UNSUPPORTED", status: 409, recoverable: false },
+    );
+  }
+}
