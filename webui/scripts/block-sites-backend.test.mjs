@@ -162,19 +162,23 @@ try {
     return composer.finish();
   };
   const plain = compose([both]);
-  assert.deepEqual(replay.replaySegments(plain, 3, 7), [{ start: 0, stop: 7, prefill: false, genStep: 0, gated: false, inSpan: true }]);
+  assert.deepEqual(replay.replaySegments(plain, 3, 7), [
+    { start: 0, stop: 7, prefill: false, endsPrompt: false, genStep: 0, gated: false, inSpan: true },
+  ]);
   assert.deepEqual(replay.replaySegments(null, 3, 7), replay.replaySegments(plain, 3, 7));
 
   const windowed = compose([both, { ...both, prompt: false, first_n: 2 }]);
   assert.deepEqual(
-    replay.replaySegments(windowed, 3, 7).map(({ start, stop, prefill, genStep, gated }) => [start, stop, prefill, genStep, gated]),
-    [[0, 3, true, 0, false], [3, 4, false, 1, false], [4, 7, false, 2, false]],
-    "the first_n:2 window fires on generated token 1 only (the forward at position 3)",
+    replay.replaySegments(windowed, 3, 7).map(({ start, stop, prefill, endsPrompt, genStep, gated }) => [start, stop, prefill, endsPrompt, genStep, gated]),
+    [[0, 3, true, true, 0, false], [3, 4, false, false, 1, false], [4, 7, false, false, 2, false]],
+    "the first_n:2 window fires on generated tokens 0 and 1: the prefill's last row, which ends the prompt, and the forward at position 3",
   );
-  // Outside the node's steering positions nothing fires: the split marks those pieces.
+  assert.deepEqual(Array.from(windowed.frame(true, false, 0, null, true, 3)), [1, 2]);
+  // Outside the node's steering positions nothing fires: the split marks those pieces, and only
+  // the prefill's last piece ends the prompt.
   assert.deepEqual(
-    replay.replaySegments(windowed, 3, 7, false, [[1, 5]]).map(({ start, stop, genStep, inSpan }) => [start, stop, genStep, inSpan]),
-    [[0, 1, 0, false], [1, 3, 0, true], [3, 4, 1, true], [4, 5, 2, true], [5, 7, 3, false]],
+    replay.replaySegments(windowed, 3, 7, false, [[1, 5]]).map(({ start, stop, endsPrompt, genStep, inSpan }) => [start, stop, endsPrompt, genStep, inSpan]),
+    [[0, 1, false, 0, false], [1, 3, true, 0, true], [3, 4, false, 1, true], [4, 5, false, 2, true], [5, 7, false, 3, false]],
   );
 
   const gated = compose([both, { ...both, gate: { probe: "neuron/L1n0", op: ">=", threshold: 0.5 } }]);
@@ -183,10 +187,14 @@ try {
     [[0, 3, true, 0, true], [3, 4, false, 1, true], [4, 5, false, 2, true], [5, 6, false, 3, true]],
   );
   const thinkingOnly = compose([both, { ...both, prompt: false, response: false }]);
-  assert.throws(
-    () => replay.replaySegments(thinkingOnly, 3, 6, true),
-    (error) => error.code === "SteeringCompositionError" && error.status === 422 && /thinking-phase terms/.test(error.message),
-  );
+  for (const length of [6, 3]) {
+    // Raw token 0 too: the prompt's last position fires a phase window in the phase the prompt
+    // ended in, which the node does not record.
+    assert.throws(
+      () => replay.replaySegments(thinkingOnly, 3, length, true),
+      (error) => error.code === "SteeringCompositionError" && error.status === 422 && /thinking-phase terms/.test(error.message),
+    );
+  }
   assert.equal(replay.replaySegments(thinkingOnly, 3, 6, false).length, 2, "a model that cannot think never enters the phase");
 
   // ------------------------------------------------- driving a replay on the CPU reference ---
@@ -211,8 +219,8 @@ try {
   const forward = { ids: Int32Array.from([1, 5, 6, 7, 8, 9, 10]), promptLength: 3, rawIds: Int32Array.from([7, 8, 9, 10]), spans: [] };
   const anatomyRequest = { anatomyPosition: 6, activity: null, patternLayers: null };
   const steered = await replay.driveReplay(recording, { ...anatomyRequest, program: windowed }, forward);
-  assert.deepEqual(fed, [[3, [1, 0]], [1, [1, 1]], [3, [1, 0]]],
-    "the prefill fires the always-on control only (the window is generated-only), the first decode step both");
+  assert.deepEqual(fed, [[3, [1, 2]], [1, [1, 1]], [3, [1, 0]]],
+    "the prefill fires the always-on control on every row and the generated-only window on its last row (generated token 0), the first decode step both");
   const unsteered = await replay.driveReplay(cpuBackend, { ...anatomyRequest, program: null }, forward);
   assert.deepEqual(Array.from(steered.anatomyTaps.data), Array.from(unsteered.anatomyTaps.data),
     "the CPU reference reads; it does not steer");

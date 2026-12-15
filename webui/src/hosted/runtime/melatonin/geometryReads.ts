@@ -2,11 +2,11 @@
 // (drowse's `ProbeReading`) through drowse-core's `GeometryProbe.read`, the host reading native's
 // Monitor makes of one state.
 //
-// With geometry live, every forward reads every probe and its reading rides the token; a curved
-// probe's foot solve starts from the previous forward's feet (native's sequential live scoring,
-// `enable_curved_warm`), cold at the generation's first forward. With geometry off, the reply's
-// aggregate reads the probes once, cold, from its selected forward's rows (native's
-// aggregate-only capture, `_geometry_aggregate`).
+// With geometry live, every forward reads every probe and its reading rides the token. A curved
+// probe's foot solve is cold, from its state alone, as native's Monitor reads it through the same
+// call, so a reading depends on no earlier forward. With geometry off, the reply's aggregate reads
+// the probes once from its selected forward's rows (native's aggregate-only capture,
+// `_geometry_aggregate`).
 //
 // `GeometryProbe.read` is newer than the drowse-core this build pins; without it geometry
 // measures nothing and the session reports the family off (`geometryReadable`).
@@ -38,17 +38,12 @@ export interface GeometryReading {
   subspace_coords_per_layer?: Record<number, number[]>;
   depth_com: number[];
   depth_spread: number[];
-  feet: number[][];
 }
 
 /** An attached geometry probe as drowse-core holds it. */
 export interface GeometryReadPort {
   readonly layers: ArrayLike<number>;
-  read(
-    hidden: Record<number, ArrayLike<number>>,
-    options?: GeometryReadOptions | null,
-    warm?: ArrayLike<number>[] | null,
-  ): GeometryReading;
+  read(hidden: Record<number, ArrayLike<number>>, options?: GeometryReadOptions | null): GeometryReading;
 }
 
 /** Whether a drowse-core `GeometryProbe` class can read (the binding shipped). */
@@ -73,16 +68,13 @@ export function geometryReads(
   if (probes.size === 0) return null;
   const layers = [...new Set([...probes.values()].flatMap((probe) => Array.from(probe.layers)))]
     .sort((a, b) => a - b);
-  const feet = new Map<string, number[][]>();
-  const readAll = (rows: ForwardRows, warm: boolean): MeasurementParts => {
+  const readAll = (rows: ForwardRows): MeasurementParts => {
     const readings: Record<string, ProbeReadingJSON> = {};
     for (const [name, probe] of probes) {
       const reading = probe.read(
         rows.vectors(probe.layers),
         { traces: true, subspace: options.subspace, nLayers: options.nLayers },
-        warm ? feet.get(name) ?? null : null,
       );
-      if (warm) feet.set(name, reading.feet);
       if (!reading.empty) readings[name] = probeReadingJson(reading, options.subspace);
     }
     return { geometry: readings };
@@ -91,12 +83,11 @@ export function geometryReads(
     layers,
     forward(rows: ForwardRows, display: boolean): FamilyForward {
       if (!options.live) return display ? { deferred: true } : {};
-      // Every forward reads, kept or not: the next one's foot starts from this one's.
-      const parts = readAll(rows, true);
-      return display ? { token: parts } : {};
+      // A reading depends on its state alone: a forward nobody keeps reads nothing.
+      return display ? { token: readAll(rows) } : {};
     },
     aggregate(rows: ForwardRows): MeasurementParts {
-      return readAll(rows, false);
+      return readAll(rows);
     },
   };
 }

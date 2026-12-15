@@ -5,10 +5,12 @@
 // drowse-core's `Program` is a `ReplayProgram` as it stands:
 //   - `controls` is `program.controls` (drowse-core `Control`, Python's `Trigger`; `controls[0]`
 //     is the always-on control);
-//   - `frame(prefill, thinking, genStep, scores)` is `program.frame(...)`: `1` where a control
-//     fires on that forward, `genStep` the index of the generated token the forward produces
-//     (0 for the prefill, 1 for the first decode step), `scores` the last forward's gate scores
-//     by probe name (a missing one leaves its gate shut).
+//   - `frame(prefill, thinking, genStep, scores, endsPrompt, rows)` is `program.frame(...)`: per
+//     control `0` off, `1` firing on every row of that forward, `2` on its last row alone (a
+//     generated-scope control at the forward that ends the prompt, `endsPrompt`, whose last row
+//     produces generated token 0); `genStep` the index of the generated token the forward
+//     produces (0 for the prefill, 1 for the first decode step), `scores` the last forward's gate
+//     scores by probe name (a missing one leaves its gate shut), `rows` the forward's rows.
 // An engine's block-sites backend maps a frame onto its own hooks (melatonin:
 // `MelatoninWire.mask(frame)`, through the wire it emitted for the program it was handed in
 // `openReplay`), and after each forward scores the program's gates as its generation does
@@ -27,8 +29,16 @@ export type ReplayControl =
  *  the loom compiled, so an engine reads what else it carries). */
 export interface ReplayProgram {
   readonly controls: readonly ReplayControl[];
-  /** One byte per control, `1` where it fires on a forward in this state. */
-  frame(prefill: boolean, thinking: boolean, genStep: number, scores?: Map<string, number> | null): Uint8Array;
+  /** One fire code per control on a forward in this state: `0` off, `1` every row, `2` the last
+   *  row alone. */
+  frame(
+    prefill: boolean,
+    thinking: boolean,
+    genStep: number,
+    scores?: Map<string, number> | null,
+    endsPrompt?: boolean,
+    rows?: number,
+  ): Uint8Array;
 }
 
 /** The program of an unsteered replay: no controls, nothing fires. */
@@ -50,8 +60,9 @@ export function gatedOnDecode(control: ReplayControl): boolean {
   return control.gate !== null && control.generated;
 }
 
-/** Fires on one decode phase only (`@thinking`, `@after`): it follows the decode loop's thinking
- *  state, which a node does not record. */
+/** Fires on one generated phase only (`@thinking`, `@after`): it follows the decode loop's
+ *  thinking state, which a node does not record (at the prompt's last position too, generated
+ *  position 0, in the phase the prompt ended in). */
 export function followsThinkingPhase(control: ReplayControl): boolean {
   return control.generated && control.thinking !== control.response;
 }

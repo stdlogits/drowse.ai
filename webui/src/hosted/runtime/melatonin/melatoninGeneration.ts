@@ -213,7 +213,12 @@ export async function streamMelatoninGeneration(
       if (stopRequested()) break;
       throwIfAborted(plan.signal);
       const last = end === promptIds.length;
-      steering?.begin(true, thinking.active, 0, inSpans(spans, start));
+      // The last piece ends the prompt: its last row samples generated token 0, which a
+      // generated-scope term steers.
+      steering?.begin(
+        { prefill: true, endsPrompt: last, rows: end - start, thinking: thinking.active, genStep: 0 },
+        inSpans(spans, start),
+      );
       forward = await engine.forward(promptIds.slice(start, end), hooks, last ? "last" : "none");
       prefix?.prefilled(promptIds, start, end);
       if (last && steering?.hasGates) await steering.score(forward.reads);
@@ -279,7 +284,10 @@ export async function streamMelatoninGeneration(
         terminal = "external_stop";
         break;
       }
-      steering?.begin(false, thinking.active, step + 1, inSpans(spans, promptIds.length + step));
+      steering?.begin(
+        { prefill: false, rows: 1, thinking: thinking.active, genStep: step + 1 },
+        inSpans(spans, promptIds.length + step),
+      );
       forward = await engine.forward([tokenId], hooks, "last");
       decodeForwards += 1;
       if (steering?.hasGates) await steering.score(forward.reads);

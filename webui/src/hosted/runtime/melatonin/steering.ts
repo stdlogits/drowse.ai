@@ -3,13 +3,16 @@
 //
 // The program is emitted once as melatonin hook-program wire v1 (`Program.toMelatoninWire`) and
 // prepared once. Before each forward `begin` evaluates the program's controls (`Program.frame`)
-// from the prefill flag, the thinking phase, the decode step and the last forward's gate scores,
-// and sets melatonin's per-action mask (`MelatoninWire.mask`). After it, `score` turns the
-// forward's readbacks into the gate scores of the next forward: a unit tap through drowse-core's
-// `UnitGate`, a residual read through the probe's host reading (a geometry probe's
-// `GeometryProbe.gateValue`, a lens probe's scorer). No gate fires in the prefill (it has no last
-// forward), and a decode step's gates read the previous forward's last row: the one-forward lag
-// drowse's torch loop has.
+// from the prefill flag, whether the forward ends the prompt and its row count, the thinking
+// phase, the decode step and the last forward's gate scores, and sets melatonin's per-action mask
+// (`MelatoninWire.mask`). The forward that ends the prompt produces generated token 0 from its
+// last row, so a generated-scope control fires on that row alone (fire code 2, which the mask
+// turns into its writes' last-row forms): `@first:N` steers exactly N tokens. After it, `score`
+// turns the forward's readbacks into the gate scores of the next forward: a unit tap through
+// drowse-core's `UnitGate`, a residual read through the probe's host reading (a geometry probe's
+// `GeometryProbe.gateValue`, a lens probe's scorer). No gate fires in the prefill, its last row
+// included (it has no last forward), and a decode step's gates read the previous forward's last
+// row: the one-forward lag drowse's torch loop has.
 
 import type {
   ActivityPlan,
@@ -26,7 +29,15 @@ export interface SteeringProgramPort {
   readonly isEmpty: boolean;
   /** `controls[0]` is the always-on control (a replay segments on the rest). */
   readonly controls: readonly import("@stdlogits/drowse/core").Control[];
-  frame(prefill: boolean, thinking: boolean, genStep: number, scores?: Map<string, number> | null): Uint8Array;
+  /** Where each control fires on one forward: `0` off, `1` every row, `2` the last row alone. */
+  frame(
+    prefill: boolean,
+    thinking: boolean,
+    genStep: number,
+    scores?: Map<string, number> | null,
+    endsPrompt?: boolean,
+    rows?: number,
+  ): Uint8Array;
   gateSources(): GateSource[];
   reads(): ReadOp[];
   melatoninDownNeeded(): Record<number, number[]>;
@@ -129,12 +140,26 @@ export interface ExtraReadAction {
   readonly unit_width?: number;
 }
 
-/** What one forward ran under, for a parity check or a trace. */
+/** What a forward is, as `PreparedSteering.begin` evaluates the program's controls for it: a
+ *  prefill (`endsPrompt` when its last row is the prompt's last position, generated position 0)
+ *  or the decode step producing token `genStep`, of `rows` rows, in a thinking section or not. */
+export interface SteeringForward {
+  readonly prefill: boolean;
+  readonly endsPrompt?: boolean;
+  readonly rows: number;
+  readonly thinking: boolean;
+  readonly genStep: number;
+}
+
+/** What one forward ran under, for a parity check or a trace: `frame` holds each control's fire
+ *  code (`0` off, `1` every row, `2` the last row alone). */
 export interface SteeringForwardRecord {
   prefill: boolean;
+  endsPrompt: boolean;
+  rows: number;
   thinking: boolean;
   genStep: number;
-  frame: boolean[];
+  frame: number[];
   scores: Record<string, number> | null;
 }
 
@@ -237,8 +262,10 @@ export class PreparedSteering {
   /** Set the mask one forward runs under. Outside the steering positions (`inSpan` false) no
    *  control fires (an all-zero frame) but every read still runs: the gates and taps are
    *  measurements, never gated (browser position targeting). */
-  begin(prefill: boolean, thinking: boolean, genStep: number, inSpan = true): Uint8Array {
-    const live = this.program?.frame(prefill, thinking, genStep, this.scores) ?? new Uint8Array(0);
+  begin(forward: SteeringForward, inSpan = true): Uint8Array {
+    const { prefill, thinking, genStep, rows } = forward;
+    const endsPrompt = forward.endsPrompt ?? false;
+    const live = this.program?.frame(prefill, thinking, genStep, this.scores, endsPrompt, rows) ?? new Uint8Array(0);
     const frame = inSpan ? live : new Uint8Array(live.length);
     const mask = this.wire === null ? new Uint8Array(0) : inSpan ? this.wire.mask(frame) : this.silentMask;
     if (this.extraActions === 0) {
@@ -251,9 +278,11 @@ export class PreparedSteering {
     }
     this.records?.push({
       prefill,
+      endsPrompt,
+      rows,
       thinking,
       genStep,
-      frame: Array.from(frame, (value) => value !== 0),
+      frame: Array.from(frame),
       scores: this.scores === null ? null : Object.fromEntries(this.scores),
     });
     return frame;

@@ -18,7 +18,9 @@
 // - The prefill after the reused part runs to the next line of the prefill chunk grid, then on the
 //   grid, so its last forward is the fresh prefill's last forward. When the first forward would be
 //   four tokens or fewer, the reuse backs off until it is five (or starts on the grid line).
-// - The prompt's last position is always prefilled: its logits sample the first token.
+// - The prompt's last position is always prefilled: its logits sample the first token. And it is
+//   never kept: it is generated position 0, which a generated-scope steering term steers on that
+//   row alone, while a later prompt that extends this one reads it as an interior prompt position.
 //
 // So a turn reuses nearly all the history it shares with the last prompt, at any chunk size. The
 // stricter rule of reusing whole chunks on the grid only (the same forwards as a fresh prefill)
@@ -31,7 +33,9 @@
 // so a different program invalidates the whole cache; keying on the JSON rather than on the
 // program object means recompiling the same expression (a validation in between hands back a new
 // object) still reuses, while any change to the terms, their controls or their gates (which never
-// fire in a prefill, so the key is stricter than it must be) resets. The alternative, resetting
+// fire in a prefill, so the key is stricter than it must be) resets. A generated-scope term steers
+// the prompt's last position only, which the ledger never keeps, so it too could share an
+// unsteered prefix; the key stays the JSON all the same. The alternative, resetting
 // whenever the program object changes, would lose reuse on every recompile and buy nothing: the
 // JSON is what the program computes. A program with declared state (a curved write keeps its foot
 // in a state slot that evolves along positions and is not snapshotted at a forward boundary) and
@@ -94,7 +98,7 @@ export class SessionPrefix implements SessionPrefixPort {
 
   prefilled(promptIds: readonly number[], start: number, end: number): void {
     if (this.identity === null || start !== this.ids.length || end - start <= MATRIX_VECTOR_TOKENS) return;
-    this.ids = promptIds.slice(0, end);
+    this.ids = promptIds.slice(0, Math.min(end, promptIds.length - 1));
   }
 
   /** How many prompt positions the session holds for reuse (for a check or a trace). */

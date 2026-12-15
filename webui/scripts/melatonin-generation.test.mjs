@@ -258,13 +258,15 @@ try {
     assert.equal(records.length, model.forwards.length);
     assert.deepEqual(records.map((record) => [record.prefill, record.genStep]), [[true, 0], [false, 1], [false, 2], [false, 3], [false, 4]]);
     const fired = records.map((record) => record.frame);
-    // The frame is per control, `controls[0]` always on: "a"'s is off in prefill and on after,
-    // "b"'s fires iff the last forward read ≥ 0.5 (prefill opens no gate).
+    // The frame is per control, `controls[0]` always on (fire code 1): "a"'s fires on the
+    // prefill's last row alone (2: that row samples the first token) and on every decode step
+    // after, "b"'s fires iff the last forward read ≥ 0.5 (prefill opens no gate).
     assert.equal(program.controls.length, 3);
     assert.equal(program.controls[2].gate.probe, "neuron/L1n0");
+    assert.deepEqual(records.map((record) => record.endsPrompt), [true, false, false, false, false]);
     const expected = [1, 0, 1, 1, 0].map((_, index) => index === 0
-      ? [true, false, false]
-      : [true, true, gate.value([units[index - 1]]) >= 0.5]);
+      ? [1, 2, 0]
+      : [1, 1, gate.value([units[index - 1]]) >= 0.5 ? 1 : 0]);
     assert.deepEqual(fired, expected);
     assert.deepEqual(records[0].scores, null);
     assert.deepEqual(records[1].scores, { [engine.steering.gateKeys[0]]: gate.value([1]) });
@@ -278,6 +280,13 @@ try {
     await run(streamMelatoninGeneration, engine, { input: { kind: "raw", prompt: "ab" }, sampling: greedy, hookProgram: compiled });
     assert.deepEqual(engine.steering.records[0].scores, null);
     assert.equal(model.prepared.length, 1);
+    // A chunked prefill: only the last chunk ends the prompt, so "a" stays off before it.
+    const chunked = engineFor(new ScriptedModel({ next: () => EOS, unit: () => 0 }), PreparedSteering, { chunk: 4 });
+    await run(streamMelatoninGeneration, chunked, { input: { kind: "raw", prompt: "abcabc" }, sampling: greedy, hookProgram: compiled });
+    assert.deepEqual(
+      chunked.steering.records.map((record) => [record.endsPrompt, record.rows, record.frame]),
+      [[false, 4, [1, 0, 0]], [true, 2, [1, 2, 0]]],
+    );
   }
 
   // Position spans: the prefill splits at every span boundary (and at the chunk size); a forward
@@ -317,10 +326,10 @@ try {
         ? Array.from(wire.mask(Uint8Array.from(records[index].frame, Number)), Number)
         : silent;
       assert.deepEqual(entry.mask, expected, `forward ${index}`);
-      if (!inside[index]) assert.ok(records[index].frame.every((value) => value === false));
+      if (!inside[index]) assert.ok(records[index].frame.every((value) => value === 0));
     }
     // The gate scored through the silent forwards: the in-span decode forward's frame opens it.
-    assert.deepEqual(records[5].frame, [true, true]);
+    assert.deepEqual(records[5].frame, [1, 1]);
     wire.free();
   }
 
@@ -578,8 +587,9 @@ try {
     assert.equal(reusableStart([...ids(0, 9), 4], ids(0, 20), 8), 9);
     assert.equal(reusableStart(ids(0, 3), ids(0, 4), 4), 0);
 
-    // Unsteered, chunk 8. Turn 1 (14 tokens) prefills [0, 8) and [8, 14) and keeps all 14. Turn 2
-    // (26) shares them: the forward [14, 16) would be two tokens, so it starts at 11, then runs
+    // Unsteered, chunk 8. Turn 1 (14 tokens) prefills [0, 8) and [8, 14) and keeps 13: never the
+    // prompt's last position, generated position 0, which a generated-scope term steers. Turn 2
+    // (26) shares them: the forward [13, 16) would be three tokens, so it starts at 11, then runs
     // [16, 24) and [24, 26); that last forward is two tokens, so the session keeps 24. Turn 3 (30)
     // starts there.
     {
@@ -588,7 +598,7 @@ try {
       await turn(engine, text(14));
       assert.deepEqual(spans(model).map((entry) => entry.ids.length), [8, 6]);
       assert.deepEqual(engine.session.log, ["reset"]);
-      assert.equal(engine.sessionPrefix.held, 14);
+      assert.equal(engine.sessionPrefix.held, 13);
       model.forwards.length = 0;
       await turn(engine, `${text(14)}xxabcabcabca`);
       assert.deepEqual(engine.session.log, ["reset", "truncate 11"]);
@@ -642,6 +652,11 @@ try {
       assert.equal(prefix.held, 8);
       prefix.prefilled(ids(0, 12), 9, 12);
       assert.equal(prefix.held, 8);
+      // A forward that ends the prompt keeps all but its last position.
+      const whole = new SessionPrefix(fakeSession());
+      assert.equal(whole.begin(ids(0, 12), "", 16), 0);
+      whole.prefilled(ids(0, 12), 0, 12);
+      assert.equal(whole.held, 11);
       assert.equal(prefix.begin(ids(0, 20), null, 8), 0);
       prefix.prefilled(ids(0, 20), 0, 8);
       assert.equal(prefix.held, 0);

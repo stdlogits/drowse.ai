@@ -80,7 +80,8 @@ export function melatoninReplayProgram(compiled: CompiledMelatoninSteering | nul
   if (compiled === null || program === null) return null;
   return {
     controls: program.controls,
-    frame: (prefill, thinking, genStep, scores) => program.frame(prefill, thinking, genStep, scores ?? null),
+    frame: (prefill, thinking, genStep, scores, endsPrompt, rows) =>
+      program.frame(prefill, thinking, genStep, scores ?? null, endsPrompt ?? false, rows ?? 0),
     compiled,
   };
 }
@@ -650,12 +651,19 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       }
       const T = segment.tokenIds.length;
       if (fed + T > tokenCount) throw new RangeError(`The replay was sized to ${tokenCount} positions`);
-      if (steering !== null) steering.applyFrame(segment.frame);
-      else if (unsteeredMask !== null) hooks!.setActive(unsteeredMask);
+      // A control firing on the segment's last row alone (fire code 2: the prompt's last
+      // position) stays off in the chunks before the one holding that row.
+      const lastOnly = segment.frame.includes(2);
+      const before = lastOnly ? segment.frame.map((code) => (code === 2 ? 0 : code)) : segment.frame;
+      if (steering === null && unsteeredMask !== null) hooks!.setActive(unsteeredMask);
       let last: Record<string, TensorRead> = {};
       for (let start = 0; start < T; start += capabilities.prefillChunkSize) {
         signal?.throwIfAborted();
         const chunk = segment.tokenIds.subarray(start, Math.min(T, start + capabilities.prefillChunkSize));
+        const final = start + chunk.length === T;
+        if (steering !== null && (start === 0 || (lastOnly && final))) {
+          steering.applyFrame(final ? segment.frame : before);
+        }
         try {
           const out = await model.forward(Uint32Array.from(chunk), { session: session!, ...(hooks ? { hooks } : {}), logits: "none" });
           last = out.reads;

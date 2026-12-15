@@ -46,7 +46,8 @@ interface ReferenceCase {
   unit_gates: Record<string, { kind: string; scale: number[]; gram: number[] | null; norm: [number, number] | null }>;
   tokens: number[];
   ids: number[][];
-  frames: boolean[][];
+  /** Each forward's fire codes per control (0 off, 1 every row, 2 the last row alone). */
+  frames: number[][];
   scores: (Record<string, number> | null)[];
   controls: number | null;
   forwards: number;

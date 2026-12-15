@@ -12,10 +12,11 @@ For a chat model's pinned tokenizer files (a directory holding the hosted reposi
    for the ones with cast labels or the user seat, both tokenized whole by HF ``tokenizers``.
 
 The autopsy takes the think pair as native's grammar resolution does (``<think>``/``</think>`` when
-the template names it). Each golden records the thinking it was rendered with: the template's
-default for ``apply_chat_template`` (on, for a template that takes ``enable_thinking``), and
-``build_chat_input``'s (off); a template with a think pair also gets each plain scene with
-``enable_thinking=False`` (``-nothink``), which closes the assistant turn on an empty think block.
+the template names it). Each golden records the thinking it was rendered with: off for
+``build_chat_input`` and for a template without a think pair; on for ``apply_chat_template`` on a
+template with one, passed explicitly as ``enable_thinking=True`` (Qwen3's template defaults it on,
+Qwen3.5's off). Such a template also gets each plain scene with ``enable_thinking=False``
+(``-nothink``), which closes the assistant turn on an empty think block.
 
 The browser check renders the same scenes with ``renderPrompt`` and tokenizes them segment by
 segment with melatonin's tokenizer; the ids must be equal.
@@ -43,6 +44,12 @@ SCENES = [
         ("user", "Tell me a joke.", None),
         ("assistant", "Why did the chicken cross the road?", None),
         ("user", "Why?", None),
+    ], "assistant", None),
+    # A continuation after an assistant turn: the template closes that turn as the model was
+    # trained (Qwen's empty think block), and the render matches it.
+    ("continue", None, [
+        ("user", "Hi.", None),
+        ("assistant", "Hello!", None),
     ], "assistant", None),
     ("whitespace", None, [("user", "  padded  \n\n", None)], "assistant", None),
     ("unicode", None, [("user", "Café — naïve 日本語 🙂", None)], "assistant", None),
@@ -86,7 +93,10 @@ def main() -> None:
             renders.append((case_id, "build_chat_input", False, ids))
         else:
             chat = ([{"role": "system", "content": system}] if system else []) + messages
-            ids = tokenizer.apply_chat_template(chat, add_generation_prompt=True, return_tensors="pt")
+            ids = tokenizer.apply_chat_template(
+                chat, add_generation_prompt=True, return_tensors="pt",
+                **({"enable_thinking": True} if think is not None else {}),
+            )
             renders.append((case_id, "apply_chat_template", think is not None, ids))
             if think is not None:
                 ids = tokenizer.apply_chat_template(

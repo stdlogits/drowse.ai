@@ -25,16 +25,16 @@ try {
   const { ForwardRows, buildMeasurements } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/instrumentReads.ts");
   const { geometryReads, geometryReadable, probeReadingJson } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/geometryReads.ts");
 
-  // Geometry: every attached probe reads its own layers; live, each forward's curved foot starts
-  // from the last forward's feet (cold at the first), kept or not, and the reading rides the
-  // token; off, the aggregate reads cold once from its forward's rows.
+  // Geometry: every attached probe reads its own layers, from the forward's state alone (a curved
+  // foot solve is cold); live, a kept forward's reading rides the token and a forward nobody keeps
+  // reads nothing; off, the aggregate reads once from its forward's rows.
   {
     const calls = [];
     const port = (name, layers) => ({
       layers: Uint32Array.from(layers),
-      read(hidden, options, warm) {
+      read(hidden, options, ...rest) {
         const values = Object.entries(hidden).map(([layer, row]) => [Number(layer), row[0]]);
-        calls.push({ name, layers: values.map(([layer]) => layer), options, warm });
+        calls.push({ name, layers: values.map(([layer]) => layer), options, rest });
         const first = values[0][1];
         return {
           empty: false, fraction: 0.5, coords: [first], residual: 0.25, membership: 0.75,
@@ -44,7 +44,6 @@ try {
           residual_per_layer: Object.fromEntries(values.map(([layer]) => [layer, 0.25])),
           subspace_coords_per_layer: Object.fromEntries(values.map(([layer, value]) => [layer, [value, 0]])),
           depth_com: [0.4], depth_spread: [0.1],
-          feet: [[first]],
         };
       },
     });
@@ -55,10 +54,9 @@ try {
     const hidden = await live.forward(ForwardRows.from(reads([0, 1, 2], 2), live.layers), false);
     const third = await live.forward(ForwardRows.from(reads([0, 1, 2], 3), live.layers), true);
     assert.deepEqual(hidden, {});
-    assert.deepEqual(calls.map((call) => [call.name, call.layers, call.warm]), [
-      ["flat", [0, 2], null], ["curve", [1], null],
-      ["flat", [0, 2], [[1]]], ["curve", [1], [[1.100000023841858]]],
-      ["flat", [0, 2], [[2]]], ["curve", [1], [[2.0999999046325684]]],
+    assert.deepEqual(calls.map((call) => [call.name, call.layers, call.rest.length]), [
+      ["flat", [0, 2], 0], ["curve", [1], 0],
+      ["flat", [0, 2], 0], ["curve", [1], 0],
     ]);
     assert.deepEqual(calls[0].options, { traces: true, subspace: false, nLayers: 4 });
     assert.deepEqual(first.token.geometry.flat.coords, [1]);
@@ -79,7 +77,7 @@ try {
     assert.deepEqual(await off.forward(rows, false), {});
     assert.equal(calls.length, 0);
     const aggregate = await off.aggregate(rows.detach());
-    assert.ok(calls.every((call) => call.warm === null && call.options.subspace === true));
+    assert.ok(calls.every((call) => call.rest.length === 0 && call.options.subspace === true));
     assert.deepEqual(aggregate.geometry.flat.subspace_coords_per_layer, { 0: [5, 0], 2: [5.199999809265137, 0] });
 
     assert.equal(geometryReads(new Map(), { live: true, subspace: false, nLayers: 4 }), null);

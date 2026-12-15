@@ -42,6 +42,9 @@ export interface ReplaySegmentPlan {
   readonly start: number;
   readonly stop: number;
   readonly prefill: boolean;
+  /** A prefill whose last position is the prompt's last, which produced generated token 0: a
+   *  generated-scope control steers that row. */
+  readonly endsPrompt: boolean;
   readonly genStep: number;
   /** Stepwise segments evaluate their gates from the previous forward's readback. */
   readonly gated: boolean;
@@ -73,7 +76,9 @@ function requireGateScores(program: ReplayProgram, scores: Readonly<Record<strin
 /** Native `replay_segments` over a browser program: one forward when every control is
  *  always-on, else the prefill and decode runs split where any control's firing changes; a
  *  probe-gated program steps one decode position per forward. Thinking-phase windows refuse
- *  (`canThink`), as native does. */
+ *  (`canThink`) once the replay reaches the prompt's last position, as native does. A browser
+ *  replay is always a generated node's, so its prompt is a generation's: the prefill reaching
+ *  `promptLength` ends it (native `ends_prompt`). */
 export function replaySegments(
   program: ReplayProgram | null,
   promptLength: number,
@@ -106,6 +111,7 @@ function splitAtSpans(
         ...segment,
         start,
         stop,
+        endsPrompt: segment.endsPrompt && stop === segment.stop,
         genStep: segment.prefill ? segment.genStep : segment.genStep + (start - segment.start),
         inSpan: spans.some(([first, end]) => start >= first && start < end),
       });
@@ -121,10 +127,13 @@ function triggerSegments(
   canThink: boolean,
 ): ReplaySegmentPlan[] {
   const windowed = program === null ? [] : program.controls.filter((control) => !alwaysFires(control));
-  if (windowed.length === 0) return [{ start: 0, stop: length, prefill: false, genStep: 0, gated: false, inSpan: true }];
+  if (windowed.length === 0) {
+    return [{ start: 0, stop: length, prefill: false, endsPrompt: false, genStep: 0, gated: false, inSpan: true }];
+  }
   const decoded = length > promptLength;
+  const ends = length >= promptLength;
   const gated = decoded && windowed.some(gatedOnDecode);
-  const phased = decoded && canThink && windowed.some(followsThinkingPhase);
+  const phased = ends && canThink && windowed.some(followsThinkingPhase);
   if (phased) {
     throw steeringCompositionError(
       "the replayed steering has thinking-phase terms (@after, @thinking), which fire on the decode loop's thinking state; the node does not record where they fired, so a replay cannot reproduce them. Replay without them (apply_steering=false drops the node's own steering).",
@@ -132,10 +141,18 @@ function triggerSegments(
   }
   const prefillStop = Math.min(promptLength, length);
   const out: ReplaySegmentPlan[] = [];
-  if (prefillStop > 0) out.push({ start: 0, stop: prefillStop, prefill: true, genStep: 0, gated, inSpan: true });
+  if (prefillStop > 0) out.push({ start: 0, stop: prefillStop, prefill: true, endsPrompt: ends, genStep: 0, gated, inSpan: true });
   if (gated) {
     for (let position = prefillStop; position < length; position += 1) {
-      out.push({ start: position, stop: position + 1, prefill: false, genStep: position - promptLength + 1, gated: true, inSpan: true });
+      out.push({
+        start: position,
+        stop: position + 1,
+        prefill: false,
+        endsPrompt: false,
+        genStep: position - promptLength + 1,
+        gated: true,
+        inSpan: true,
+      });
     }
     return out;
   }
@@ -146,7 +163,7 @@ function triggerSegments(
     const state = fires(step);
     let stop = start + 1;
     while (stop < length && fires(stop - promptLength + 1) === state) stop += 1;
-    out.push({ start, stop, prefill: false, genStep: step, gated: false, inSpan: true });
+    out.push({ start, stop, prefill: false, endsPrompt: false, genStep: step, gated: false, inSpan: true });
     start = stop;
   }
   return out;
@@ -177,7 +194,7 @@ export async function driveReplay(
       const frame = program === null
         ? silent
         : segment.inSpan
-          ? program.frame(segment.prefill, false, segment.genStep, scores)
+          ? program.frame(segment.prefill, false, segment.genStep, scores, segment.endsPrompt, segment.stop - segment.start)
           : silent;
       readback = await replay.forward({ tokenIds: forward.ids.slice(segment.start, segment.stop), frame });
     }

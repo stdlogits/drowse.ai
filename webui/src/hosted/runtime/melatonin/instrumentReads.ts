@@ -146,8 +146,8 @@ export interface FamilyReads {
   /** Further host actions it needs (a unit tap), tagged under its own names. */
   readonly actions?: readonly WireAction[];
   /** Measure the forward that sampled a token. `display` is false for a token whose measurement
-   *  nobody keeps (a fork's preserved prefix, a token replay's other tokens): a family keeps its
-   *  running state (a curved probe's warm foot) and skips the rest. */
+   *  nobody keeps (a fork's preserved prefix, a token replay's other tokens): a family keeps any
+   *  running state it has and skips the rest. */
   forward(rows: ForwardRows, display: boolean): Promise<FamilyForward> | FamilyForward;
   /** The aggregate's deferred readings from the selected forward's rows. */
   aggregate?(rows: ForwardRows): Promise<MeasurementParts> | MeasurementParts;

@@ -388,7 +388,9 @@ try {
 
   // A steered replay: each segment's frame is the prepared program's mask (the reads appended
   // after it always on; an all-zero frame runs every write off and every read on), and the gates
-  // score from the segment's last chunk.
+  // score from the segment's last chunk. The prefill ends the prompt, so the generated-only "a"
+  // fires on its last row alone (fire code 2): off in the chunk before, its last-row form in the
+  // chunk holding that row.
   {
     const both = { prompt: true, generated: true, thinking: true, response: true, first_n: null, after_n: null, gate: null };
     const factors = new core.WhitenerFactors();
@@ -405,7 +407,8 @@ try {
     assert.equal(replayProgram.controls.length, 3);
     model.forwards.length = 0;
     const replay = await sites.openReplay({ program: replayProgram, anatomyPosition: 3, activity: null, patternLayers: null, tokenCount: 5 });
-    const prefill = replayProgram.frame(true, false, 0, null);
+    const prefill = replayProgram.frame(true, false, 0, null, true, 3);
+    assert.deepEqual(Array.from(prefill), [1, 2, 0]);
     const scored = await replay.forward({ tokenIds: Int32Array.of(0, 1, 2), frame: Uint8Array.from(prefill) });
     const silent = new Uint8Array(3);
     await replay.forward({ tokenIds: Int32Array.of(3), frame: silent });
@@ -419,7 +422,7 @@ try {
     const withExtras = (mask) => [...Array.from(mask, Number), ...new Array(extra).fill(1)];
     const readOnly = JSON.parse(wire.json).actions.map((action) => (["read", "read_units", "cache"].includes(action.op) ? 1 : 0));
     assert.deepEqual(model.forwards.map((entry) => entry.mask), [
-      withExtras(wire.mask(Uint8Array.from(prefill))),
+      withExtras(wire.mask(Uint8Array.of(1, 0, 0))),
       withExtras(wire.mask(Uint8Array.from(prefill))),
       withExtras(readOnly),
       withExtras(wire.mask(Uint8Array.from(replayProgram.frame(false, false, 2, scored.gateScores)))),
@@ -447,7 +450,8 @@ try {
     assert.deepEqual(steeredHooks.wire.actions, JSON.parse(activityWire.json).actions);
     assert.ok(steeredHooks.wire.actions.slice(0, activityWire.replayActions).every((action) => action.op === "custom_wgsl"));
     const silentMask = model.forwards.at(-1).mask;
-    assert.deepEqual(model.forwards[0].mask, Array.from(activityWire.mask(Uint8Array.from(prefill)), Number));
+    assert.deepEqual(model.forwards[0].mask, Array.from(activityWire.mask(Uint8Array.of(1, 0, 0)), Number));
+    assert.deepEqual(model.forwards[1].mask, Array.from(activityWire.mask(Uint8Array.from(prefill)), Number));
     assert.deepEqual(silentMask, Array.from(activityWire.mask(silent), Number));
     assert.ok(silentMask.slice(0, activityWire.replayActions).every((on) => on === 1) && silentMask.includes(0));
     assert.ok(Object.keys(opened.gateScores).length === 1);

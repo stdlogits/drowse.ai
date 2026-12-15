@@ -355,8 +355,10 @@ export interface BlockSitesForwardReadback {
  *  frame outside a span). */
 export interface BlockSitesReplaySegment {
   readonly tokenIds: Int32Array;
-  /** `ReplayProgram.frame` for this segment: one byte per control, `1` where it fires. Empty
-   *  for an unsteered replay. */
+  /** `ReplayProgram.frame` for this segment: one fire code per control, `0` off, `1` on every
+   *  row, `2` on the segment's last row alone (the prompt's last position, generated position 0;
+   *  the chunks before the one holding it run with the control off). Empty for an unsteered
+   *  replay. */
   readonly frame: Uint8Array;
 }
 

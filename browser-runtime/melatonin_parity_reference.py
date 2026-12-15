@@ -405,7 +405,7 @@ def run_case(
     manager = session._steering
     ids: list[list[int]] = []
     logits: list[np.ndarray] = []
-    frames: list[list[bool]] = []
+    frames: list[list[int]] = []
     scores: list[dict | None] = []
     gen_steps: list[int] = []
 
@@ -427,7 +427,7 @@ def run_case(
         begin(**kwargs)
         s = kwargs.get("scores")
         scores.append(None if s is None else {k: float(v) for k, v in dict(s).items()})
-        frames.append([bool(v) for v in manager.frame])
+        frames.append([int(v) for v in manager.frame])
         gen_steps.append(int(kwargs.get("gen_step", 0)))
 
     manager.begin_forward = recording_begin
