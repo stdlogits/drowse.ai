@@ -149,7 +149,8 @@ def unpack_mask_words(words: torch.Tensor, rows: int) -> torch.Tensor:
 
 def load_runtime_identity(path: Path) -> dict[str, Any]:
     """The ``{modelId, runtimeIdentity, runtimeIdentitySha256}`` record
-    ``hosted-runtime-identity.mjs`` writes (the catalog's own digest)."""
+    ``hosted-runtime-identity.mjs`` writes: the lock's model identity and its digest,
+    the catalog's ``modelIdentitySha256``, which every pack binds."""
     record = json.loads(path.read_text(encoding="utf-8"))
     if (
         not isinstance(record, dict) or set(record) != {"modelId", "runtimeIdentity", "runtimeIdentitySha256"}
@@ -158,7 +159,7 @@ def load_runtime_identity(path: Path) -> dict[str, Any]:
     ):
         raise PackBuildError(f"{path} is not a runtime identity record")
     identity = record["runtimeIdentity"]
-    for key in ("sourceModel", "sourceRevision", "hiddenSize", "layerMap", "quantization", "tokenizerSha256"):
+    for key in ("sourceModel", "sourceRevision", "hiddenSize", "layerMap", "weightFormat", "tokenizerSha256"):
         if key not in identity:
             raise PackBuildError(f"runtime identity lacks {key}")
     return record
@@ -554,20 +555,21 @@ KINDS = ("jlens", "slens", "units", "core")
 def check_weights(model: NativeModel, runtime: Mapping[str, Any], model_path: str) -> dict[str, Any]:
     """The loaded weights are the runtime's: an export's marker names the same
     source revision, quantization and tokenizer, and the loaded tokenizer is the
-    lock's; a Hub model must be at the pinned revision of a q0f32 runtime."""
+    lock's; a Hub model must be at the pinned revision of an f16 runtime (converted
+    from that checkpoint)."""
     identity = runtime["runtimeIdentity"]
     marker_path = Path(model_path) / "DROWSE-PARITY-EXPORT.json"
     if marker_path.is_file():
         marker = json.loads(marker_path.read_text(encoding="utf-8"))
         if (
             marker.get("source", [None, None])[1] != identity["sourceRevision"]
-            or marker.get("quantization") != identity["quantization"]
+            or f"mlc-{marker.get('quantization')}" != identity["weightFormat"]
             or marker.get("tokenizer_sha256_lock") != identity["tokenizerSha256"]
             or marker.get("verified", {}).get("tokenizer_sha256") != identity["tokenizerSha256"]
         ):
             raise PackBuildError("the export marker does not match the runtime identity")
         return {"export": marker_path.name, "marker_sha256": sha256_file(marker_path)}
-    if identity["quantization"] != "q0f32":
+    if identity["weightFormat"] != "safetensors-f16":
         raise PackBuildError("a quantized runtime's packs need its dequantized export (DROWSE-PARITY-EXPORT.json)")
     if model_path != identity["sourceModel"]:
         raise PackBuildError(f"{model_path} is not the runtime's source model {identity['sourceModel']}")
@@ -640,7 +642,7 @@ def build(model: NativeModel, runtime: Mapping[str, Any], output: Path, kinds: I
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
-    parser.add_argument("model", help="the browser weights: an export directory, or the Hub id of a q0f32 runtime")
+    parser.add_argument("model", help="the browser weights: an export directory, or the Hub id of an f16 runtime")
     parser.add_argument("--runtime-identity", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--kinds", default=",".join(KINDS))

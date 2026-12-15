@@ -21,7 +21,9 @@ try {
   const groups = Object.fromEntries([...html.matchAll(/<section class="model-group[^"]*" aria-labelledby="([^"]+)-title"[\s\S]*?<\/section>/g)]
     .map(([section, id]) => [id, [...section.matchAll(/href="\/app\?choose=1&amp;model=([^"]+)"/g)].map(match => decodeURIComponent(match[1]))]));
   const expected = { "chat-models": [], "base-models": [] };
-  for (const model of lock.models) expected[model.modelType === "base" ? "base-models" : "chat-models"].push(`${model.id}-${model.quantization}`);
+  // A catalog variant is named for its model and weight format.
+  const formatSuffix = { "safetensors-f16": "f16", "mlc-q4f32_1": "q4f32_1" };
+  for (const model of lock.models) expected[model.modelType === "base" ? "base-models" : "chat-models"].push(`${model.id}-${formatSuffix[model.weightFormat]}`);
   for (const [group, ids] of Object.entries(expected)) {
     assert.deepEqual([...groups[group]].sort(), [...ids].sort(), `${group} matches browser-runtime/runtime-lock.json`);
   }

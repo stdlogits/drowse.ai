@@ -1642,13 +1642,13 @@ function artifactLabel(file: CatalogFile): string {
     case "weight":
       return "a model data file";
     case "tokenizer":
+    case "tokenizer_config":
     case "chat_template":
       return "the model language files";
     case "configuration":
-    case "converted_manifest":
+    case "weight_manifest":
+    case "generation_config":
       return "the model setup files";
-    case "model_library":
-      return "the local model engine";
     case "core_pack":
       return "the required response controls";
     case "instrument":

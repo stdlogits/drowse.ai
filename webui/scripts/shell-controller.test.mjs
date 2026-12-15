@@ -293,7 +293,7 @@ try {
     assert.equal(snapshot.download.available, true);
     assert.equal(snapshot.download.phase, "idle");
     assert.deepEqual(snapshot.models.filter((model) => model.catalogAvailable !== false).map((model) => model.id), [
-      "smollm2-360m-q4f16",
+      "smollm2-360m-q4f32",
     ]);
     assert.equal(snapshot.models[0].fit, "recommended");
     assert.ok(snapshot.models[0].estimatedDownloadSeconds);
@@ -470,7 +470,7 @@ try {
 
   test("Firefox is called incompatible when every signed model exceeds its limits", async () => {
     const limitReason =
-      "smollm2-360m-q4f16 requires maxStorageBuffersPerShaderStage >= 10; this adapter reports 9";
+      "smollm2-360m-q4f32 requires maxStorageBuffersPerShaderStage >= 10; this adapter reports 9";
     const { bundle } = createBundle({
       async check() {
         return capabilities({
@@ -569,7 +569,7 @@ try {
 
     assert.deepEqual(shell.current().models.filter((model) => model.catalogAvailable !== false).map((model) => model.id), [
       "gemma3-270m-instruct-q4f32_1",
-      "smollm2-360m-q4f16",
+      "smollm2-360m-q4f32",
     ]);
   });
 
@@ -629,7 +629,7 @@ try {
             generation: {
               available: false,
               reasons: [{
-                code: "CUSTOM_MLC_BACKEND_UNAVAILABLE",
+                code: "BROWSER_BACKEND_UNAVAILABLE",
                 message: "The local model engine has not passed release checks",
                 severity: "hard",
               }],
@@ -726,7 +726,7 @@ try {
 
     assert.equal(shell.current().models[0].fit, "uncertain");
     assert.equal(shell.current().models[0].requiresOomRetry, true);
-    await shell.download("smollm2-360m-q4f16", { explicitUnsafeOverride: true });
+    await shell.download("smollm2-360m-q4f32", { explicitUnsafeOverride: true });
     assert.deepEqual(seenOptions, [{
       contextTokens: 2048,
       explicitUnsafeOverride: true,
@@ -888,7 +888,7 @@ try {
       progressVariant.requiredCorePackBytes +
       progressVariant.packs.find((pack) => pack.kind === "jlens").bytes;
     const progress = {
-      modelVariantId: "smollm2-360m-q4f16",
+      modelVariantId: "smollm2-360m-q4f32",
       files: [{
         path: "weights/params.bin",
         bytesReceived: 512,
@@ -926,10 +926,10 @@ try {
     shell.subscribe((snapshot) => seen.push(structuredClone(snapshot)));
     await shell.check();
 
-    await shell.download("smollm2-360m-q4f16");
+    await shell.download("smollm2-360m-q4f32");
 
     assert.ok(
-      calls.indexOf("persist") < calls.indexOf("download:smollm2-360m-q4f16"),
+      calls.indexOf("persist") < calls.indexOf("download:smollm2-360m-q4f32"),
     );
     assert.ok(seen.some((snapshot) =>
       snapshot.download.phase === "requesting_persistence"
@@ -1237,12 +1237,12 @@ try {
     const shell = createShellController(fixture.bundle);
     await shell.check();
 
-    await shell.download("smollm2-360m-q4f16");
+    await shell.download("smollm2-360m-q4f32");
 
     assert.equal(shell.current().download.phase, "installed");
     assert.equal(shell.current().download.persistenceDenied, true);
     assert.equal(shell.current().storage.persisted, false);
-    assert.ok(fixture.calls.includes("download:smollm2-360m-q4f16"));
+    assert.ok(fixture.calls.includes("download:smollm2-360m-q4f32"));
   });
 
   test("persistence can be retried after installation without downloading again", async () => {
@@ -1265,7 +1265,7 @@ try {
     });
     const shell = createShellController(fixture.bundle);
     await shell.check();
-    await shell.download("smollm2-360m-q4f16");
+    await shell.download("smollm2-360m-q4f32");
 
     assert.equal(shell.current().download.persistenceDenied, true);
     const storageReadsBeforeRetry = fixture.calls.filter((call) => call === "storage").length;
@@ -1277,7 +1277,7 @@ try {
       storageReadsBeforeRetry,
     );
     assert.equal(
-      fixture.calls.filter((call) => call === "download:smollm2-360m-q4f16").length,
+      fixture.calls.filter((call) => call === "download:smollm2-360m-q4f32").length,
       1,
     );
   });
@@ -1290,13 +1290,13 @@ try {
     });
     const shell = createShellController(fixture.bundle);
     await shell.check();
-    await shell.download("smollm2-360m-q4f16");
+    await shell.download("smollm2-360m-q4f32");
     assert.equal(shell.current().storage.persisted, false);
     grant();
     assert.equal(shell.current().storage.persisted, true);
     assert.equal(shell.current().download.persistenceDenied, false);
     assert.equal(shell.current().download.phase, "installed");
-    assert.equal(fixture.calls.filter(call => call === "download:smollm2-360m-q4f16").length, 1);
+    assert.equal(fixture.calls.filter(call => call === "download:smollm2-360m-q4f32").length, 1);
     await shell.retryPersistence();
     assert.equal(shell.current().storage.persisted, false);
     grant();
@@ -1316,7 +1316,7 @@ try {
     });
     const shell = createShellController(fixture.bundle);
     await shell.check();
-    const download = shell.download("smollm2-360m-q4f16");
+    const download = shell.download("smollm2-360m-q4f32");
     await waitFor(() => finishStorage);
     grant();
     finishStorage({ ...capabilities().storage, persisted: false });
@@ -1426,8 +1426,8 @@ try {
     );
 
     const qwenVariant = structuredClone(variant);
-    qwenVariant.runtimeIdentity.hiddenSize = 2048;
-    qwenVariant.runtimeIdentity.layerMap = Array.from({ length: 28 }, (_, index) => index);
+    qwenVariant.runtimeIdentity.model.hiddenSize = 2048;
+    qwenVariant.runtimeIdentity.model.layerMap = Array.from({ length: 28 }, (_, index) => index);
     const qwenJlensBytes = 2048 * 2048 * 4 * 28;
     const qwenJlens = {
       ...largeJlens,
@@ -1453,7 +1453,7 @@ try {
     );
 
     const wideVariant = structuredClone(qwenVariant);
-    wideVariant.runtimeIdentity.hiddenSize = 3072;
+    wideVariant.runtimeIdentity.model.hiddenSize = 3072;
     const wideJlensMatrixBytes = 3072 * 3072 * 4;
     const wideJlens = {
       ...qwenJlens,
@@ -1736,14 +1736,14 @@ try {
     await shell.check();
 
     await assert.rejects(
-      () => shell.download("smollm2-360m-q4f16"),
+      () => shell.download("smollm2-360m-q4f32"),
       /storage availability is unknown/i,
     );
 
     assert.deepEqual(fixture.calls.slice(-3), [
       "persist",
       "storage",
-      "download:smollm2-360m-q4f16",
+      "download:smollm2-360m-q4f32",
     ]);
   });
 
@@ -1825,7 +1825,7 @@ try {
     const shell = createShellController(bundle);
     await shell.check();
 
-    const downloading = shell.download("smollm2-360m-q4f16");
+    const downloading = shell.download("smollm2-360m-q4f32");
     await waitFor(() => shell.current().download.phase === "downloading");
     await shell.cancelDownload();
     assert.ok(["cancelling", "paused"].includes(shell.current().download.phase));
@@ -1913,7 +1913,7 @@ try {
     const shell = createShellController(fixture.bundle);
     await shell.check();
     assert.equal(shell.current().storage.quotaBytes, 2_000_000_000);
-    await shell.download("smollm2-360m-q4f16");
+    await shell.download("smollm2-360m-q4f32");
     await waitFor(() => reads >= 2 && shell.current().storage.availableBytes === 1_700_000_000);
     assert.equal(shell.current().storage.usageBytes, 300_000_000);
     shell.dispose();
@@ -1922,13 +1922,13 @@ try {
   test("kept partial downloads are reported and can be discarded when the runtime supports it", async () => {
     const discarded = [];
     const fixture = createBundle({
-      async partialDownloadBytes(id) { return id === "smollm2-360m-q4f16" ? 1_000 : 0; },
+      async partialDownloadBytes(id) { return id === "smollm2-360m-q4f32" ? 1_000 : 0; },
       async discardPartialDownload(id) { discarded.push(id); },
     });
     const shell = createShellController(fixture.bundle);
     assert.equal(typeof shell.discardPartialDownload, "function");
     await shell.check();
-    const model = shell.current().models.find((candidate) => candidate.id === "smollm2-360m-q4f16");
+    const model = shell.current().models.find((candidate) => candidate.id === "smollm2-360m-q4f32");
     assert.equal(model.partialBytes, Math.min(1_000, model.remainingDownloadBytes));
     await shell.discardPartialDownload(model.id);
     assert.deepEqual(discarded, [model.id]);
@@ -1948,10 +1948,10 @@ try {
     const shell = createShellController(bundle);
     await shell.check();
 
-    await shell.open("smollm2-360m-q4f16");
+    await shell.open("smollm2-360m-q4f32");
 
     assert.equal(shell.current().runtime.phase, "ready");
-    assert.ok(calls.includes("load:smollm2-360m-q4f16:2048"));
+    assert.ok(calls.includes("load:smollm2-360m-q4f32:2048"));
   });
 
   test("installed models remain openable from an offline last-known-good catalog", async () => {
@@ -1975,7 +1975,7 @@ try {
     await shell.check();
     assert.equal(shell.current().download.available, false);
 
-    await shell.open("smollm2-360m-q4f16");
+    await shell.open("smollm2-360m-q4f32");
 
     assert.equal(shell.current().runtime.phase, "ready");
   });
@@ -1985,7 +1985,7 @@ try {
     const shell = createShellController(ordinary.bundle);
     await shell.check();
     await assert.rejects(
-      shell.open("smollm2-360m-q4f16"),
+      shell.open("smollm2-360m-q4f32"),
       /Install and verify/,
     );
 
@@ -2012,7 +2012,7 @@ try {
     const disabledShell = createShellController(disabled.bundle);
     await disabledShell.check();
     await assert.rejects(
-      disabledShell.open("smollm2-360m-q4f16"),
+      disabledShell.open("smollm2-360m-q4f32"),
       /local model engine is not available in this browser/i,
     );
   });
@@ -2028,7 +2028,7 @@ try {
     });
     const shell = createShellController(bundle);
     await shell.check();
-    await assert.rejects(shell.open("smollm2-360m-q4f16"), /fixture load failed/);
+    await assert.rejects(shell.open("smollm2-360m-q4f32"), /fixture load failed/);
     assert.equal(shell.current().runtime.phase, "failed");
     assert.equal(shell.current().runtime.reason, "fixture load failed");
   });
@@ -2046,7 +2046,7 @@ try {
     await shell.check();
     fixture.emitRuntime({
       lifecycle: "ready",
-      modelVariantId: "smollm2-360m-q4f16",
+      modelVariantId: "smollm2-360m-q4f32",
     });
 
     let prepared = false;
@@ -2106,12 +2106,12 @@ try {
     await shell.check();
 
     await assert.rejects(
-      shell.open("smollm2-360m-q4f16"),
+      shell.open("smollm2-360m-q4f32"),
       /saved session is incompatible/,
     );
     assert.equal(shell.current().runtime.resetSessionAvailable, true);
 
-    await shell.open("smollm2-360m-q4f16", { resetSession: true });
+    await shell.open("smollm2-360m-q4f32", { resetSession: true });
     assert.equal(shell.current().runtime.phase, "ready");
     assert.equal(shell.current().runtime.resetSessionAvailable, false);
     assert.deepEqual(attempts, [

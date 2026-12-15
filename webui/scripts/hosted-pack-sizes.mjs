@@ -45,7 +45,7 @@ try {
       largestLayerMiB: +(Math.max(0, ...layers.map((file) => file.bytes)) / MiB).toFixed(2),
     };
   }
-  process.stdout.write(`${JSON.stringify({ modelId, runtimeIdentitySha256: record.runtimeIdentitySha256, packs: rows }, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify({ modelId, modelIdentitySha256: record.runtimeIdentitySha256, packs: rows }, null, 2)}\n`);
 } finally {
   await server.close();
 }

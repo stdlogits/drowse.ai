@@ -1,15 +1,18 @@
-import { readFile } from "node:fs/promises";
-import {
-  EXACT_READOUT_ABI,
-  HOOK_ABI,
-  RUNTIME_ABI,
-  architectureStructuredHookProfile,
-} from "./hosted-model-profiles.mjs";
-import { validateLockBlockSpec } from "./runtime-lock-block-spec.mjs";
+// The browser runtime lock (schema 3): the engine build drowse.ai ships (melatonin and
+// drowse-core, by version and wasm sha256) and every model it may load, by the identity melatonin
+// reads. A model whose convertedRevision or weightsSha256 is null is pending: the app does not
+// offer it and the release gate (`check-runtime-lock.mjs --release`) refuses it.
 
-export const RUNTIME_LOCK_SCHEMA_VERSION = 2;
+import { readFile } from "node:fs/promises";
+
+export const RUNTIME_LOCK_SCHEMA_VERSION = 3;
+export const WIRE_FORMAT = "melatonin-hook-program-v1";
+export const WEIGHT_FORMATS = Object.freeze(["safetensors-f16", "mlc-q4f32_1"]);
 export const LOCK_ARCHITECTURES = Object.freeze(["gemma3_text", "qwen3", "gpt2", "gpt_neox", "qwen3_5"]);
 const BASE_ARCHITECTURES = ["gpt2", "gpt_neox", "qwen3_5"];
+const SHA256 = /^[0-9a-f]{64}$/;
+const COMMIT = /^[0-9a-f]{40}$/;
+const VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/;
 
 export async function readRuntimeLock(path) {
   const bytes = await readFile(path);
@@ -25,25 +28,14 @@ export async function readRuntimeLock(path) {
 }
 
 export function validateRuntimeLock(value) {
-  exactKeys(value, [
-    "$schema",
-    "schemaVersion",
-    "status",
-    "runtimeAbi",
-    "hookAbi",
-    "exactReadoutAbi",
-    "toolchain",
-    "models",
-  ], "runtime lock");
+  exactKeys(value, ["$schema", "schemaVersion", "status", "engine", "wireFormat", "models"], "runtime lock");
   if (
     value.$schema !== "./runtime-lock.schema.json" ||
     value.schemaVersion !== RUNTIME_LOCK_SCHEMA_VERSION ||
     !["feasibility-required", "verified"].includes(value.status) ||
-    value.runtimeAbi !== RUNTIME_ABI ||
-    value.hookAbi !== HOOK_ABI ||
-    value.exactReadoutAbi !== EXACT_READOUT_ABI
-  ) throw new Error("runtime lock has an unsupported schema or ABI");
-  validateRuntimeToolchain(value.toolchain);
+    value.wireFormat !== WIRE_FORMAT
+  ) throw new Error("runtime lock has an unsupported schema or wire format");
+  validateEngine(value.engine);
   if (!Array.isArray(value.models) || value.models.length < 1) {
     throw new Error("runtime lock must contain at least one model");
   }
@@ -55,174 +47,65 @@ export function validateRuntimeLock(value) {
   }
 }
 
-function validateRuntimeToolchain(value) {
-  exactKeys(value, [
-    "forkManifestSha256",
-    "mlcLlmFork",
-    "webLlmFork",
-    "webLlmPackage",
-    "tvmRepository",
-    "tvmCommit",
-    "tvmFfiCommit",
-    "emsdkCommit",
-    "emccVersion",
-    "emccRevision",
-    "emccPlatform",
-    "llvmVersion",
-    "llvmArtifacts",
-    "llvmSourceBuild",
-    "compilerImage",
-  ], "runtime lock toolchain");
-  validateRepositoryPin(value.mlcLlmFork, "MLC-LLM fork");
-  validateRepositoryPin(value.webLlmFork, "WebLLM fork");
-  exactKeys(value.webLlmPackage, [
-    "path",
-    "sha256",
-    "name",
-    "version",
-    "repository",
-    "sourceCommit",
-  ], "runtime lock WebLLM package");
-  if (
-    !/^browser-runtime\/vendor\/drowse-web-llm-[0-9A-Za-z.-]+\.tgz$/.test(
-      value.webLlmPackage.path,
-    ) || !isSha256(value.webLlmPackage.sha256) ||
-    value.webLlmPackage.name !== "@drowse/web-llm" ||
-    !/^[0-9]+\.[0-9]+\.[0-9]+-drowse\.[0-9]+$/.test(value.webLlmPackage.version) ||
-    value.webLlmPackage.repository !== "https://github.com/a9lim/web-llm-polythetic" ||
-    !nullablePattern(value.webLlmPackage.sourceCommit, /^[0-9a-f]{40}$/)
-  ) throw new Error("runtime lock WebLLM package is invalid");
-  if (
-    !isSha256(value.forkManifestSha256) ||
-    value.tvmRepository !== "https://github.com/apache/tvm.git" ||
-    !nullablePattern(value.tvmCommit, /^[0-9a-f]{40}$/) ||
-    !/^[0-9a-f]{40}$/.test(value.tvmFfiCommit) ||
-    !/^[0-9a-f]{40}$/.test(value.emsdkCommit) ||
-    !/^[0-9]+\.[0-9]+\.[0-9]+$/.test(value.emccVersion) ||
-    !/^[0-9a-f]{40}$/.test(value.emccRevision) ||
-    value.emccPlatform !== "linux/amd64" ||
-    !/^[0-9]+\.[0-9]+\.[0-9]+$/.test(value.llvmVersion)
-  ) throw new Error("runtime lock toolchain is invalid");
-  // One release archive per compiler platform (linux/amd64's is the source build's bootstrap).
-  if (
-    !Array.isArray(value.llvmArtifacts) || value.llvmArtifacts.length !== 2 ||
-    value.llvmArtifacts.map((artifact) => artifact?.platform).sort().join(",") !== "linux/amd64,linux/arm64"
-  ) {
-    throw new Error("runtime lock LLVM artifacts must name one archive for each of linux/amd64 and linux/arm64");
-  }
-  const llvmArtifacts = new Set();
-  for (const artifact of value.llvmArtifacts) {
-    exactKeys(artifact, ["platform", "archive", "sha256"], "LLVM artifact");
-    if (
-      !["linux/amd64", "linux/arm64"].includes(artifact.platform) ||
-      typeof artifact.archive !== "string" || artifact.archive.length === 0 ||
-      !isSha256(artifact.sha256)
-    ) throw new Error("runtime lock LLVM artifact is invalid");
-    const identity = JSON.stringify(artifact);
-    if (llvmArtifacts.has(identity)) throw new Error("runtime lock repeats an LLVM artifact");
-    llvmArtifacts.add(identity);
-  }
-  validateLlvmSourceBuild(value.llvmSourceBuild, value);
+export function validateEngine(value) {
   exactKeys(
-    value.compilerImage,
-    ["reference", "digest", "recipeSha256"],
-    "runtime lock compiler image",
+    value,
+    ["engine", "melatoninVersion", "melatoninWasmSha256", "drowseCoreVersion", "drowseCoreWasmSha256"],
+    "runtime lock engine",
   );
   if (
-    !nullablePattern(
-      value.compilerImage.reference,
-      /^[a-z0-9.-]+(?::[1-9][0-9]{0,4})?\/[a-z0-9]+(?:[._/-][a-z0-9]+)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?$/,
-    ) ||
-    !nullablePattern(value.compilerImage.digest, /^sha256:[0-9a-f]{64}$/) ||
-    !isSha256(value.compilerImage.recipeSha256)
-  ) throw new Error("runtime lock compiler image is invalid");
+    value.engine !== "melatonin" ||
+    typeof value.melatoninVersion !== "string" || !VERSION.test(value.melatoninVersion) ||
+    typeof value.drowseCoreVersion !== "string" || !VERSION.test(value.drowseCoreVersion) ||
+    !isSha256(value.melatoninWasmSha256) || !isSha256(value.drowseCoreWasmSha256)
+  ) throw new Error("runtime lock engine is invalid");
 }
 
-// linux/amd64 compiles TVM against LLVM built from source at the release tag, by the release
-// archive's own clang (the archive's libraries carry GCC 7's std::optional ABI, which no C++20
-// libstdc++ shares; parity handoff B40-toolchain.md §3); linux/arm64 links the archive directly.
-export function validateLlvmSourceBuild(value, toolchain) {
-  exactKeys(value, [
-    "platform",
-    "repository",
-    "tag",
-    "tagObject",
-    "commit",
-    "bootstrapArchive",
-  ], "runtime lock LLVM source build");
-  const bootstrap = toolchain.llvmArtifacts.find((artifact) => artifact.platform === value.platform);
-  if (
-    value.platform !== "linux/amd64" ||
-    value.repository !== "https://github.com/llvm/llvm-project.git" ||
-    value.tag !== `llvmorg-${toolchain.llvmVersion}` ||
-    !/^[0-9a-f]{40}$/.test(value.tagObject) ||
-    !/^[0-9a-f]{40}$/.test(value.commit) ||
-    value.tagObject === value.commit ||
-    bootstrap?.archive !== value.bootstrapArchive
-  ) throw new Error("runtime lock LLVM source build is invalid");
-}
-
-function validateRepositoryPin(value, label) {
-  exactKeys(value, ["repository", "commit"], label);
-  if (
-    typeof value.repository !== "string" || !validUrl(value.repository) ||
-    !nullablePattern(value.commit, /^[0-9a-f]{40}$/)
-  ) throw new Error(`${label} is invalid`);
+/** Whether a lock model is pending: converted, but not yet published at a revision. */
+export function pendingRuntimeModel(model) {
+  return model.convertedRevision === null || model.weightsSha256 === null;
 }
 
 function validateRuntimeModel(value) {
-  const units = value?.structuredHookProfile === "standard-v5";
   exactKeys(value, [
     "id",
     "architecture",
-    "structuredHookProfile",
-    units ? "blockSpec" : "unitRefusal",
+    "weightFormat",
     "thinkingProfile",
     "sourceRepository",
     "sourceRevision",
     "convertedRepository",
     "convertedRevision",
-    "manifestSha256",
-    "librarySha256",
+    "weightsSha256",
     "tokenizerSha256",
+    "tokenizerConfigSha256",
     "chatTemplateSha256",
     "hiddenSize",
     "layerMap",
-    "quantization",
     "contextProfiles",
     "prefillChunkSize",
+    "legacyRuntimeIdentitySha256",
     ...("modelType" in value ? ["modelType"] : []),
   ], `runtime lock model ${String(value?.id)}`);
   if (
     typeof value.id !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(value.id) ||
     !LOCK_ARCHITECTURES.includes(value.architecture) ||
+    !WEIGHT_FORMATS.includes(value.weightFormat) ||
     (value.modelType !== undefined && !["chat", "base"].includes(value.modelType)) ||
     (BASE_ARCHITECTURES.includes(value.architecture) && value.modelType !== "base") ||
-    typeof value.sourceRepository !== "string" || !value.sourceRepository.includes("/") ||
-    !/^[0-9a-f]{40}$/.test(value.sourceRevision) ||
+    !/^[^/\s]+\/[^/\s]+$/.test(value.sourceRepository) ||
+    !COMMIT.test(value.sourceRevision) ||
     typeof value.convertedRepository !== "string" ||
-    !value.convertedRepository.includes("/") ||
-    !nullablePattern(value.convertedRevision, /^[0-9a-f]{40}$/) ||
-    !nullablePattern(value.manifestSha256, /^[0-9a-f]{64}$/) ||
-    !nullablePattern(value.librarySha256, /^[0-9a-f]{64}$/) ||
-    !nullablePattern(value.tokenizerSha256, /^[0-9a-f]{64}$/) ||
-    !nullablePattern(value.chatTemplateSha256, /^[0-9a-f]{64}$/) ||
-    (value.hiddenSize !== null &&
-      (!Number.isSafeInteger(value.hiddenSize) || value.hiddenSize < 1)) ||
-    !["q4f16_1", "q4f32_1", "q0f32"].includes(value.quantization)
+    !/^[^/\s]+\/drowse-web-[^/\s]+$/.test(value.convertedRepository) ||
+    !nullablePattern(value.convertedRevision, COMMIT) ||
+    !nullablePattern(value.weightsSha256, SHA256) ||
+    (value.convertedRevision === null) !== (value.weightsSha256 === null) ||
+    !isSha256(value.tokenizerSha256) ||
+    !isSha256(value.tokenizerConfigSha256) ||
+    !nullablePattern(value.chatTemplateSha256, SHA256) ||
+    !nullablePattern(value.legacyRuntimeIdentitySha256, SHA256) ||
+    !Number.isSafeInteger(value.hiddenSize) || value.hiddenSize < 1
   ) throw new Error(`runtime lock model ${String(value.id)} is invalid`);
-  // Hook ABI v5 (B1 §7, §8.2): the profile follows the architecture; a units library carries the
-  // block description its descriptor attests, a residual one the refusal its unit calls answer.
-  try {
-    architectureStructuredHookProfile(value.architecture, value.structuredHookProfile);
-  } catch (error) {
-    throw new Error(`runtime lock model ${value.id}: ${error.message}`, { cause: error });
-  }
-  if (units) {
-    validateLockBlockSpec(value.blockSpec, `runtime lock model ${value.id} block spec`);
-  } else if (!boundedText(value.unitRefusal, 1, 512)) {
-    throw new Error(`runtime lock model ${value.id} has no unit refusal text`);
-  }
   if (value.thinkingProfile !== null) {
     exactKeys(value.thinkingProfile, [
       "start",
@@ -240,10 +123,9 @@ function validateRuntimeModel(value) {
     ) throw new Error(`runtime lock model ${value.id} thinking profile is invalid`);
   }
   if (
-    value.layerMap !== null &&
-    (!Array.isArray(value.layerMap) || value.layerMap.length === 0 ||
-      value.layerMap.some((layer) => !Number.isSafeInteger(layer) || layer < 0) ||
-      new Set(value.layerMap).size !== value.layerMap.length)
+    !Array.isArray(value.layerMap) || value.layerMap.length === 0 ||
+    value.layerMap.some((layer, index) =>
+      !Number.isSafeInteger(layer) || layer < 0 || (index > 0 && layer <= value.layerMap[index - 1]))
   ) throw new Error(`runtime lock model ${value.id} layer map is invalid`);
   if (
     !Array.isArray(value.contextProfiles) || value.contextProfiles.length < 1 ||
@@ -251,8 +133,7 @@ function validateRuntimeModel(value) {
     (value.architecture === "gpt2" && value.contextProfiles.some((context) => context > 1024)) ||
     new Set(value.contextProfiles).size !== value.contextProfiles.length
   ) throw new Error(`runtime lock model ${value.id} context profiles are invalid`);
-  // The library's compiled prefill chunk, which its descriptor attests (HOOK_ABI.md §6): no forward
-  // carries more rows, so it never exceeds the smallest context the model is offered at.
+  // No melatonin forward carries more rows than the smallest context the model is offered at.
   if (
     !Number.isSafeInteger(value.prefillChunkSize) || value.prefillChunkSize < 1 ||
     value.prefillChunkSize > Math.min(...value.contextProfiles)
@@ -276,15 +157,7 @@ function nullablePattern(value, pattern) {
 }
 
 function isSha256(value) {
-  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-}
-
-function validUrl(value) {
-  try {
-    return new URL(value).href.length > 0;
-  } catch {
-    return false;
-  }
+  return typeof value === "string" && SHA256.test(value);
 }
 
 function boundedText(value, minimum, maximum) {

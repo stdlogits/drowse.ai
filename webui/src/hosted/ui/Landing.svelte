@@ -116,7 +116,7 @@
       title: "Chat models",
       description: ["Follow instructions.", "Explore a conversation."],
       models: [
-        { name: "Gemma 3 270M", id: "gemma3-270m-instruct-q0f32", provider: "Google" },
+        { name: "Gemma 3 270M", id: "gemma3-270m-instruct-f16", provider: "Google" },
         { name: "Gemma 3 1B", id: "gemma3-1b-instruct-q4f32_1", provider: "Google" },
         { name: "Gemma 3 4B", id: "gemma3-4b-instruct-q4f32_1", provider: "Google" },
         { name: "Qwen3 1.7B", id: "qwen3-1.7b-q4f32_1", provider: "Qwen" },
@@ -129,8 +129,8 @@
       description: ["Continue raw text.", "Study next-token predictions."],
       models: [
         { name: "Gemma 3 1B PT", id: "gemma3-1b-pt-q4f32_1", provider: "Google" },
-        { name: "GPT-2 Base (124M)", id: "gpt2-base-q0f32", provider: "OpenAI" },
-        { name: "Pythia 70M Deduped Base", id: "pythia-70m-base-q0f32", provider: "EleutherAI" },
+        { name: "GPT-2 Base (124M)", id: "gpt2-base-f16", provider: "OpenAI" },
+        { name: "Pythia 70M Deduped Base", id: "pythia-70m-base-f16", provider: "EleutherAI" },
         { name: "Qwen 3.5 2B Base", id: "qwen35-2b-base-q4f32_1", provider: "Qwen" },
       ],
     },

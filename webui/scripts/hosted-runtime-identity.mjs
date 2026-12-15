@@ -1,42 +1,67 @@
 #!/usr/bin/env node
-// The runtime identity a hosted catalog variant carries, read from a runtime lock: what every
-// pack builder binds to (`browser-runtime/build_hosted_packs.py --runtime-identity`). W4's
-// recompiled libraries change the lock, so packs are rebound by rerunning the builder with the
-// new record.
+// A lock model's identities, as the catalog carries them: the model identity packs, context
+// profiles and saved sessions bind (`modelIdentitySha256`), and the runtime identity (model and
+// engine) device load records bind. `MODEL_ID` prints the record pack builders read
+// (`browser-runtime/build_hosted_packs.py --runtime-identity`): the model identity and its digest.
 
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { WIRE_FORMAT, pendingRuntimeModel } from "./runtime-lock-document.mjs";
 
-export function lockedRuntimeIdentity(runtimeLock, modelId) {
+/** The model identity of a lock entry (contracts.ts `ModelIdentity`); throws while it is
+ *  pending (no converted revision or weights digest yet). */
+export function lockedModelIdentity(runtimeLock, modelId) {
   const lock = runtimeLock?.models?.find((entry) => entry.id === modelId);
   if (!lock) throw new Error(`unknown runtime-lock model ${String(modelId)}`);
-  // A pending lock (hook ABI v5 before W4 fills a library) has no identity to bind packs to:
-  // build against a candidate lock from prepare-hosted-candidate-lock.mjs instead.
-  const pending = ["manifestSha256", "librarySha256", "tokenizerSha256", "chatTemplateSha256", "hiddenSize", "layerMap"]
-    .filter((field) => lock[field] == null);
-  if (pending.length > 0) {
-    throw new Error(`${modelId}'s runtime identity is pending (${pending.join(", ")}); pass a candidate lock`);
+  if (pendingRuntimeModel(lock)) {
+    throw new Error(`${modelId}'s model identity is pending (no converted revision or weights digest)`);
   }
   return {
     sourceModel: lock.sourceRepository,
     sourceRevision: lock.sourceRevision,
-    convertedManifestSha256: lock.manifestSha256,
-    quantization: lock.quantization,
+    weightFormat: lock.weightFormat,
+    weightsSha256: lock.weightsSha256,
     tokenizerSha256: lock.tokenizerSha256,
+    tokenizerConfigSha256: lock.tokenizerConfigSha256,
     chatTemplateSha256: lock.chatTemplateSha256,
-    modelLibrarySha256: lock.librarySha256,
-    runtimeAbi: runtimeLock.runtimeAbi,
-    hookAbi: runtimeLock.hookAbi,
+    wireFormat: runtimeLock.wireFormat ?? WIRE_FORMAT,
     hiddenSize: lock.hiddenSize,
     layerMap: [...lock.layerMap],
   };
 }
 
-/** The catalog's digest (`runtimeIdentitySha256` in `src/lib/runtime/catalog.ts`). */
+/** The whole runtime identity of a lock entry on the lock's engine. */
+export function lockedRuntimeIdentity(runtimeLock, modelId) {
+  return { model: lockedModelIdentity(runtimeLock, modelId), engine: { ...runtimeLock.engine } };
+}
+
+/** The catalog's digest (`modelIdentitySha256`, `runtimeIdentitySha256` in
+ *  `src/lib/runtime/catalog.ts`). */
 export function digestCanonical(value) {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
+}
+
+/** A model identity bound to a context size (`ModelContextProfile.bindingSha256`). */
+export function contextBindingSha256(modelIdentitySha256, contextTokens) {
+  return digestCanonical({ contextTokens, modelIdentitySha256 });
+}
+
+/** The context binding packs published before melatonin carry (the MLC runtime identity). */
+export function legacyContextBindingSha256(legacyRuntimeIdentitySha256, contextTokens) {
+  return digestCanonical({ contextTokens, runtimeIdentitySha256: legacyRuntimeIdentitySha256 });
+}
+
+/** `weightsSha256` of a model's files (`{path, role, sha256}`): the digest of the sorted
+ *  `{path, sha256}` list of its configuration, weight_manifest and weight files. */
+export function weightsSha256(files) {
+  return digestCanonical(
+    files
+      .filter((file) => ["configuration", "weight_manifest", "weight"].includes(file.role))
+      .map((file) => ({ path: file.path, sha256: file.sha256 }))
+      .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0)),
+  );
 }
 
 function canonicalJson(value) {
@@ -48,8 +73,30 @@ function canonicalJson(value) {
     .join(",")}}`;
 }
 
+/** The lock's offered models as the catalog verifier takes them (`CatalogRuntimeLockModel`, as
+ *  `src/hosted/runtime/distributionConfig.ts` builds them for the app): pending models are left
+ *  out, since they are not offered. */
+export function catalogRuntimeLockModels(runtimeLock) {
+  if (!Array.isArray(runtimeLock?.models) || runtimeLock.models.length === 0) {
+    throw new Error("runtime lock has no catalog models");
+  }
+  return runtimeLock.models.filter((model) => !pendingRuntimeModel(model)).map((model) => ({
+    modelType: model.modelType === "base" ? "base" : "chat",
+    runtimeIdentity: lockedRuntimeIdentity(runtimeLock, model.id),
+    thinkingProfile: model.thinkingProfile,
+    convertedRepository: model.convertedRepository,
+    convertedRevision: model.convertedRevision,
+    contextProfiles: [...model.contextProfiles],
+    prefillChunkSize: model.prefillChunkSize,
+    legacyRuntimeIdentitySha256: model.legacyRuntimeIdentitySha256,
+  }));
+}
+
+/** What pack builders bind: `{modelId, runtimeIdentity, runtimeIdentitySha256}`, where the
+ *  identity is the model identity and the digest its `modelIdentitySha256` (the record keeps the
+ *  field names the Python builder reads). */
 export function runtimeIdentityRecord(runtimeLock, modelId) {
-  const runtimeIdentity = lockedRuntimeIdentity(runtimeLock, modelId);
+  const runtimeIdentity = lockedModelIdentity(runtimeLock, modelId);
   return { modelId, runtimeIdentity, runtimeIdentitySha256: digestCanonical(runtimeIdentity) };
 }
 

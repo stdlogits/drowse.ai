@@ -305,7 +305,7 @@ export class VerifiedCatalogRepository {
       minimumSequence: this.config.minimumAcceptedSequence,
       lastAcceptedSequence: repairSequence === null ? state.highestAcceptedSequence : null,
       lastAcceptedIdentity: repairSequence === null ? storedIdentity(state) : null,
-      expectedRuntimeAbi: this.config.expectedRuntimeAbi,
+      expectedEngine: this.config.expectedEngine,
       runtimeLockModels: this.config.runtimeLockModels,
     });
     if (repairSequence !== null && verified.document.sequence < repairSequence) {
@@ -394,7 +394,7 @@ export class VerifiedCatalogRepository {
       minimumSequence: this.config.minimumAcceptedSequence,
       lastAcceptedSequence: state.highestAcceptedSequence,
       lastAcceptedIdentity: storedIdentity(state),
-      expectedRuntimeAbi: this.config.expectedRuntimeAbi,
+      expectedEngine: this.config.expectedEngine,
       runtimeLockModels: this.config.runtimeLockModels,
     });
     return online ? verified : { ...verified, allowDownloads: false };

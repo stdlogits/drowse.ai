@@ -1,6 +1,7 @@
 import distributionLock from "../../../../browser-runtime/distribution-lock.json";
 import { BROWSER_RUNTIME_LOCK } from "./runtimeLock";
 import type { CatalogRuntimeLockModel } from "../../lib/runtime/catalog";
+import type { EngineIdentity } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 
 const publicKeys = distributionLock.publicKeys as Array<{
   keyId: string;
@@ -12,7 +13,7 @@ export interface HostedDistributionConfig {
   catalogUrl: string;
   signatureUrl: string;
   minimumAcceptedSequence: number;
-  expectedRuntimeAbi: string;
+  expectedEngine: EngineIdentity;
   runtimeLockModels: readonly CatalogRuntimeLockModel[];
   publicKeys: ReadonlyMap<string, Uint8Array>;
   allowedCatalogRedirectOrigins: ReadonlySet<string>;
@@ -24,37 +25,22 @@ export const HOSTED_DISTRIBUTION_CONFIG: HostedDistributionConfig = Object.freez
   catalogUrl: distributionLock.catalogUrl,
   signatureUrl: distributionLock.signatureUrl,
   minimumAcceptedSequence: distributionLock.minimumAcceptedSequence,
-  expectedRuntimeAbi: BROWSER_RUNTIME_LOCK.runtimeAbi,
+  expectedEngine: BROWSER_RUNTIME_LOCK.engine,
+  // A pending model (no converted revision or weights digest yet) is not offered.
   runtimeLockModels: BROWSER_RUNTIME_LOCK.models.flatMap((model) => {
-    if (
-      model.convertedRevision === null || model.manifestSha256 === null ||
-      model.librarySha256 === null || model.tokenizerSha256 === null ||
-      model.chatTemplateSha256 === null || model.hiddenSize === null ||
-      model.layerMap === null
-    ) return [];
+    if (model.model === null || model.convertedRevision === null) return [];
     return [{
       modelType: model.modelType,
       runtimeIdentity: {
-        sourceModel: model.sourceRepository,
-        sourceRevision: model.sourceRevision,
-        convertedManifestSha256: model.manifestSha256,
-        quantization: model.quantization,
-        tokenizerSha256: model.tokenizerSha256,
-        chatTemplateSha256: model.chatTemplateSha256,
-        modelLibrarySha256: model.librarySha256,
-        runtimeAbi: BROWSER_RUNTIME_LOCK.runtimeAbi,
-        hookAbi: BROWSER_RUNTIME_LOCK.hookAbi,
-        hiddenSize: model.hiddenSize,
-        layerMap: [...model.layerMap],
+        model: { ...model.model, layerMap: [...model.model.layerMap] },
+        engine: { ...BROWSER_RUNTIME_LOCK.engine },
       },
-      structuredHookProfile: model.structuredHookProfile,
       thinkingProfile: model.thinkingProfile,
       convertedRepository: model.convertedRepository,
       convertedRevision: model.convertedRevision,
       contextProfiles: [...model.contextProfiles],
       prefillChunkSize: model.prefillChunkSize,
-      blockSpec: model.blockSpec,
-      unitRefusal: model.unitRefusal,
+      legacyRuntimeIdentitySha256: model.legacyRuntimeIdentitySha256,
     } satisfies CatalogRuntimeLockModel];
   }),
   publicKeys: new Map(

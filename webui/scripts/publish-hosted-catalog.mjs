@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { createServer } from "vite";
 import { uploadCommitRevision } from "./hugging-face-upload.mjs";
 import { catalogLocation, previousCatalogDirectory } from "./hosted-catalog-location.mjs";
+import { catalogRuntimeLockModels } from "./hosted-runtime-identity.mjs";
 
 export { uploadCommitRevision } from "./hugging-face-upload.mjs";
 
@@ -92,7 +93,7 @@ export async function validateCatalogBundle(
         online: true,
         minimumSequence: distribution.minimumAcceptedSequence,
         lastAcceptedSequence: null,
-        expectedRuntimeAbi: runtimeLockModels[0]?.runtimeIdentity.runtimeAbi,
+        expectedEngine: runtimeLockModels[0]?.runtimeIdentity.engine,
         runtimeLockModels,
       },
     );
@@ -107,7 +108,7 @@ export async function validateCatalogBundle(
     );
     if (missingModels.length > 0) {
       throw new Error(`catalog is missing locked models: ${missingModels.map((model) =>
-        model.runtimeIdentity.sourceModel
+        model.runtimeIdentity.model.sourceModel
       ).join(", ")}`);
     }
     return {
@@ -122,41 +123,11 @@ export async function validateCatalogBundle(
   }
 }
 
+/** The lock's offered models, which the catalog must publish (pending models are not offered). */
 export function lockedCatalogModels(runtime) {
-  if (!Array.isArray(runtime.models) || runtime.models.length === 0) {
-    throw new Error("runtime lock has no catalog models");
-  }
-  return runtime.models.map((model) => {
-    const identity = {
-      sourceModel: model.sourceRepository,
-      sourceRevision: model.sourceRevision,
-      convertedManifestSha256: model.manifestSha256,
-      quantization: model.quantization,
-      tokenizerSha256: model.tokenizerSha256,
-      chatTemplateSha256: model.chatTemplateSha256,
-      modelLibrarySha256: model.librarySha256,
-      runtimeAbi: runtime.runtimeAbi,
-      hookAbi: runtime.hookAbi,
-      hiddenSize: model.hiddenSize,
-      layerMap: model.layerMap,
-    };
-    if (
-      !/^[0-9a-f]{40}$/.test(model.convertedRevision ?? "") ||
-      Object.values(identity).some((value) => value == null)
-    ) throw new Error(`${model.id} has unresolved catalog publication identities`);
-    return {
-      ...(model.modelType !== undefined ? { modelType: model.modelType } : {}),
-      runtimeIdentity: identity,
-      structuredHookProfile: model.structuredHookProfile,
-      thinkingProfile: model.thinkingProfile,
-      convertedRepository: model.convertedRepository,
-      convertedRevision: model.convertedRevision,
-      contextProfiles: model.contextProfiles,
-      prefillChunkSize: model.prefillChunkSize,
-      blockSpec: model.blockSpec ?? null,
-      unitRefusal: model.unitRefusal ?? null,
-    };
-  });
+  const models = catalogRuntimeLockModels(runtime);
+  if (models.length === 0) throw new Error("runtime lock offers no model to publish");
+  return models;
 }
 
 /** The sequence `nextSequence` must advance. The catalog published at the lock's directory, or,

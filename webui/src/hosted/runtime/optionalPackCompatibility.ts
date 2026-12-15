@@ -84,7 +84,7 @@ export function packFileResidency(
   const shard = packLayerShard(pack, path);
   if (shard === null) return "install";
   if (pack.kind === "jlens" && shard.kind === "lens" && shard.site === "out") {
-    const { layerMap, hiddenSize } = variant.runtimeIdentity;
+    const { layerMap, hiddenSize } = variant.runtimeIdentity.model;
     return lensReadoutLayers(layerMap, hiddenSize).includes(shard.layer) ? "install" : "on_demand";
   }
   return "on_demand";
@@ -160,7 +160,7 @@ function perBufferBlock(
   capabilities: RuntimeCapabilities,
 ): OptionalPackHardwareBlock | null {
   if (pack.kind !== "jlens" && pack.kind !== "slens" && pack.kind !== "sae") return null;
-  const hiddenSize = variant.runtimeIdentity.hiddenSize;
+  const hiddenSize = variant.runtimeIdentity.model.hiddenSize;
   const requiredBytes = pack.kind === "jlens" || pack.kind === "slens"
     ? hiddenSize * hiddenSize * FP32_BYTES
     : Math.max(
@@ -205,7 +205,7 @@ function conservativeResidentBytes(
     // What stays resident: the install set (the readout's R:out layers, the S statistics) and
     // one fetched layer; fetched layers beyond it are evicted as reads move on.
     const oneMatrixBytes =
-      variant.runtimeIdentity.hiddenSize * variant.runtimeIdentity.hiddenSize * FP32_BYTES;
+      variant.runtimeIdentity.model.hiddenSize * variant.runtimeIdentity.model.hiddenSize * FP32_BYTES;
     return installBytes(pack, variant) + oneMatrixBytes;
   }
   if (pack.kind === "units") {
@@ -216,7 +216,7 @@ function conservativeResidentBytes(
   }
   if (pack.kind === "sae") {
     const minimumEncoderChunkBytes =
-      variant.runtimeIdentity.hiddenSize * EXACT_READOUT_TOP_K * FP32_BYTES;
+      variant.runtimeIdentity.model.hiddenSize * EXACT_READOUT_TOP_K * FP32_BYTES;
     return Math.max(pack.bytes, minimumEncoderChunkBytes);
   }
   return 0;

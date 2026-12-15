@@ -7,7 +7,7 @@ import {
   catalogBytes,
   catalogFixture,
   catalogRuntimeLockModels,
-  fixtureLibraryContract,
+  fixtureModelContract,
 } from "./catalog-fixture.mjs";
 import { drowsePath } from "./drowse-package.mjs";
 
@@ -219,7 +219,7 @@ try {
         calibrationScore: 10,
       },
       deviceSignature: "fixture-device",
-      runtimeVersion: document.runtimeAbi,
+      runtimeVersion: "melatonin fixture",
       issues: [],
       operations: {
         download: { available: true, reasons: [] },
@@ -535,7 +535,7 @@ try {
       ...optionalPackProvenance,
       bytes: 320,
       required: false,
-      runtimeIdentitySha256: variant.runtimeIdentitySha256,
+      modelIdentitySha256: variant.modelIdentitySha256,
       compatibleContextBindingSha256: [variant.contextProfiles[0].bindingSha256],
       files: [{
         path: "packs/sae.safetensors",
@@ -637,7 +637,7 @@ try {
       ...optionalPackProvenance,
       bytes: 128,
       required: false,
-      runtimeIdentitySha256: variant.runtimeIdentitySha256,
+      modelIdentitySha256: variant.modelIdentitySha256,
       compatibleContextBindingSha256: [variant.contextProfiles[0].bindingSha256],
       files: [{
         path: "packs/jlens-too-large.safetensors",
@@ -735,7 +735,7 @@ try {
       ...optionalPackProvenance,
       bytes: packBytes,
       required: false,
-      runtimeIdentitySha256: variant.runtimeIdentitySha256,
+      modelIdentitySha256: variant.modelIdentitySha256,
       compatibleContextBindingSha256: [variant.contextProfiles[0].bindingSha256],
     };
     const jlens = {
@@ -881,7 +881,7 @@ try {
       ...optionalPackProvenance,
       bytes: 64,
       required: false,
-      runtimeIdentitySha256: variant.runtimeIdentitySha256,
+      modelIdentitySha256: variant.modelIdentitySha256,
       compatibleContextBindingSha256: [variant.contextProfiles[0].bindingSha256],
       files: [{
         path: "packs/sae-durable.safetensors",
@@ -952,7 +952,7 @@ try {
       ...optionalPackProvenance,
       bytes: 96,
       required: false,
-      runtimeIdentitySha256: variant.runtimeIdentitySha256,
+      modelIdentitySha256: variant.modelIdentitySha256,
       compatibleContextBindingSha256: [variant.contextProfiles[0].bindingSha256],
       files: [{
         path: `packs/${kind}-current.safetensors`,
@@ -1083,7 +1083,7 @@ try {
       ...optionalPackProvenance,
       bytes: 64,
       required: false,
-      runtimeIdentitySha256: variant.runtimeIdentitySha256,
+      modelIdentitySha256: variant.modelIdentitySha256,
       compatibleContextBindingSha256: [variant.contextProfiles[0].bindingSha256],
       files: [{
         path: "packs/jlens-cancel.safetensors",
@@ -1150,7 +1150,7 @@ try {
       ...optionalPackProvenance,
       bytes: 128,
       required: false,
-      runtimeIdentitySha256: variant.runtimeIdentitySha256,
+      modelIdentitySha256: variant.modelIdentitySha256,
       compatibleContextBindingSha256: [variant.contextProfiles[0].bindingSha256],
       files: [{
         path: "packs/jlens.safetensors",
@@ -1212,7 +1212,7 @@ try {
       ...optionalPackProvenance,
       bytes: 128,
       required: false,
-      runtimeIdentitySha256: variant.runtimeIdentitySha256,
+      modelIdentitySha256: variant.modelIdentitySha256,
       compatibleContextBindingSha256: [variant.contextProfiles[0].bindingSha256],
       files: [{
         path: "packs/unselected-sae.safetensors",
@@ -1274,7 +1274,7 @@ try {
       ...optionalPackProvenance,
       bytes: 128,
       required: false,
-      runtimeIdentitySha256: variant.runtimeIdentitySha256,
+      modelIdentitySha256: variant.modelIdentitySha256,
       compatibleContextBindingSha256: [variant.contextProfiles[0].bindingSha256],
       files: [{
         path: "packs/raced-sae.safetensors",
@@ -2354,15 +2354,14 @@ try {
     assert.deepEqual((await response(scope, "fixture-manifold-get-local")).result, local);
   });
 
-  test("a load carries the runtime lock's library contract for its variant", async () => {
+  test("a load carries the runtime lock's model contract for its variant", async () => {
     const loads = [];
     const backend = new fakeModelBackendModule.DeterministicBrowserModelBackend();
     const load = backend.load.bind(backend);
     backend.load = async (loadRequest) => {
       loads.push({
-        blockSpec: loadRequest.blockSpec,
-        unitRefusal: loadRequest.unitRefusal,
         prefillChunkSize: loadRequest.prefillChunkSize,
+        legacyRuntimeIdentitySha256: loadRequest.legacyRuntimeIdentitySha256,
       });
       return load(loadRequest);
     };
@@ -2373,7 +2372,7 @@ try {
     await prepareDownload(scope);
     scope.send(request("load-lock-block-sites", "load", downloadPayload()));
     assert.equal((await response(scope, "load-lock-block-sites")).ok, true);
-    assert.deepEqual(loads, [fixtureLibraryContract(variant)]);
+    assert.deepEqual(loads, [fixtureModelContract(variant)]);
   });
 
   test("the worker fixture serves the units members through its loaded model", async () => {
@@ -2950,7 +2949,8 @@ try {
       sessionCoordinatorFactory: () => ({
         async restore(identity, mode, ...rest) {
           calls.push(`restore:${identity.modelVariantId}:${identity.contextTokens}`);
-          assert.equal(identity.runtimeIdentitySha256, variant.runtimeIdentitySha256);
+          // A session binds the model identity (contracts.ts), so it outlives engine releases.
+          assert.equal(identity.runtimeIdentitySha256, variant.modelIdentitySha256);
           assert.equal(typeof identity.ownerEpoch, "string");
           assert.equal(mode, "replace");
           // A session restores under its own runtime identity only (no former-product aliases).
@@ -3246,7 +3246,7 @@ try {
       ...optionalPackProvenance,
       bytes: 64,
       required: false,
-      runtimeIdentitySha256: packVariant.runtimeIdentitySha256,
+      modelIdentitySha256: packVariant.modelIdentitySha256,
       compatibleContextBindingSha256: [packVariant.contextProfiles[0].bindingSha256],
       files: [{
         path: "packs/evicted.safetensors",
@@ -3314,7 +3314,7 @@ try {
       ...optionalPackProvenance,
       bytes: 128,
       required: false,
-      runtimeIdentitySha256: variant.runtimeIdentitySha256,
+      modelIdentitySha256: variant.modelIdentitySha256,
       compatibleContextBindingSha256: [variant.contextProfiles[0].bindingSha256],
       files: [
         {
@@ -3419,7 +3419,7 @@ try {
       ...optionalPackProvenance,
       bytes: 64,
       required: false,
-      runtimeIdentitySha256: packVariant.runtimeIdentitySha256,
+      modelIdentitySha256: packVariant.modelIdentitySha256,
       compatibleContextBindingSha256: [packVariant.contextProfiles[0].bindingSha256],
       files: [{
         path: `packs/${id}.safetensors`,
@@ -3501,7 +3501,7 @@ try {
       ...optionalPackProvenance,
       bytes: 64,
       required: false,
-      runtimeIdentitySha256: packVariant.runtimeIdentitySha256,
+      modelIdentitySha256: packVariant.modelIdentitySha256,
       compatibleContextBindingSha256: [packVariant.contextProfiles[0].bindingSha256],
       files: [{
         path: `packs/${id}.safetensors`,
@@ -3686,7 +3686,7 @@ try {
     gatedCapabilities.operations.generation = {
       available: false,
       reasons: [{
-        code: "CUSTOM_MLC_BACKEND_UNAVAILABLE",
+        code: "BROWSER_BACKEND_UNAVAILABLE",
         message: "The pinned runtime is still gated",
         severity: "hard",
       }],
@@ -3712,7 +3712,7 @@ try {
     scope.send(request("load-release-gate", "load", downloadPayload()));
     const rejected = await response(scope, "load-release-gate");
     assert.equal(rejected.ok, false);
-    assert.equal(rejected.error.code, "CUSTOM_MLC_BACKEND_UNAVAILABLE");
+    assert.equal(rejected.error.code, "BROWSER_BACKEND_UNAVAILABLE");
     assert.equal(backendLoads, 0);
   });
 
@@ -5355,7 +5355,7 @@ try {
       ...optionalPackProvenance,
       bytes: 64,
       required: false,
-      runtimeIdentitySha256: recoveryVariant.runtimeIdentitySha256,
+      modelIdentitySha256: recoveryVariant.modelIdentitySha256,
       compatibleContextBindingSha256: [recoveryVariant.contextProfiles[0].bindingSha256],
       files: [{
         path: `packs/${id}.safetensors`,

@@ -1,210 +1,306 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import {
   adoptedRuntimeLock,
   deriveCandidateRuntimeLock,
   parseArguments,
 } from "./prepare-hosted-candidate-lock.mjs";
-import { validateRuntimeLock } from "./runtime-lock-document.mjs";
+import { pendingRuntimeModels, runtimeLockIdentitySha256 } from "./check-runtime-lock.mjs";
+import { loadModelFileLayout, readModelDirectory } from "./hosted-model-directory.mjs";
 import { lockedModelExecutionProfiles } from "./hosted-model-profiles.mjs";
+import { pendingRuntimeModel, validateRuntimeLock } from "./runtime-lock-document.mjs";
+import {
+  expectedWeightsSha256,
+  f16ModelFiles,
+  sha256Hex,
+  writeModelDirectory,
+} from "./hosted-model-fixture.mjs";
 
+const exec = promisify(execFile);
 const repositoryRoot = resolve(import.meta.dirname, "../..");
-const runtimeLock = JSON.parse(
-  await readFile(resolve(repositoryRoot, "browser-runtime/runtime-lock.json"), "utf8"),
-);
-
-// The converted closure W4 assembles for one model, consistent with the lock.
-function closure(model, { library = "b".repeat(64), converted = "c".repeat(64), ...fields } = {}) {
-  return {
-    schemaVersion: 1,
-    runtimeAbi: runtimeLock.runtimeAbi,
-    hookAbi: runtimeLock.hookAbi,
-    structuredHookProfile: model.structuredHookProfile,
-    thinkingProfile: model.thinkingProfile,
-    architecture: model.architecture,
-    ...(model.modelType ? { modelType: model.modelType } : {}),
-    quantization: model.quantization,
-    contextWindowSize: Math.max(...model.contextProfiles),
-    prefillChunkSize: model.prefillChunkSize,
-    hiddenSize: model.hiddenSize,
-    layerMap: model.layerMap,
-    files: [
-      { path: "model.wasm", role: "model_library", sha256: library },
-      { path: "tensor-cache.json", role: "converted_manifest", sha256: converted },
-      { path: "tokenizer.json", role: "tokenizer", sha256: model.tokenizerSha256 },
-      { path: "tokenizer_config.json", role: "chat_template", sha256: model.chatTemplateSha256 },
-    ],
-    ...fields,
-  };
-}
-
-// The mlc-chat-config.json the overlay reads the descriptor's block constants from.
-function chatConfig(model) {
-  const spec = model.blockSpec;
-  const prefill = { prefill_chunk_size: model.prefillChunkSize };
-  if (!spec) return { ...prefill, model_config: { ...prefill } };
-  if (model.architecture === "qwen3") {
-    return { ...prefill, model_config: {
-      ...prefill,
-      intermediate_size: spec.dFF, num_attention_heads: spec.nHeads,
-      num_key_value_heads: spec.nKvHeads, head_dim: spec.headDim, rms_norm_eps: spec.rmsEps,
-      rope_theta: spec.ropeTheta,
-    } };
+const repositoryLockPath = resolve(repositoryRoot, "browser-runtime/runtime-lock.json");
+const repositoryLockBytes = await readFile(repositoryLockPath);
+const runtimeLock = JSON.parse(repositoryLockBytes.toString("utf8"));
+const model = (lock, id) => lock.models.find((entry) => entry.id === id);
+let checks = 0;
+const check = async (label, body) => {
+  try {
+    await body();
+  } catch (error) {
+    console.error(`check failed: ${label}`);
+    throw error;
   }
-  return { ...prefill, model_config: { text_config: {
-    ...prefill,
-    hidden_size: Math.round(spec.embedScale ** 2), intermediate_size: spec.dFF,
-    num_attention_heads: spec.nHeads, num_key_value_heads: spec.nKvHeads, head_dim: spec.headDim,
-    rms_norm_eps: spec.rmsEps, query_pre_attn_scalar: Math.round(spec.attnScaling ** -2),
-    position_embedding_base: spec.ropeTheta, rope_local_base_freq: spec.ropeLocalTheta,
-    rope_scaling: spec.ropeGlobalScale === 1 ? null : { factor: 1 / spec.ropeGlobalScale, rope_type: "linear" },
-    sliding_window_size: spec.slidingWindow, sliding_window_pattern: spec.slidingPattern,
-  } } };
-}
-
-const model = (id) => runtimeLock.models.find((entry) => entry.id === id);
-const derive = (lock, id, options = {}) => deriveCandidateRuntimeLock(lock, id, {
-  manifest: closure(model(id), options.closure),
-  chatConfig: options.chatConfig ?? chatConfig(model(id)),
-  convertedRevision: options.convertedRevision ?? null,
-});
-
-// One model filled: its library and converted manifest digests, nothing else.
-const qwen = "qwen3-1.7b";
-const candidate = derive(runtimeLock, qwen);
-const filled = candidate.models.find((entry) => entry.id === qwen);
-assert.equal(filled.librarySha256, "b".repeat(64));
-assert.equal(filled.manifestSha256, "c".repeat(64));
-assert.equal(filled.convertedRevision, null);
-assert.equal(candidate.status, "feasibility-required");
-// A new library clears the model's converted revision and the lock's verified status, whether or
-// not the repository lock is adopted yet; everything else is the lock's.
-const normalized = structuredClone(candidate);
-Object.assign(normalized.models.find((entry) => entry.id === qwen), {
-  librarySha256: model(qwen).librarySha256,
-  manifestSha256: model(qwen).manifestSha256,
-  convertedRevision: model(qwen).convertedRevision,
-});
-normalized.status = runtimeLock.status;
-assert.deepEqual(normalized, runtimeLock);
-
-// Every refusal: ABI, profile, architecture, tokenizer drift, a block spec the converted
-// configuration would not attest, a closure without its library.
-const refusals = [
-  [{ closure: { hookAbi: "post-block-residual-v4" } }, /hookAbi differs/],
-  [{ closure: { structuredHookProfile: "standard-v5-residual" } }, /structuredHookProfile differs/],
-  [{ closure: { architecture: "llama" } }, /architecture differs/],
-  [{ closure: { contextWindowSize: 2048 } }, /contextWindowSize differs/],
-  [{ closure: { layerMap: [0, 1] } }, /layerMap differs/],
-  [{ closure: { prefillChunkSize: 4096 } }, /prefillChunkSize differs/],
-  [{ chatConfig: { ...chatConfig(model(qwen)), prefill_chunk_size: 4096 } }, /mlc-chat-config prefill_chunk_size differs/],
-  [{ chatConfig: { ...chatConfig(model(qwen)), model_config: { ...chatConfig(model(qwen)).model_config, prefill_chunk_size: 1024 } } }, /model_config prefill_chunk_size differs/],
-  [{ closure: { files: closure(model(qwen)).files.map((file) => file.role === "tokenizer" ? { ...file, sha256: "d".repeat(64) } : file) } }, /tokenizer digest differs/],
-  [{ closure: { files: closure(model(qwen)).files.filter((file) => file.role !== "model_library") } }, /no unique model\.wasm/],
-  [{ chatConfig: { ...chatConfig(model(qwen)), model_config: { ...chatConfig(model(qwen)).model_config, rope_theta: 10_000 } } }, /block spec differs from its converted configuration/],
-  [{ chatConfig: { ...chatConfig(model(qwen)), model_config: { ...chatConfig(model(qwen)).model_config, rope_scaling: { factor: 2 } } } }, /without scaling or a window/],
-];
-for (const [options, pattern] of refusals) {
-  assert.throws(() => derive(runtimeLock, qwen, options), pattern);
-}
-// A base library compiled with a prefill chunk below its one context (1024 against 2048) is the
-// lock's value, not the smallest context: the closure and chat config agree with it, and a
-// publish directory whose chat config still says 2048 is refused.
-const basePt = "gemma3-1b-pt";
-assert.equal(model(basePt).prefillChunkSize, 1024);
-assert.deepEqual(model(basePt).contextProfiles, [2048]);
-assert.doesNotThrow(() => derive(runtimeLock, basePt));
-assert.throws(
-  () => derive(runtimeLock, basePt, { chatConfig: { ...chatConfig(model(basePt)), prefill_chunk_size: 2048 } }),
-  /mlc-chat-config prefill_chunk_size differs/,
-);
-assert.throws(() => derive(runtimeLock, basePt, { closure: { prefillChunkSize: 2048 } }), /prefillChunkSize differs/);
-// MLC compiles model_config's own prefill when it is positive, else its text_config's: a converted
-// Gemma config keeps the source's 8192 in text_config under the compiled 1024.
-const nested = (own, text) => {
-  const config = chatConfig(model(basePt));
-  config.model_config = { ...config.model_config, ...(own === undefined ? {} : { prefill_chunk_size: own }) };
-  config.model_config.text_config = { ...(config.model_config.text_config ?? {}), prefill_chunk_size: text };
-  return { chatConfig: config };
+  checks += 1;
 };
-assert.doesNotThrow(() => derive(runtimeLock, basePt, nested(1024, 8192)));
-assert.throws(() => derive(runtimeLock, basePt, nested(2048, 1024)), /model_config prefill_chunk_size differs/);
-assert.throws(() => derive(runtimeLock, basePt, nested(undefined, 8192)), /model_config prefill_chunk_size differs/);
-assert.throws(() => derive(runtimeLock, basePt, nested(-1, 2048)), /model_config prefill_chunk_size differs/);
-// The lock refuses a prefill chunk above its smallest context, or none.
-const overPrefill = structuredClone(runtimeLock);
-overPrefill.models.find((entry) => entry.id === qwen).prefillChunkSize = 4096;
-assert.throws(() => validateRuntimeLock(overPrefill), /qwen3-1\.7b prefill chunk size is invalid/);
-const noPrefill = structuredClone(runtimeLock);
-delete noPrefill.models.find((entry) => entry.id === qwen).prefillChunkSize;
-assert.throws(() => validateRuntimeLock(noPrefill), /unknown or missing fields/);
 
-// A Gemma 3 block spec differs in float32 only when the configuration does.
-const gemma = "gemma3-4b-instruct";
-assert.doesNotThrow(() => derive(runtimeLock, gemma));
-const scaled = chatConfig(model(gemma));
-scaled.model_config.text_config.rope_scaling = null;
-assert.throws(() => derive(runtimeLock, gemma, { chatConfig: scaled }), /block spec differs/);
-assert.throws(
-  () => deriveCandidateRuntimeLock(runtimeLock, "missing", { manifest: closure(model(qwen)), chatConfig: {} }),
-  /unknown runtime-lock model/,
-);
+const PENDING = ["gemma3-270m-instruct", "gpt2-base", "pythia-70m-base"];
+const weights = (character) => character.repeat(64);
+const revision = (character) => character.repeat(40);
 
-// Chained over all nine (residual libraries carry no block spec), then adopted as verified.
-assert.throws(() => adoptedRuntimeLock(candidate), /candidate runtime lock is incomplete/);
-let chained = runtimeLock;
-for (const [index, entry] of runtimeLock.models.entries()) {
-  chained = derive(chained, entry.id, {
-    convertedRevision: String(index + 1).repeat(40),
-    closure: { library: `${index}`.repeat(64), converted: "e".repeat(64) },
-  });
-}
-const adopted = adoptedRuntimeLock(chained);
-// Recompiling a library after publication clears its revision until the new one is published.
-const recompiled = derive(adopted, qwen, { closure: { library: "f".repeat(64), converted: "e".repeat(64) } });
-assert.equal(recompiled.models.find((entry) => entry.id === qwen).convertedRevision, null);
-assert.throws(() => adoptedRuntimeLock(recompiled), /incomplete/);
-const unchanged = derive(adopted, qwen, {
-  closure: { library: adopted.models.find((entry) => entry.id === qwen).librarySha256, converted: "e".repeat(64) },
+await check("the repository lock is schema 3 with its f16 models pending", () => {
+  assert.doesNotThrow(() => validateRuntimeLock(runtimeLock));
+  assert.equal(runtimeLock.schemaVersion, 3);
+  assert.equal(runtimeLock.engine.engine, "melatonin");
+  assert.deepEqual(pendingRuntimeModels(runtimeLock), PENDING);
+  for (const id of PENDING) assert.equal(model(runtimeLock, id).weightFormat, "safetensors-f16");
+  assert.equal(runtimeLock.models.filter((entry) => !pendingRuntimeModel(entry)).length, 6);
+  assert.equal(
+    runtimeLock.models.filter((entry) => !pendingRuntimeModel(entry)).every((entry) => entry.weightFormat === "mlc-q4f32_1"),
+    true,
+  );
 });
-assert.equal(
-  unchanged.models.find((entry) => entry.id === qwen).convertedRevision,
-  adopted.models.find((entry) => entry.id === qwen).convertedRevision,
-);
-// One LLVM archive per compiler platform.
-assert.throws(
-  () => adoptedRuntimeLock({ ...adopted, toolchain: { ...adopted.toolchain, llvmArtifacts: adopted.toolchain.llvmArtifacts.slice(0, 1) } }),
-  /one archive for each of linux\/amd64 and linux\/arm64/,
-);
-assert.equal(adopted.status, "verified");
-assert.equal(adopted.models.every((entry) => entry.librarySha256 && entry.convertedRevision), true);
-assert.doesNotThrow(() => validateRuntimeLock(adopted));
 
-// The lock still describes base-model architectures and their execution profiles.
-for (const id of ["gpt2-base", "pythia-70m-base", "qwen35-2b-base"]) {
-  const pin = model(id);
-  assert.equal(lockedModelExecutionProfiles(pin, pin).structuredHookProfile, "standard-v5-residual");
+await check("filling a pending model with weights and revision changes nothing else", () => {
+  const before = structuredClone(runtimeLock);
+  const candidate = deriveCandidateRuntimeLock(runtimeLock, "gpt2-base", {
+    weightsSha256: weights("1"),
+    convertedRevision: revision("2"),
+  });
+  assert.deepEqual(runtimeLock, before, "the base lock is not mutated");
+  const filled = model(candidate, "gpt2-base");
+  assert.equal(filled.weightsSha256, weights("1"));
+  assert.equal(filled.convertedRevision, revision("2"));
+  assert.equal(pendingRuntimeModel(filled), false);
+  assert.equal(candidate.status, "feasibility-required");
+  assert.deepEqual(pendingRuntimeModels(candidate), ["gemma3-270m-instruct", "pythia-70m-base"]);
+  const normalized = structuredClone(candidate);
+  Object.assign(model(normalized, "gpt2-base"), { weightsSha256: null, convertedRevision: null });
+  normalized.status = runtimeLock.status;
+  assert.deepEqual(normalized, runtimeLock);
+});
+
+await check("new weights without a revision leave the model pending", () => {
+  // A pending model's converted files, not yet published: still pending, nothing recorded.
+  const unpublished = deriveCandidateRuntimeLock(runtimeLock, "gpt2-base", { weightsSha256: weights("1") });
+  assert.equal(model(unpublished, "gpt2-base").weightsSha256, null);
+  assert.equal(model(unpublished, "gpt2-base").convertedRevision, null);
+  assert.equal(unpublished.status, "feasibility-required");
+  // A published model reconverted: its old revision does not hold the new weights.
+  const qwen = model(runtimeLock, "qwen3-1.7b");
+  const reconverted = deriveCandidateRuntimeLock(runtimeLock, "qwen3-1.7b", { weightsSha256: weights("3") });
+  assert.equal(pendingRuntimeModel(model(reconverted, "qwen3-1.7b")), true);
+  assert.equal(model(reconverted, "qwen3-1.7b").weightsSha256, null);
+  assert.ok(pendingRuntimeModels(reconverted).includes("qwen3-1.7b"));
+  // The same weights read back keep their revision.
+  const unchanged = deriveCandidateRuntimeLock(runtimeLock, "qwen3-1.7b", { weightsSha256: qwen.weightsSha256 });
+  assert.deepEqual(model(unchanged, "qwen3-1.7b"), qwen);
+  // Republished at a new revision.
+  const republished = deriveCandidateRuntimeLock(runtimeLock, "qwen3-1.7b", {
+    weightsSha256: weights("3"),
+    convertedRevision: revision("4"),
+  });
+  assert.equal(model(republished, "qwen3-1.7b").convertedRevision, revision("4"));
+  assert.equal(model(republished, "qwen3-1.7b").weightsSha256, weights("3"));
+});
+
+await check("candidate refusals", () => {
+  assert.throws(
+    () => deriveCandidateRuntimeLock(runtimeLock, "missing", { weightsSha256: weights("1") }),
+    /unknown runtime-lock model missing/,
+  );
+  for (const value of [undefined, null, "abc", weights("A"), `${weights("1")}0`]) {
+    assert.throws(
+      () => deriveCandidateRuntimeLock(runtimeLock, "gpt2-base", { weightsSha256: value }),
+      /gpt2-base weights digest is invalid/,
+    );
+  }
+  // The revision must be a commit; the lock validator refuses the candidate.
+  assert.throws(
+    () => deriveCandidateRuntimeLock(runtimeLock, "gpt2-base", { weightsSha256: weights("1"), convertedRevision: "main" }),
+    /runtime lock model gpt2-base is invalid/,
+  );
+  // An invalid base lock is refused before anything is filled.
+  assert.throws(
+    () => deriveCandidateRuntimeLock({ ...runtimeLock, wireFormat: "block-sites-v6" }, "gpt2-base", { weightsSha256: weights("1") }),
+    /unsupported schema or wire format/,
+  );
+});
+
+await check("adopt writes the candidate as verified, pending models and all", () => {
+  const candidate = deriveCandidateRuntimeLock(runtimeLock, "gpt2-base", {
+    weightsSha256: weights("1"),
+    convertedRevision: revision("2"),
+  });
+  const adopted = adoptedRuntimeLock(candidate);
+  assert.equal(adopted.status, "verified");
+  assert.equal(candidate.status, "feasibility-required", "the candidate is not mutated");
+  assert.deepEqual({ ...adopted, status: candidate.status }, candidate);
+  // The lock identity leaves out the status.
+  assert.equal(runtimeLockIdentitySha256(adopted), runtimeLockIdentitySha256(candidate));
+  assert.deepEqual(pendingRuntimeModels(adopted), ["gemma3-270m-instruct", "pythia-70m-base"]);
+  assert.throws(() => adoptedRuntimeLock({ ...candidate, schemaVersion: 2 }), /unsupported schema/);
+  // Chained over every pending model, then adopted with none pending.
+  let chained = runtimeLock;
+  for (const [index, id] of PENDING.entries()) {
+    chained = deriveCandidateRuntimeLock(chained, id, {
+      weightsSha256: weights(String(index + 5)),
+      convertedRevision: revision(String(index + 5)),
+    });
+  }
+  const complete = adoptedRuntimeLock(chained);
+  assert.deepEqual(pendingRuntimeModels(complete), []);
+  assert.equal(complete.models.every((entry) => entry.weightsSha256 && entry.convertedRevision), true);
+});
+
+await check("the lock's own refusals and execution profiles", () => {
+  const mutate = (id, change) => {
+    const copy = structuredClone(runtimeLock);
+    change(model(copy, id));
+    return copy;
+  };
+  // Prefill above the smallest context, or none.
+  assert.throws(() => validateRuntimeLock(mutate("qwen3-1.7b", (entry) => { entry.prefillChunkSize = 4096; })),
+    /qwen3-1\.7b prefill chunk size is invalid/);
+  assert.throws(() => validateRuntimeLock(mutate("qwen3-1.7b", (entry) => { delete entry.prefillChunkSize; })),
+    /unknown or missing fields/);
+  // A half-published model: revision and weights digest come together.
+  assert.throws(() => validateRuntimeLock(mutate("gpt2-base", (entry) => { entry.weightsSha256 = weights("1"); })),
+    /gpt2-base is invalid/);
+  assert.throws(() => validateRuntimeLock(mutate("qwen3-1.7b", (entry) => { entry.convertedRevision = null; })),
+    /qwen3-1\.7b is invalid/);
+  assert.throws(() => validateRuntimeLock(mutate("qwen3-1.7b", (entry) => { entry.weightFormat = "mlc-q4f16_1"; })),
+    /qwen3-1\.7b is invalid/);
+  assert.throws(() => validateRuntimeLock(mutate("qwen3-1.7b", (entry) => { entry.librarySha256 = weights("1"); })),
+    /unknown or missing fields/);
+  // Base architectures say so; GPT-2 stays within 1024 tokens.
+  for (const id of ["gpt2-base", "pythia-70m-base", "qwen35-2b-base"]) {
+    assert.throws(() => validateRuntimeLock(mutate(id, (entry) => { delete entry.modelType; })), /invalid|unknown or missing/);
+  }
+  assert.throws(() => validateRuntimeLock(mutate("gpt2-base", (entry) => { entry.contextProfiles = [2048]; entry.prefillChunkSize = 2048; })),
+    /context profiles/);
+  assert.throws(() => validateRuntimeLock({ ...runtimeLock, engine: { ...runtimeLock.engine, melatoninVersion: "latest" } }),
+    /engine is invalid/);
+  for (const pin of runtimeLock.models) {
+    const profile = lockedModelExecutionProfiles(pin);
+    assert.equal(profile.weightFormat, pin.weightFormat);
+    assert.equal(profile.prefillChunkSize, pin.prefillChunkSize);
+    assert.deepEqual(profile.requiredFeatures, []);
+    assert.deepEqual(profile.thinkingProfile, pin.thinkingProfile);
+  }
+  assert.throws(() => lockedModelExecutionProfiles({ ...model(runtimeLock, "gpt2-base"), weightFormat: "mlc-q4f16_1" }),
+    /not allow-listed/);
+});
+
+await check("argument parsing", () => {
+  assert.throws(() => parseArguments(["gpt2-base", "model"]), /MODEL_ID MODEL_DIR OUTPUT\.json/);
+  assert.throws(() => parseArguments(["gpt2-base", "model", "out.json", "--force"]), /usage/);
+  assert.throws(() => parseArguments(["gpt2-base", "model", "out.json", "--base"]), /usage/);
+  assert.throws(() => parseArguments(["gpt2-base", "model", "out.json", "--converted-revision", "abc"]), /40-character/);
+  assert.throws(() => parseArguments(["--adopt"]), /usage/);
+  assert.throws(() => parseArguments(["--adopt", "a.json", "b.json"]), /usage/);
+  assert.deepEqual(
+    parseArguments(["gpt2-base", "model", "candidate.json", "--base", "base.json", "--converted-revision", revision("f")]),
+    {
+      modelId: "gpt2-base",
+      modelDirectory: resolve("model"),
+      outputPath: resolve("candidate.json"),
+      basePath: resolve("base.json"),
+      convertedRevision: revision("f"),
+    },
+  );
+  assert.equal(parseArguments(["gpt2-base", "model", "candidate.json"]).basePath, repositoryLockPath);
+  assert.equal(parseArguments(["gpt2-base", "model", "candidate.json"]).convertedRevision, null);
+  assert.deepEqual(parseArguments(["--adopt", "candidate.json"]), { adopt: resolve("candidate.json") });
+});
+
+// The tool end to end: a converted f16 model directory fills its pending lock entry. The base lock
+// is the repository's with gpt2-base's tokenizer side and shape set to the fixture's.
+const root = await mkdtemp(join(tmpdir(), "drowse-candidate-lock-"));
+try {
+  const tool = resolve(import.meta.dirname, "prepare-hosted-candidate-lock.mjs");
+  const run = (args) => exec(process.execPath, [tool, ...args], { encoding: "utf8", cwd: root });
+  const files = f16ModelFiles();
+  const expectedWeights = expectedWeightsSha256(files);
+  const directory = join(root, "gpt2-base");
+  // A snapshot may hold more than the model files (the converter's sidecar, a README): ignored.
+  await writeModelDirectory(directory, { ...files, "lock-entry.json": "{}", "README.md": "# gpt2\n" });
   const base = structuredClone(runtimeLock);
-  delete base.models.find((entry) => entry.id === id).modelType;
-  assert.throws(() => validateRuntimeLock(base), /invalid|unknown or missing/);
+  Object.assign(model(base, "gpt2-base"), {
+    tokenizerSha256: sha256Hex(files["tokenizer.json"]),
+    tokenizerConfigSha256: sha256Hex(files["tokenizer_config.json"]),
+    hiddenSize: 4,
+    layerMap: [0, 1],
+  });
+  validateRuntimeLock(base);
+  const basePath = join(root, "base.json");
+  await writeFile(basePath, JSON.stringify(base));
+
+  await check("the tool fills weightsSha256 and convertedRevision from a model directory", async () => {
+    const output = join(root, "candidate.json");
+    const { stdout } = await run(["gpt2-base", directory, output, "--base", basePath, "--converted-revision", revision("9")]);
+    assert.deepEqual(JSON.parse(stdout), {
+      modelId: "gpt2-base",
+      outputPath: output,
+      weightsSha256: expectedWeights,
+      convertedRevision: revision("9"),
+      pending: ["gemma3-270m-instruct", "pythia-70m-base"],
+    });
+    const candidate = JSON.parse(await readFile(output, "utf8"));
+    assert.equal(candidate.status, "feasibility-required");
+    assert.equal(model(candidate, "gpt2-base").weightsSha256, expectedWeights);
+    assert.equal(model(candidate, "gpt2-base").convertedRevision, revision("9"));
+    const expected = structuredClone(base);
+    Object.assign(model(expected, "gpt2-base"), { weightsSha256: expectedWeights, convertedRevision: revision("9") });
+    expected.status = "feasibility-required";
+    assert.deepEqual(candidate, expected);
+    // The output is never overwritten.
+    await assert.rejects(
+      () => run(["gpt2-base", directory, output, "--base", basePath, "--converted-revision", revision("9")]),
+      (error) => /candidate runtime-lock output already exists/.test(error.stderr),
+    );
+    // Before the upload returns a revision: the digest is printed, the model stays pending.
+    const unpublished = join(root, "unpublished.json");
+    const printed = JSON.parse((await run(["gpt2-base", directory, unpublished, "--base", basePath])).stdout);
+    assert.equal(printed.weightsSha256, expectedWeights);
+    assert.equal(printed.convertedRevision, null);
+    assert.deepEqual(printed.pending, PENDING);
+    assert.equal(pendingRuntimeModel(model(JSON.parse(await readFile(unpublished, "utf8")), "gpt2-base")), true);
+    // Reconverted after publication (fill reads past the lock's digest): pending again.
+    const reconverted = join(root, "reconverted.json");
+    const changed = join(root, "gpt2-base-reconverted");
+    await writeModelDirectory(changed, f16ModelFiles({ seed: 7 }));
+    const reread = JSON.parse((await run(["gpt2-base", changed, reconverted, "--base", output])).stdout);
+    assert.notEqual(reread.weightsSha256, expectedWeights);
+    assert.equal(reread.convertedRevision, null);
+    assert.ok(reread.pending.includes("gpt2-base"));
+    // The same directory read back keeps the published revision.
+    const same = JSON.parse((await run(["gpt2-base", directory, join(root, "same.json"), "--base", output])).stdout);
+    assert.equal(same.convertedRevision, revision("9"));
+  });
+
+  await check("the tool refuses a directory whose tokenizer side or shape differs from the lock", async () => {
+    const drifted = join(root, "drifted");
+    await writeModelDirectory(drifted, f16ModelFiles({ tokenizer: "{\"other\":true}" }));
+    await assert.rejects(
+      () => run(["gpt2-base", drifted, join(root, "drifted.json"), "--base", basePath]),
+      (error) => /gpt2-base tokenizer digest [0-9a-f]{64} differs from the lock's tokenizerSha256/.test(error.stderr),
+    );
+    const deeper = join(root, "deeper");
+    await writeModelDirectory(deeper, f16ModelFiles({ layers: 3 }));
+    await assert.rejects(
+      () => run(["gpt2-base", deeper, join(root, "deeper.json"), "--base", basePath]),
+      (error) => /config\.json shape \(hidden 4, 3 layers\) differs from the lock/.test(error.stderr),
+    );
+    await assert.rejects(
+      () => run(["missing-model", directory, join(root, "missing.json"), "--base", basePath]),
+      (error) => /unknown runtime-lock model missing-model/.test(error.stderr),
+    );
+  });
+
+  await check("fill reads past a published digest; a plain read does not", async () => {
+    const layout = await loadModelFileLayout();
+    const published = { ...model(base, "gpt2-base"), weightsSha256: weights("e"), convertedRevision: revision("e") };
+    await assert.rejects(() => readModelDirectory(directory, published, layout), /weights digest .* differs/);
+    assert.equal((await readModelDirectory(directory, published, layout, { fill: true })).weightsSha256, expectedWeights);
+  });
+
+  assert.deepEqual(await readFile(repositoryLockPath), repositoryLockBytes, "the repository lock is untouched");
+} finally {
+  await rm(root, { recursive: true, force: true });
 }
-const gpt2 = structuredClone(runtimeLock);
-gpt2.models.find((entry) => entry.id === "gpt2-base").contextProfiles = [2048];
-assert.throws(() => validateRuntimeLock(gpt2), /context profiles/);
 
-assert.throws(() => parseArguments([qwen, "model"]), /MODEL_ID PUBLISH_DIR OUTPUT\.json/);
-assert.throws(() => parseArguments([qwen, "model", "out.json", "--converted-revision", "abc"]), /40-character/);
-assert.deepEqual(
-  parseArguments([qwen, "model", "candidate.json", "--base", "base.json", "--converted-revision", "f".repeat(40)]),
-  {
-    modelId: qwen,
-    modelDirectory: resolve("model"),
-    outputPath: resolve("candidate.json"),
-    basePath: resolve("base.json"),
-    convertedRevision: "f".repeat(40),
-  },
-);
-assert.deepEqual(parseArguments(["--adopt", "candidate.json"]), { adopt: resolve("candidate.json") });
-
-console.log("Hosted candidate runtime-lock checks passed");
+console.log(`Hosted candidate runtime-lock checks passed (${checks} groups)`);

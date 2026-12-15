@@ -4,29 +4,42 @@ import type {
   CatalogInstrumentPack,
   CatalogModel,
   DetachedCatalogSignature,
+  EngineIdentity,
   ModelContextProfile,
+  ModelIdentity,
   ModelThinkingProfile,
   RuntimeIdentity,
   ModelVariant,
   VerifiedCatalog,
+  WeightFormat,
 } from "@stdlogits/drowse/webui/lib/runtime/contracts";
+import { modelFileProblems } from "@stdlogits/drowse/webui/lib/runtime/modelFiles";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { blockSitesBindingBytes } from "../../hosted/runtime/modelBackend";
-import {
-  EXACT_READOUT_REQUIRED_WEBGPU_LIMITS,
-  resolveStructuredHookProfile,
-  sharedProfileId,
-  structuredHookMemoryRequirements,
-  WEB_LLM_RUNTIME_MIN_STORAGE_BUFFERS_PER_SHADER_STAGE,
-  type BlockSpec,
-} from "../../hosted/runtime/structuredHookProfile";
 
 const SHA256 = /^[a-f0-9]{64}$/;
 const MAX_CATALOG_ID_LENGTH = 200;
 const COMMIT = /^[a-f0-9]{40}$/;
+const VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/;
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const MAX_CATALOG_BYTES = 4 * 1024 * 1024;
+const WEIGHT_FORMATS: readonly WeightFormat[] = ["safetensors-f16", "mlc-q4f32_1"];
+const WIRE_FORMAT = "melatonin-hook-program-v1";
+const MODEL_FILE_ROLES: readonly CatalogFile["role"][] = [
+  "configuration",
+  "weight_manifest",
+  "weight",
+  "tokenizer",
+  "tokenizer_config",
+  "chat_template",
+  "generation_config",
+];
+/** The files `weightsSha256` covers. */
+const WEIGHT_ROLES: ReadonlySet<CatalogFile["role"]> = new Set([
+  "configuration",
+  "weight_manifest",
+  "weight",
+]);
 export const CATALOG_WEBGPU_LIMIT_NAMES = [
   "maxBufferSize",
   "maxStorageBufferBindingSize",
@@ -58,38 +71,37 @@ export interface CatalogAdmissionPolicy {
     exactBytes: Uint8Array;
     signature: DetachedCatalogSignature;
   } | null;
-  expectedRuntimeAbi: string;
+  /** The engine build this deployment ships (the runtime lock's `engine`): a catalog for another
+   *  build is refused whole. */
+  expectedEngine: EngineIdentity;
   runtimeLockModels: readonly CatalogRuntimeLockModel[];
 }
 
 export interface CatalogRuntimeLockModel {
   modelType?: "chat" | "base";
   runtimeIdentity: RuntimeIdentity;
-  structuredHookProfile: ModelVariant["structuredHookProfile"];
   thinkingProfile: ModelThinkingProfile | null;
   convertedRepository: string;
   convertedRevision: string;
   contextProfiles: readonly number[];
-  /** The library's compiled prefill chunk, which its descriptor attests (HOOK_ABI.md §6). */
+  /** The most rows one melatonin forward carries. */
   prefillChunkSize: number;
-  /** The block spec a `standard-v5` library's descriptor is attested against (B1 §8.2). */
-  blockSpec: BlockSpec | null;
-  /** What a `standard-v5-residual` library's unit members answer (native's 422 text). */
-  unitRefusal: string | null;
+  /** The block-sites-v6 runtime identity digest the model's published packs, fitted artifacts
+   *  and saved sessions were bound to before melatonin; they stay valid under it. */
+  legacyRuntimeIdentitySha256: string | null;
 }
 
-/** What the lock records about a catalog variant's compiled library (the load request's
- *  `blockSpec`, `unitRefusal` and `prefillChunkSize`): the entry whose runtime identity it carries,
- *  or nothing locked (a load then fails attestation with `HOOK_ABI_MISMATCH`). */
-export function lockedLibraryContract(
+/** What the lock records about a catalog variant beyond its identity (the load request's
+ *  `prefillChunkSize` and `legacyRuntimeIdentitySha256`): the entry whose runtime identity it
+ *  carries, or nothing locked. */
+export function lockedModelContract(
   locks: readonly CatalogRuntimeLockModel[],
   variant: Pick<ModelVariant, "runtimeIdentity">,
-): { blockSpec: BlockSpec | null; unitRefusal: string | null; prefillChunkSize: number | null } {
+): { prefillChunkSize: number | null; legacyRuntimeIdentitySha256: string | null } {
   const lock = locks.find((candidate) => sameRuntimeIdentity(candidate.runtimeIdentity, variant.runtimeIdentity));
   return {
-    blockSpec: lock?.blockSpec ?? null,
-    unitRefusal: lock?.unitRefusal ?? null,
     prefillChunkSize: lock?.prefillChunkSize ?? null,
+    legacyRuntimeIdentitySha256: lock?.legacyRuntimeIdentitySha256 ?? null,
   };
 }
 
@@ -191,10 +203,10 @@ export async function verifyCatalog(
     );
   }
   const document = validateCatalogDocument(parsed);
-  if (document.runtimeAbi !== policy.expectedRuntimeAbi) {
+  if (!sameEngine(document.engine, policy.expectedEngine)) {
     throw new CatalogValidationError(
       "CATALOG_RUNTIME_MISMATCH",
-      `Catalog runtime ${document.runtimeAbi} is incompatible with ${policy.expectedRuntimeAbi}`,
+      `Catalog engine ${engineLabel(document.engine)} is incompatible with ${engineLabel(policy.expectedEngine)}`,
     );
   }
   validateRuntimeLockBindings(document, policy.runtimeLockModels);
@@ -294,7 +306,6 @@ function validateRuntimeLockBindings(
       const lock = locks.find((candidate) =>
         sameRuntimeIdentity(candidate.runtimeIdentity, variant.runtimeIdentity) &&
         (candidate.modelType ?? "chat") === (model.modelType ?? "chat") &&
-        candidate.structuredHookProfile === variant.structuredHookProfile &&
         sameThinkingProfile(candidate.thinkingProfile, variant.thinkingProfile) &&
         sameNumberSet(
           candidate.contextProfiles,
@@ -307,42 +318,15 @@ function validateRuntimeLockBindings(
           `Catalog variant ${variant.id} is not present in the embedded browser runtime lock`,
         );
       }
-      // A v5 library attests its block spec (unit sites) or answers its unit members with the
-      // lock's refusal (residual), so the lock entry must record the one its profile needs.
-      const profile = resolveStructuredHookProfile(variant.structuredHookProfile);
-      const unitSites = profile.unitSites === 1;
-      if (unitSites ? lock.blockSpec === null : !lock.unitRefusal) {
-        throw new CatalogValidationError(
-          "CATALOG_RUNTIME_IDENTITY_UNLOCKED",
-          `The embedded browser runtime lock does not record variant ${variant.id}'s ${unitSites ? "block spec" : "unit refusal"}`,
-        );
-      }
-      // The bridge asks the device for exactly the variant's binding, so it must cover the units
-      // machinery at the lock's largest context (HOOK_ABI.md §10); the catalog builder derives the
-      // rest (weights, vocabulary reads) from the files.
-      if (unitSites) {
-        const binding = blockSitesBindingBytes(profile, {
-          layerCount: lock.runtimeIdentity.layerMap.length,
-          hiddenSize: lock.runtimeIdentity.hiddenSize,
-          contextTokens: Math.max(...lock.contextProfiles),
-          prefillChunkSize: lock.prefillChunkSize,
-          blockSpec: lock.blockSpec!,
-        });
-        for (const name of ["maxBufferSize", "maxStorageBufferBindingSize"] as const) {
-          if ((variant.requirements.limits[name] ?? 0) < binding) {
-            throw new CatalogValidationError(
-              "CATALOG_SCHEMA_INVALID",
-              `Catalog variant ${variant.id} declares ${name} below its library's ${binding}-byte binding`,
-            );
-          }
-        }
-      }
-      if (model.sourceUrl !== `https://huggingface.co/${lock.runtimeIdentity.sourceModel}`) {
+      if (model.sourceUrl !== `https://huggingface.co/${lock.runtimeIdentity.model.sourceModel}`) {
         throw new CatalogValidationError(
           "CATALOG_SOURCE_PROVENANCE_MISMATCH",
           `Catalog model ${model.id} does not match its locked source repository`,
         );
       }
+      // The model files come from the locked converted revision. A required core pack's files
+      // are published beside them (the same repository and revision); optional instrument packs
+      // live in their own repositories.
       const lockedFiles = [
         ...variant.files,
         ...variant.packs.filter((pack) => pack.required).flatMap((pack) => pack.files),
@@ -362,17 +346,33 @@ function validateRuntimeLockBindings(
 }
 
 function sameRuntimeIdentity(left: RuntimeIdentity, right: RuntimeIdentity): boolean {
+  return sameModelIdentity(left.model, right.model) && sameEngine(left.engine, right.engine);
+}
+
+function sameModelIdentity(left: ModelIdentity, right: ModelIdentity): boolean {
   return left.sourceModel === right.sourceModel &&
     left.sourceRevision === right.sourceRevision &&
-    left.convertedManifestSha256 === right.convertedManifestSha256 &&
-    left.quantization === right.quantization &&
+    left.weightFormat === right.weightFormat &&
+    left.weightsSha256 === right.weightsSha256 &&
     left.tokenizerSha256 === right.tokenizerSha256 &&
+    left.tokenizerConfigSha256 === right.tokenizerConfigSha256 &&
     left.chatTemplateSha256 === right.chatTemplateSha256 &&
-    left.modelLibrarySha256 === right.modelLibrarySha256 &&
-    left.runtimeAbi === right.runtimeAbi &&
-    left.hookAbi === right.hookAbi &&
+    left.wireFormat === right.wireFormat &&
     left.hiddenSize === right.hiddenSize &&
-    sameNumberSet(left.layerMap, right.layerMap);
+    sameNumberSequence(left.layerMap, right.layerMap);
+}
+
+function sameEngine(left: EngineIdentity, right: EngineIdentity): boolean {
+  return left.engine === right.engine &&
+    left.melatoninVersion === right.melatoninVersion &&
+    left.melatoninWasmSha256 === right.melatoninWasmSha256 &&
+    left.drowseCoreVersion === right.drowseCoreVersion &&
+    left.drowseCoreWasmSha256 === right.drowseCoreWasmSha256;
+}
+
+function engineLabel(engine: EngineIdentity): string {
+  return `melatonin ${engine.melatoninVersion} (${engine.melatoninWasmSha256.slice(0, 12)}) with ` +
+    `drowse-core ${engine.drowseCoreVersion} (${engine.drowseCoreWasmSha256.slice(0, 12)})`;
 }
 
 function sameNumberSet(left: readonly number[], right: readonly number[]): boolean {
@@ -386,17 +386,19 @@ export function validateCatalogDocument(value: unknown): CatalogDocument {
   const root = record(value, "catalog");
   exactKeys(
     root,
-    ["schemaVersion", "sequence", "issuedAt", "expiresAt", "runtimeAbi", "models"],
+    ["schemaVersion", "sequence", "issuedAt", "expiresAt", "engine", "models"],
     "catalog",
   );
   integer(root.schemaVersion, "catalog.schemaVersion");
+  // The melatonin catalog keeps schema 1 (contracts.ts) and is told apart from the MLC one by
+  // where it is published (v4/) and its shape: `engine` where the MLC catalog had `runtimeAbi`.
   if (root.schemaVersion !== 1) {
     throw invalid("catalog.schemaVersion must be 1");
   }
   positiveInteger(root.sequence, "catalog.sequence");
   text(root.issuedAt, "catalog.issuedAt");
   text(root.expiresAt, "catalog.expiresAt");
-  text(root.runtimeAbi, "catalog.runtimeAbi");
+  const engine = validateEngine(root.engine, "catalog.engine");
   const models = array(root.models, "catalog.models").map(validateModel);
   if (!models.length) throw invalid("catalog.models must not be empty");
   const ids = new Map<string, string>();
@@ -409,8 +411,8 @@ export function validateCatalogDocument(value: unknown): CatalogDocument {
     claimId(model.id, "model");
     for (const variant of model.variants) {
       claimId(variant.id, "variant");
-      if (variant.runtimeIdentity.runtimeAbi !== root.runtimeAbi) {
-        throw invalid(`variant ${variant.id} runtime ABI does not match the catalog`);
+      if (!sameEngine(variant.runtimeIdentity.engine, engine)) {
+        throw invalid(`variant ${variant.id} engine does not match the catalog`);
       }
       for (const pack of variant.packs) {
         claimId(pack.id, "pack");
@@ -422,8 +424,87 @@ export function validateCatalogDocument(value: unknown): CatalogDocument {
     sequence: root.sequence as number,
     issuedAt: root.issuedAt as string,
     expiresAt: root.expiresAt as string,
-    runtimeAbi: root.runtimeAbi as string,
+    engine,
     models,
+  };
+}
+
+function validateEngine(value: unknown, path: string): EngineIdentity {
+  const item = record(value, path);
+  exactKeys(
+    item,
+    ["engine", "melatoninVersion", "melatoninWasmSha256", "drowseCoreVersion", "drowseCoreWasmSha256"],
+    path,
+  );
+  if (item.engine !== "melatonin") throw invalid(`${path}.engine must be melatonin`);
+  for (const key of ["melatoninVersion", "drowseCoreVersion"]) {
+    if (typeof item[key] !== "string" || !VERSION.test(item[key] as string)) {
+      throw invalid(`${path}.${key} must be a semantic version`);
+    }
+  }
+  sha(item.melatoninWasmSha256, `${path}.melatoninWasmSha256`);
+  sha(item.drowseCoreWasmSha256, `${path}.drowseCoreWasmSha256`);
+  return {
+    engine: "melatonin",
+    melatoninVersion: item.melatoninVersion as string,
+    melatoninWasmSha256: item.melatoninWasmSha256 as string,
+    drowseCoreVersion: item.drowseCoreVersion as string,
+    drowseCoreWasmSha256: item.drowseCoreWasmSha256 as string,
+  };
+}
+
+function validateModelIdentity(value: unknown, path: string): ModelIdentity {
+  const identity = record(value, path);
+  exactKeys(
+    identity,
+    [
+      "sourceModel",
+      "sourceRevision",
+      "weightFormat",
+      "weightsSha256",
+      "tokenizerSha256",
+      "tokenizerConfigSha256",
+      "chatTemplateSha256",
+      "wireFormat",
+      "hiddenSize",
+      "layerMap",
+    ],
+    path,
+  );
+  text(identity.sourceModel, `${path}.sourceModel`);
+  text(identity.sourceRevision, `${path}.sourceRevision`);
+  if (!COMMIT.test(identity.sourceRevision as string)) {
+    throw invalid(`${path}.sourceRevision must be a commit hash`);
+  }
+  if (!WEIGHT_FORMATS.includes(identity.weightFormat as WeightFormat)) {
+    throw invalid(`${path}.weightFormat is not supported`);
+  }
+  for (const key of ["weightsSha256", "tokenizerSha256", "tokenizerConfigSha256"]) {
+    sha(identity[key], `${path}.${key}`);
+  }
+  if (identity.chatTemplateSha256 !== null) sha(identity.chatTemplateSha256, `${path}.chatTemplateSha256`);
+  if (identity.wireFormat !== WIRE_FORMAT) throw invalid(`${path}.wireFormat must be ${WIRE_FORMAT}`);
+  positiveInteger(identity.hiddenSize, `${path}.hiddenSize`);
+  const layerMap = array(identity.layerMap, `${path}.layerMap`).map(
+    (entry, i) => integer(entry, `${path}.layerMap[${i}]`),
+  );
+  if (!layerMap.length || layerMap.some((layer) => layer < 0)) {
+    throw invalid(`${path}.layerMap must contain non-negative layers`);
+  }
+  if (layerMap.some((layer, index) => index > 0 && layer <= layerMap[index - 1])) {
+    throw invalid(`${path}.layerMap must be strictly increasing`);
+  }
+  return {
+    sourceModel: identity.sourceModel as string,
+    sourceRevision: identity.sourceRevision as string,
+    weightFormat: identity.weightFormat as WeightFormat,
+    weightsSha256: identity.weightsSha256 as string,
+    tokenizerSha256: identity.tokenizerSha256 as string,
+    tokenizerConfigSha256: identity.tokenizerConfigSha256 as string,
+    chatTemplateSha256: identity.chatTemplateSha256 as string | null,
+    wireFormat: WIRE_FORMAT,
+    hiddenSize: identity.hiddenSize as number,
+    layerMap,
   };
 }
 
@@ -472,7 +553,6 @@ function validateVariant(value: unknown, index: number): ModelVariant {
     [
       "id",
       "tier",
-      "structuredHookProfile",
       "thinkingProfile",
       "contextProfiles",
       "downloadBytes",
@@ -480,6 +560,7 @@ function validateVariant(value: unknown, index: number): ModelVariant {
       "requirements",
       "runtimeIdentity",
       "runtimeIdentitySha256",
+      "modelIdentitySha256",
       "files",
       "packs",
     ],
@@ -489,88 +570,22 @@ function validateVariant(value: unknown, index: number): ModelVariant {
   if (item.tier !== "fastest" && item.tier !== "balanced" && item.tier !== "quality") {
     throw invalid(`${path}.tier is invalid`);
   }
-  // This runtime loads hook ABI block-sites-v6 libraries only: standard-v5 (unit sites) or
-  // standard-v5-residual.
-  let structuredHookProfile;
-  try {
-    structuredHookProfile = resolveStructuredHookProfile(item.structuredHookProfile);
-  } catch {
-    throw invalid(`${path}.structuredHookProfile is not allow-listed`);
-  }
   const thinkingProfile = validateThinkingProfile(item.thinkingProfile, `${path}.thinkingProfile`);
   positiveInteger(item.downloadBytes, `${path}.downloadBytes`);
   positiveInteger(item.requiredCorePackBytes, `${path}.requiredCorePackBytes`);
   sha(item.runtimeIdentitySha256, `${path}.runtimeIdentitySha256`);
+  sha(item.modelIdentitySha256, `${path}.modelIdentitySha256`);
   const identity = record(item.runtimeIdentity, `${path}.runtimeIdentity`);
-  exactKeys(
-    identity,
-    [
-      "sourceModel",
-      "sourceRevision",
-      "convertedManifestSha256",
-      "quantization",
-      "tokenizerSha256",
-      "chatTemplateSha256",
-      "modelLibrarySha256",
-      "runtimeAbi",
-      "hookAbi",
-      "hiddenSize",
-      "layerMap",
-    ],
-    `${path}.runtimeIdentity`,
-  );
-  for (const key of [
-    "sourceModel",
-    "sourceRevision",
-    "convertedManifestSha256",
-    "quantization",
-    "tokenizerSha256",
-    "chatTemplateSha256",
-    "modelLibrarySha256",
-    "runtimeAbi",
-    "hookAbi",
-  ]) {
-    text(identity[key], `${path}.runtimeIdentity.${key}`);
-  }
-  positiveInteger(identity.hiddenSize, `${path}.runtimeIdentity.hiddenSize`);
-  if (!COMMIT.test(identity.sourceRevision as string)) {
-    throw invalid(`${path}.runtimeIdentity.sourceRevision must be a commit hash`);
-  }
-  for (const key of [
-    "convertedManifestSha256",
-    "tokenizerSha256",
-    "chatTemplateSha256",
-    "modelLibrarySha256",
-  ]) {
-    sha(identity[key], `${path}.runtimeIdentity.${key}`);
-  }
-  const layerMap = array(identity.layerMap, `${path}.runtimeIdentity.layerMap`).map(
-    (entry, i) => integer(entry, `${path}.runtimeIdentity.layerMap[${i}]`),
-  );
-  if (!layerMap.length || layerMap.some((layer) => layer < 0)) {
-    throw invalid(`${path}.runtimeIdentity.layerMap must contain non-negative layers`);
-  }
-  if (new Set(layerMap).size !== layerMap.length) {
-    throw invalid(`${path}.runtimeIdentity.layerMap contains duplicate layers`);
-  }
-  if (layerMap.some((layer, index) => index > 0 && layer <= layerMap[index - 1])) {
-    throw invalid(`${path}.runtimeIdentity.layerMap must be strictly increasing`);
-  }
+  exactKeys(identity, ["model", "engine"], `${path}.runtimeIdentity`);
   const runtimeIdentity: RuntimeIdentity = {
-    sourceModel: identity.sourceModel as string,
-    sourceRevision: identity.sourceRevision as string,
-    convertedManifestSha256: identity.convertedManifestSha256 as string,
-    quantization: identity.quantization as string,
-    tokenizerSha256: identity.tokenizerSha256 as string,
-    chatTemplateSha256: identity.chatTemplateSha256 as string,
-    modelLibrarySha256: identity.modelLibrarySha256 as string,
-    runtimeAbi: identity.runtimeAbi as string,
-    hookAbi: identity.hookAbi as string,
-    hiddenSize: identity.hiddenSize as number,
-    layerMap,
+    model: validateModelIdentity(identity.model, `${path}.runtimeIdentity.model`),
+    engine: validateEngine(identity.engine, `${path}.runtimeIdentity.engine`),
   };
-  if (digestCanonical(runtimeIdentity) !== item.runtimeIdentitySha256) {
+  if (runtimeIdentitySha256(runtimeIdentity) !== item.runtimeIdentitySha256) {
     throw invalid(`${path}.runtimeIdentitySha256 does not match runtimeIdentity`);
+  }
+  if (modelIdentitySha256(runtimeIdentity.model) !== item.modelIdentitySha256) {
+    throw invalid(`${path}.modelIdentitySha256 does not match runtimeIdentity.model`);
   }
   const requirements = record(item.requirements, `${path}.requirements`);
   exactKeys(requirements, ["features", "limits"], `${path}.requirements`);
@@ -585,49 +600,6 @@ function validateVariant(value: unknown, index: number): ModelVariant {
     }
     limits[name] = positiveInteger(minimum, `${path}.requirements.limits.${name}`, true);
   }
-  let structuredRequirements: ReturnType<typeof structuredHookMemoryRequirements>;
-  try {
-    structuredRequirements = structuredHookMemoryRequirements(
-      structuredHookProfile,
-      layerMap.length,
-      runtimeIdentity.hiddenSize,
-    );
-  } catch {
-    throw invalid(`${path} structured hook requirements exceed safe arithmetic`);
-  }
-  for (const name of [
-    "maxBufferSize",
-    "maxStorageBufferBindingSize",
-    "maxStorageBuffersPerShaderStage",
-    "maxComputeWorkgroupStorageSize",
-  ] as const) {
-    if ((limits[name] ?? 0) < structuredRequirements[name]) {
-      throw invalid(
-        `${path}.requirements.limits.${name} must be at least ${structuredRequirements[name]} ` +
-          `for structured hook profile ${structuredHookProfile.id}`,
-      );
-    }
-  }
-  if (
-    (limits.maxStorageBuffersPerShaderStage ?? 0) <
-      WEB_LLM_RUNTIME_MIN_STORAGE_BUFFERS_PER_SHADER_STAGE
-  ) {
-    throw invalid(
-      `${path}.requirements.limits.maxStorageBuffersPerShaderStage must be at least ` +
-        `${WEB_LLM_RUNTIME_MIN_STORAGE_BUFFERS_PER_SHADER_STAGE} for the WebLLM runtime`,
-    );
-  }
-  // Every v5 library runs the exact GPU readout (exact-readout-v2).
-  for (const [name, minimum] of Object.entries(
-    EXACT_READOUT_REQUIRED_WEBGPU_LIMITS,
-  )) {
-    if (!Object.hasOwn(limits, name) || limits[name] < minimum) {
-      throw invalid(
-        `${path}.requirements.limits.${name} must explicitly declare at least ${minimum} ` +
-          "for the exact GPU readout",
-      );
-    }
-  }
   const files = array(item.files, `${path}.files`).map(validateFile);
   const packs = array(item.packs, `${path}.packs`).map(validatePack);
   const contextProfiles = array(
@@ -638,7 +610,7 @@ function validateVariant(value: unknown, index: number): ModelVariant {
   for (const profile of contextProfiles) {
     if (
       profile.bindingSha256 !==
-        contextBindingSha256(item.runtimeIdentitySha256 as string, profile.contextTokens)
+        contextBindingSha256(item.modelIdentitySha256 as string, profile.contextTokens)
     ) {
       throw invalid(`${path} context ${profile.contextTokens} binding digest is invalid`);
     }
@@ -656,28 +628,23 @@ function validateVariant(value: unknown, index: number): ModelVariant {
   if (sumBytes(files, `${path}.files`) !== item.downloadBytes) {
     throw invalid(`${path}.downloadBytes does not equal its exact file total`);
   }
-  const roleCount = (role: CatalogFile["role"]): number =>
-    files.filter((file) => file.role === role).length;
-  if (
-    roleCount("weight") < 1 || roleCount("tokenizer") !== 1 ||
-    roleCount("configuration") < 1 || roleCount("converted_manifest") !== 1 ||
-    roleCount("chat_template") !== 1 || roleCount("model_library") !== 1
-  ) {
-    throw invalid(
-      `${path}.files must include weights, configuration, and exactly one tokenizer, converted manifest, chat template, and model library`,
-    );
+  const problems = modelFileProblems(runtimeIdentity.model.weightFormat, files);
+  if (problems.length) {
+    throw invalid(`${path}.files do not match the ${runtimeIdentity.model.weightFormat} layout: ${problems.join("; ")}`);
   }
-  const identityFiles: [CatalogFile["role"], keyof RuntimeIdentity][] = [
-    ["tokenizer", "tokenizerSha256"],
-    ["converted_manifest", "convertedManifestSha256"],
-    ["chat_template", "chatTemplateSha256"],
-    ["model_library", "modelLibrarySha256"],
-  ];
-  for (const [role, identityField] of identityFiles) {
-    const artifact = files.find((file) => file.role === role)!;
-    if (artifact.sha256 !== runtimeIdentity[identityField]) {
-      throw invalid(`${path} ${role} digest does not match runtimeIdentity`);
-    }
+  const fileOf = (role: CatalogFile["role"]): CatalogFile | undefined =>
+    files.find((file) => file.role === role);
+  if (fileOf("tokenizer")!.sha256 !== runtimeIdentity.model.tokenizerSha256) {
+    throw invalid(`${path} tokenizer digest does not match runtimeIdentity`);
+  }
+  if (fileOf("tokenizer_config")!.sha256 !== runtimeIdentity.model.tokenizerConfigSha256) {
+    throw invalid(`${path} tokenizer_config digest does not match runtimeIdentity`);
+  }
+  if ((fileOf("chat_template")?.sha256 ?? null) !== runtimeIdentity.model.chatTemplateSha256) {
+    throw invalid(`${path} chat_template digest does not match runtimeIdentity`);
+  }
+  if (weightsSha256(files) !== runtimeIdentity.model.weightsSha256) {
+    throw invalid(`${path} weight files do not match runtimeIdentity.weightsSha256`);
   }
   const requiredCorePacks = packs.filter(
     (pack) => pack.kind === "core" && pack.required,
@@ -695,8 +662,8 @@ function validateVariant(value: unknown, index: number): ModelVariant {
     contextProfiles.map((profile) => profile.bindingSha256),
   );
   for (const pack of packs) {
-    if (pack.runtimeIdentitySha256 !== item.runtimeIdentitySha256) {
-      throw invalid(`${path} pack ${pack.id} has a different runtime identity`);
+    if (pack.modelIdentitySha256 !== item.modelIdentitySha256) {
+      throw invalid(`${path} pack ${pack.id} has a different model identity`);
     }
     if (
       pack.required &&
@@ -738,7 +705,6 @@ function validateVariant(value: unknown, index: number): ModelVariant {
   return {
     id: item.id as string,
     tier: item.tier,
-    structuredHookProfile: sharedProfileId(structuredHookProfile.id),
     thinkingProfile,
     contextProfiles,
     downloadBytes: item.downloadBytes as number,
@@ -746,6 +712,7 @@ function validateVariant(value: unknown, index: number): ModelVariant {
     requirements: { features, limits },
     runtimeIdentity,
     runtimeIdentitySha256: item.runtimeIdentitySha256 as string,
+    modelIdentitySha256: item.modelIdentitySha256 as string,
     files,
     packs,
   };
@@ -866,16 +833,7 @@ function validateFile(value: unknown, index: number): CatalogFile {
   ) {
     throw invalid(`${path}.path is unsafe`);
   }
-  if (![
-    "weight",
-    "tokenizer",
-    "configuration",
-    "converted_manifest",
-    "chat_template",
-    "model_library",
-    "core_pack",
-    "instrument",
-  ].includes(item.role as string)) {
+  if (![...MODEL_FILE_ROLES, "core_pack", "instrument"].includes(item.role as CatalogFile["role"])) {
     throw invalid(`${path}.role is invalid`);
   }
   httpsUrl(item.url, `${path}.url`);
@@ -910,7 +868,7 @@ function validatePack(value: unknown, index: number): CatalogInstrumentPack {
       "sourceRevision",
       "bytes",
       "required",
-      "runtimeIdentitySha256",
+      "modelIdentitySha256",
       "compatibleContextBindingSha256",
       "files",
     ],
@@ -932,7 +890,7 @@ function validatePack(value: unknown, index: number): CatalogInstrumentPack {
   }
   positiveInteger(item.bytes, `${path}.bytes`);
   if (typeof item.required !== "boolean") throw invalid(`${path}.required must be boolean`);
-  sha(item.runtimeIdentitySha256, `${path}.runtimeIdentitySha256`);
+  sha(item.modelIdentitySha256, `${path}.modelIdentitySha256`);
   const compatibleContextBindingSha256 = array(
     item.compatibleContextBindingSha256,
     `${path}.compatibleContextBindingSha256`,
@@ -1146,15 +1104,43 @@ function digestCanonical(value: unknown): string {
   return bytesToHex(sha256(bytes));
 }
 
+/** The digest of a whole runtime identity (model and engine): what device load records bind. */
 export function runtimeIdentitySha256(identity: RuntimeIdentity): string {
   return digestCanonical(identity);
 }
 
+/** The digest packs, context profiles, fitted artifacts and saved sessions bind. */
+export function modelIdentitySha256(model: ModelIdentity): string {
+  return digestCanonical(model);
+}
+
+/** `weightsSha256` of a variant's files: the canonical digest of the `{path, sha256}` list,
+ *  sorted by path, of its `configuration`, `weight_manifest` and `weight` files. */
+export function weightsSha256(files: readonly Pick<CatalogFile, "path" | "role" | "sha256">[]): string {
+  return digestCanonical(
+    files
+      .filter((file) => WEIGHT_ROLES.has(file.role))
+      .map((file) => ({ path: file.path, sha256: file.sha256 }))
+      .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0)),
+  );
+}
+
+/** A variant's model identity bound to a context size (`ModelContextProfile.bindingSha256`). */
 export function contextBindingSha256(
-  identitySha256: string,
+  modelIdentitySha256: string,
   contextTokens: number,
 ): string {
-  return digestCanonical({ contextTokens, runtimeIdentitySha256: identitySha256 });
+  return digestCanonical({ contextTokens, modelIdentitySha256 });
+}
+
+/** The context binding a pack or fitted artifact made before melatonin carries: the
+ *  block-sites-v6 runtime identity digest bound to a context size. Valid alongside
+ *  `contextBindingSha256` for the model whose lock entry names that legacy digest. */
+export function legacyContextBindingSha256(
+  legacyRuntimeIdentitySha256: string,
+  contextTokens: number,
+): string {
+  return digestCanonical({ contextTokens, runtimeIdentitySha256: legacyRuntimeIdentitySha256 });
 }
 
 function canonicalJson(value: unknown): string {

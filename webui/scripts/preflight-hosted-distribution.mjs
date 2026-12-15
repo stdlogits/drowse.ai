@@ -45,7 +45,7 @@ export async function main() {
         online: true,
         minimumSequence: HOSTED_DISTRIBUTION_CONFIG.minimumAcceptedSequence,
         lastAcceptedSequence: null,
-        expectedRuntimeAbi: HOSTED_DISTRIBUTION_CONFIG.expectedRuntimeAbi,
+        expectedEngine: HOSTED_DISTRIBUTION_CONFIG.expectedEngine,
         runtimeLockModels: HOSTED_DISTRIBUTION_CONFIG.runtimeLockModels,
       },
     );

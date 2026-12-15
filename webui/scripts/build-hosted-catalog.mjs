@@ -16,19 +16,20 @@ import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createServer } from "vite";
-import { structuredHookProfile as structuredHookProfileId } from "./hosted-model-profiles.mjs";
 import { RELEASE_POLICY_KINDS } from "./hosted-instrument-release-policy.mjs";
-import { validatePublishDirectory } from "./publish-hosted-model.mjs";
+import { loadModelFileLayout, readModelDirectory } from "./hosted-model-directory.mjs";
+import {
+  contextBindingSha256,
+  digestCanonical,
+  lockedModelIdentity,
+} from "./hosted-runtime-identity.mjs";
+import { pendingRuntimeModel } from "./runtime-lock-document.mjs";
 
 const runtimeLockUrl = new URL("../../browser-runtime/runtime-lock.json", import.meta.url);
 const webuiRoot = fileURLToPath(new URL("..", import.meta.url));
 const COMMIT = /^[0-9a-f]{40}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const PACK_MANIFEST = "hosted-pack-artifacts.json";
-const EXACT_READOUT_REQUIRED_WEBGPU_LIMITS = Object.freeze({
-  maxComputeWorkgroupSizeX: 256,
-  maxComputeInvocationsPerWorkgroup: 256,
-});
 const exec = promisify(execFile);
 const coreValidatorUrl = new URL("./validate-hosted-core-pack.mjs", import.meta.url);
 const instrumentValidatorUrl = new URL("./validate-hosted-instrument-pack.mjs", import.meta.url);
@@ -61,23 +62,9 @@ export async function prepareCatalog(
     throw new Error("release spec must contain models");
   }
   const models = [];
-  const server = await createServer({
-    root: webuiRoot,
-    configFile: false,
-    appType: "custom",
-    logLevel: "silent",
-    server: { middlewareMode: true, watch: null },
-  });
-  try {
-    const runtime = {
-      ...await server.ssrLoadModule("/src/hosted/runtime/modelBackend.ts"),
-      ...await server.ssrLoadModule("/src/hosted/runtime/structuredHookProfile.ts"),
-    };
-    for (const entry of spec.models) {
-      models.push(await prepareModel(entry, runtimeLock, specDirectory, semanticValidator, runtime));
-    }
-  } finally {
-    await server.close();
+  const layout = await loadModelFileLayout();
+  for (const entry of spec.models) {
+    models.push(await prepareModel(entry, runtimeLock, specDirectory, semanticValidator, layout));
   }
   if (new Set(models.map((model) => model.id)).size !== models.length) {
     throw new Error("release spec repeats a model id");
@@ -87,13 +74,13 @@ export async function prepareCatalog(
     sequence: spec.sequence,
     issuedAt,
     expiresAt,
-    runtimeAbi: nonempty(runtimeLock.runtimeAbi, "runtime ABI"),
+    engine: { ...runtimeLock.engine },
     models,
   };
   return document;
 }
 
-async function prepareModel(entry, runtimeLock, specDirectory, semanticValidator, runtime) {
+async function prepareModel(entry, runtimeLock, specDirectory, semanticValidator, layout) {
   exactKeys(entry, [
     "id", "variantId", "tier", "displayName", "description", "license",
     "languages", "modelDirectory", "contextProfiles", "requirements", "packs",
@@ -104,73 +91,25 @@ async function prepareModel(entry, runtimeLock, specDirectory, semanticValidator
   if ((entry.modelType ?? "chat") !== (lock.modelType ?? "chat")) {
     throw new Error(`${lock.id} model type differs from its runtime lock`);
   }
-  if (!COMMIT.test(lock.convertedRevision ?? "")) {
-    throw new Error(`${lock.id} has no immutable converted revision`);
+  if (pendingRuntimeModel(lock)) {
+    throw new Error(`${lock.id} is pending: it has no published converted revision and weights digest`);
   }
+  // The directory is the converted repository at the locked revision (a snapshot holds its packs,
+  // licenses and earlier formats too): the variant's files are the ones melatonin reads.
   const modelDirectory = resolvePortable(specDirectory, entry.modelDirectory, `${lock.id} modelDirectory`);
-  const modelManifest = await validatePublishDirectory(modelDirectory, lock, runtimeLock);
-  const runtimeIdentity = {
-    sourceModel: lock.sourceRepository,
-    sourceRevision: lock.sourceRevision,
-    convertedManifestSha256: lock.manifestSha256,
-    quantization: lock.quantization,
-    tokenizerSha256: lock.tokenizerSha256,
-    chatTemplateSha256: lock.chatTemplateSha256,
-    modelLibrarySha256: lock.librarySha256,
-    runtimeAbi: runtimeLock.runtimeAbi,
-    hookAbi: runtimeLock.hookAbi,
-    hiddenSize: lock.hiddenSize,
-    layerMap: [...lock.layerMap],
-  };
+  const read = await readModelDirectory(modelDirectory, lock, layout);
+  const modelIdentity = lockedModelIdentity(runtimeLock, lock.id);
+  const runtimeIdentity = { model: modelIdentity, engine: { ...runtimeLock.engine } };
+  const modelIdentitySha256 = digestCanonical(modelIdentity);
   const runtimeIdentitySha256 = digestCanonical(runtimeIdentity);
-  const contextProfiles = prepareContextProfiles(entry.contextProfiles, lock, runtimeIdentitySha256);
-  const requirements = prepareRequirements(
-    entry.requirements,
-    lock.id,
-    modelManifest.structuredHookProfile,
-  );
-  // The library's binding is derived, not declared (HOOK_ABI.md §10): its largest weight tensor,
-  // its units machinery at the largest context, a vocabulary read and a lens layer. The bridge asks
-  // the device for exactly this, so admission (adapter limits ≥ these) implies the model loads.
-  const weightManifest = modelManifest.files.find((file) => file.role === "converted_manifest");
-  const chatConfig = JSON.parse(await readFile(resolve(modelDirectory, "mlc-chat-config.json"), "utf8"));
-  const bindingBytes = runtime.libraryBindingBytes(
-    runtime.resolveStructuredHookProfile(lock.structuredHookProfile),
-    {
-      layerCount: lock.layerMap.length,
-      hiddenSize: lock.hiddenSize,
-      vocabSize: chatConfig.vocab_size,
-      contextTokens: Math.max(...lock.contextProfiles),
-      prefillChunkSize: lock.prefillChunkSize,
-      blockSpec: lock.blockSpec ?? null,
-      largestWeightBytes: largestWeight(
-        runtime,
-        JSON.parse(await readFile(resolve(modelDirectory, weightManifest.path), "utf8")),
-        lock.id,
-      ),
-    },
-  );
-  requirements.limits.maxBufferSize = bindingBytes;
-  requirements.limits.maxStorageBufferBindingSize = bindingBytes;
+  const contextProfiles = prepareContextProfiles(entry.contextProfiles, lock, modelIdentitySha256);
+  const requirements = prepareRequirements(entry.requirements, lock.id);
+  // The binding is derived, not declared: melatonin binds each weight tensor whole, so admission
+  // (adapter limits at least this) implies the weights upload.
+  requirements.limits.maxBufferSize = read.largestWeightBindingBytes;
+  requirements.limits.maxStorageBufferBindingSize = read.largestWeightBindingBytes;
   const baseUrl = `https://huggingface.co/${lock.convertedRepository}/resolve/${lock.convertedRevision}/`;
-  const hostedManifestPath = resolve(modelDirectory, "hosted-artifacts.json");
-  const hostedManifestInfo = await lstat(hostedManifestPath);
-  if (!hostedManifestInfo.isFile() || hostedManifestInfo.isSymbolicLink()) {
-    throw new Error(`${lock.id} hosted-artifacts.json is not a regular file`);
-  }
-  const files = [
-    ...modelManifest.files,
-    {
-      path: "hosted-artifacts.json",
-      role: "configuration",
-      bytes: hostedManifestInfo.size,
-      sha256: await sha256(hostedManifestPath),
-    },
-  ].map((file) => catalogFile(
-    file,
-    lock.convertedRevision,
-    baseUrl,
-  ));
+  const files = read.files.map((file) => catalogFile(file, lock.convertedRevision, baseUrl));
   if (!Array.isArray(entry.packs) || entry.packs.length === 0) {
     throw new Error(`${lock.id} has no required core pack`);
   }
@@ -185,7 +124,7 @@ async function prepareModel(entry, runtimeLock, specDirectory, semanticValidator
       pack,
       specDirectory,
       lock,
-      runtimeIdentitySha256,
+      modelIdentitySha256,
       contextProfiles,
       semanticValidator,
       pack?.kind === "units" ? lensDirectories : [],
@@ -218,18 +157,6 @@ async function prepareModel(entry, runtimeLock, specDirectory, semanticValidator
     if (compatible("units").length === 1 && (compatible("slens").length !== 1 || compatible("jlens").length === 0)) {
       throw new Error(`${lock.id} context ${profile.contextTokens} has a units pack without its R and S lens packs`);
     }
-    // Hook ABI v5 parity: a units library ships the units, the token anatomy and the S lens, so
-    // its R, S and units packs are in the release at every context; a residual library refuses
-    // unit reads (the lock's unitRefusal) and has no native S lens or units.
-    if (lock.structuredHookProfile === "standard-v5") {
-      for (const [kind, label] of [["jlens", "R-lens"], ["slens", "S-lens"], ["units", "units"]]) {
-        if (compatible(kind).length === 0) {
-          throw new Error(`${lock.id} context ${profile.contextTokens} has no ${label} pack (standard-v5 ships units and both lenses)`);
-        }
-      }
-    } else if (compatible("slens").length > 0 || compatible("units").length > 0) {
-      throw new Error(`${lock.id} is ${lock.structuredHookProfile} and cannot list S-lens or units packs`);
-    }
   }
   return {
     id: nonempty(entry.id, `${lock.id} id`),
@@ -242,21 +169,21 @@ async function prepareModel(entry, runtimeLock, specDirectory, semanticValidator
     variants: [{
       id: nonempty(entry.variantId, `${lock.id} variantId`),
       tier: tier(entry.tier, lock.id),
-      structuredHookProfile: modelManifest.structuredHookProfile,
-      thinkingProfile: modelManifest.thinkingProfile,
+      thinkingProfile: lock.thinkingProfile,
       contextProfiles,
       downloadBytes: sumBytes(files),
       requiredCorePackBytes: requiredCore[0].bytes,
       requirements,
       runtimeIdentity,
       runtimeIdentitySha256,
+      modelIdentitySha256,
       files,
       packs,
     }],
   };
 }
 
-function prepareContextProfiles(value, lock, runtimeIdentitySha256) {
+function prepareContextProfiles(value, lock, modelIdentitySha256) {
   if (!Array.isArray(value) || value.length === 0) {
     throw new Error(`${lock.id} has no context profiles`);
   }
@@ -270,10 +197,7 @@ function prepareContextProfiles(value, lock, runtimeIdentitySha256) {
     }
     return {
       ...profile,
-      bindingSha256: digestCanonical({
-        contextTokens: profile.contextTokens,
-        runtimeIdentitySha256,
-      }),
+      bindingSha256: contextBindingSha256(modelIdentitySha256, profile.contextTokens),
     };
   });
   if (
@@ -290,7 +214,7 @@ async function preparePack(
   entry,
   specDirectory,
   lock,
-  runtimeIdentitySha256,
+  modelIdentitySha256,
   contextProfiles,
   semanticValidator,
   companions = [],
@@ -342,7 +266,7 @@ async function preparePack(
     sourceRevision: entry.sourceRevision,
     bytes: sumBytes(files),
     required: entry.required,
-    runtimeIdentitySha256,
+    modelIdentitySha256,
     compatibleContextBindingSha256,
     files,
   };
@@ -434,7 +358,7 @@ function catalogFile(file, revision, baseUrl) {
   };
 }
 
-export function prepareRequirements(value, modelId, structuredHookProfile) {
+export function prepareRequirements(value, modelId) {
   exactKeys(value, ["features", "limits"], `${modelId} requirements`);
   if (!Array.isArray(value.features) || value.features.some((entry) => typeof entry !== "string")) {
     throw new Error(`${modelId} required features are invalid`);
@@ -442,38 +366,18 @@ export function prepareRequirements(value, modelId, structuredHookProfile) {
   if (!value.limits || typeof value.limits !== "object" || Array.isArray(value.limits)) {
     throw new Error(`${modelId} required limits are invalid`);
   }
-  // The buffer limits are the library's derived binding (`libraryBindingBytes`), never declared.
+  // The buffer limits are the model's derived weight binding, never declared.
   for (const name of ["maxBufferSize", "maxStorageBufferBindingSize"]) {
     if (Object.hasOwn(value.limits, name)) {
-      throw new Error(`${modelId} ${name} is derived from its library and cannot be declared`);
+      throw new Error(`${modelId} ${name} is derived from its weights and cannot be declared`);
     }
   }
-  // Every hook ABI v5 library, units or residual, exports exact-readout-v2's top-k kernels.
-  structuredHookProfileId(structuredHookProfile);
-  for (const [name, minimum] of Object.entries(
-    EXACT_READOUT_REQUIRED_WEBGPU_LIMITS,
-  )) {
-    if (
-      !Object.hasOwn(value.limits, name) ||
-      !Number.isSafeInteger(value.limits[name]) ||
-      value.limits[name] < minimum
-    ) {
-      throw new Error(
-        `${modelId} ${name} must explicitly declare at least ${minimum} ` +
-          `for ${structuredHookProfile} exact GPU readout`,
-      );
+  for (const [name, minimum] of Object.entries(value.limits)) {
+    if (!Number.isSafeInteger(minimum) || minimum < 0) {
+      throw new Error(`${modelId} ${name} must be a non-negative integer`);
     }
   }
   return { features: [...value.features], limits: { ...value.limits } };
-}
-
-
-function largestWeight(runtime, cache, modelId) {
-  try {
-    return runtime.largestWeightTensorBytes(cache);
-  } catch (error) {
-    throw new Error(`${modelId}: ${error.message}`, { cause: error });
-  }
 }
 
 async function validateDocument(document) {
@@ -519,19 +423,6 @@ async function main() {
       ...variant.packs.flatMap((pack) => pack.files),
     ])).length,
   }));
-}
-
-function digestCanonical(value) {
-  return createHash("sha256").update(canonicalJson(value)).digest("hex");
-}
-
-function canonicalJson(value) {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  return `{${Object.entries(value)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`)
-    .join(",")}}`;
 }
 
 function exactKeys(value, expected, label) {

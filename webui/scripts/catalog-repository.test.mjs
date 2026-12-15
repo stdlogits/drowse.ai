@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import {
-  FIXTURE_ABI,
+  FIXTURE_ENGINE,
   FIXTURE_SIGNATURE,
   catalogBytes,
   catalogRuntimeLockModels,
@@ -815,7 +815,7 @@ function config() {
     catalogUrl: "https://catalog.example/catalog.json",
     signatureUrl: "https://catalog.example/catalog.sig.json",
     minimumAcceptedSequence: 1,
-    expectedRuntimeAbi: FIXTURE_ABI,
+    expectedEngine: FIXTURE_ENGINE,
     runtimeLockModels: catalogRuntimeLockModels(),
     publicKeys: new Map([
       ["fixture-key", new Uint8Array(32)],

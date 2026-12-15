@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
-import { fixtureLibraryContract } from "./catalog-fixture.mjs";
+import { FIXTURE_ENGINE, fixtureModelContract, weightsSha256 } from "./catalog-fixture.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const server = await createServer({
@@ -36,33 +37,43 @@ function clone(value) {
 const REVISION = "a".repeat(40);
 const FILE_SHA = "3".repeat(64);
 const CORE_SHA = "4".repeat(64);
-const ABI = "drowse-web-test-v1";
+const ENGINE = FIXTURE_ENGINE;
+// The lock's engine, as browserRuntimeVersion() names it.
+const runtimeLockEngine = JSON.parse(readFileSync(new URL("../../browser-runtime/runtime-lock.json", import.meta.url), "utf8")).engine;
+const RUNTIME_VERSION = `melatonin ${runtimeLockEngine.melatoninVersion} · drowse-core ${runtimeLockEngine.drowseCoreVersion}`;
+
+const FIXTURE_FILES = [
+  { path: "params_shard_0.bin", role: "weight", sha256: FILE_SHA },
+  { path: "mlc-chat-config.json", role: "configuration", sha256: "a".repeat(64) },
+  { path: "tensor-cache.json", role: "weight_manifest", sha256: "5".repeat(64) },
+];
 
 function catalogDocument(overrides = {}) {
-  const runtimeIdentity = {
+  const model = {
     sourceModel: "HuggingFaceTB/SmolLM2-360M-Instruct",
     sourceRevision: REVISION,
-    convertedManifestSha256: "5".repeat(64),
-    quantization: "q4f16_1",
+    weightFormat: "mlc-q4f32_1",
+    weightsSha256: weightsSha256(FIXTURE_FILES),
     tokenizerSha256: "6".repeat(64),
-    chatTemplateSha256: "7".repeat(64),
-    modelLibrarySha256: "8".repeat(64),
-    runtimeAbi: ABI,
-    hookAbi: "post-block-v1",
+    tokenizerConfigSha256: "7".repeat(64),
+    chatTemplateSha256: null,
+    wireFormat: "melatonin-hook-program-v1",
     hiddenSize: 960,
     layerMap: [0, 1],
   };
+  const runtimeIdentity = { model, engine: { ...ENGINE } };
   const runtimeSha = digestCanonical(runtimeIdentity);
+  const modelSha = digestCanonical(model);
   const bindingSha = digestCanonical({
     contextTokens: 2048,
-    runtimeIdentitySha256: runtimeSha,
+    modelIdentitySha256: modelSha,
   });
   const document = {
     schemaVersion: 1,
     sequence: 7,
     issuedAt: "2026-01-01T00:00:00.000Z",
     expiresAt: "2027-01-01T00:00:00.000Z",
-    runtimeAbi: ABI,
+    engine: { ...ENGINE },
     models: [
       {
         id: "smollm2-360m",
@@ -73,9 +84,8 @@ function catalogDocument(overrides = {}) {
         languages: ["en"],
         variants: [
           {
-            id: "smollm2-360m-q4f16",
+            id: "smollm2-360m-q4f32",
             tier: "fastest",
-            structuredHookProfile: "standard-v5",
             thinkingProfile: null,
             contextProfiles: [
               {
@@ -88,24 +98,23 @@ function catalogDocument(overrides = {}) {
                 measuredDevices: 2,
               },
             ],
-            downloadBytes: 1_200,
+            downloadBytes: 1_100,
             requiredCorePackBytes: 250,
             requirements: {
-              features: ["shader-f16"],
+              features: [],
               limits: {
               maxBufferSize: 737_280,
               maxStorageBufferBindingSize: 737_280,
-              maxStorageBuffersPerShaderStage: 10,
-              maxComputeWorkgroupStorageSize: 32_768,
               maxComputeWorkgroupSizeX: 256,
               maxComputeInvocationsPerWorkgroup: 256,
               },
             },
             runtimeIdentity,
             runtimeIdentitySha256: runtimeSha,
+            modelIdentitySha256: modelSha,
             files: [
               {
-                path: "weights/params_shard_0.bin",
+                path: "params_shard_0.bin",
                 role: "weight",
                 url: `https://huggingface.co/a9lim/drowse-web-smollm2/resolve/${REVISION}/params_shard_0.bin`,
                 revision: REVISION,
@@ -113,7 +122,7 @@ function catalogDocument(overrides = {}) {
                 sha256: FILE_SHA,
               },
               {
-                path: "tokenizer/tokenizer.json",
+                path: "tokenizer.json",
                 role: "tokenizer",
                 url: `https://huggingface.co/a9lim/drowse-web-smollm2/resolve/${REVISION}/tokenizer.json`,
                 revision: REVISION,
@@ -121,7 +130,7 @@ function catalogDocument(overrides = {}) {
                 sha256: "6".repeat(64),
               },
               {
-                path: "config/mlc-chat-config.json",
+                path: "mlc-chat-config.json",
                 role: "configuration",
                 url: `https://huggingface.co/a9lim/drowse-web-smollm2/resolve/${REVISION}/mlc-chat-config.json`,
                 revision: REVISION,
@@ -129,28 +138,20 @@ function catalogDocument(overrides = {}) {
                 sha256: "a".repeat(64),
               },
               {
-                path: "config/ndarray-cache.json",
-                role: "converted_manifest",
-                url: `https://huggingface.co/a9lim/drowse-web-smollm2/resolve/${REVISION}/ndarray-cache.json`,
+                path: "tensor-cache.json",
+                role: "weight_manifest",
+                url: `https://huggingface.co/a9lim/drowse-web-smollm2/resolve/${REVISION}/tensor-cache.json`,
                 revision: REVISION,
                 bytes: 100,
                 sha256: "5".repeat(64),
               },
               {
-                path: "tokenizer/chat-template.json",
-                role: "chat_template",
-                url: `https://huggingface.co/a9lim/drowse-web-smollm2/resolve/${REVISION}/chat-template.json`,
+                path: "tokenizer_config.json",
+                role: "tokenizer_config",
+                url: `https://huggingface.co/a9lim/drowse-web-smollm2/resolve/${REVISION}/tokenizer_config.json`,
                 revision: REVISION,
                 bytes: 100,
                 sha256: "7".repeat(64),
-              },
-              {
-                path: "lib/model.wasm",
-                role: "model_library",
-                url: `https://huggingface.co/a9lim/drowse-web-smollm2/resolve/${REVISION}/model.wasm`,
-                revision: REVISION,
-                bytes: 100,
-                sha256: "8".repeat(64),
               },
             ],
             packs: [
@@ -163,7 +164,7 @@ function catalogDocument(overrides = {}) {
                 sourceRevision: REVISION,
                 bytes: 250,
                 required: true,
-                runtimeIdentitySha256: runtimeSha,
+                modelIdentitySha256: modelSha,
                 compatibleContextBindingSha256: [bindingSha],
                 files: [
                   {
@@ -185,7 +186,7 @@ function catalogDocument(overrides = {}) {
                 sourceRevision: REVISION,
                 bytes: 64,
                 required: false,
-                runtimeIdentitySha256: runtimeSha,
+                modelIdentitySha256: modelSha,
                 compatibleContextBindingSha256: [bindingSha],
                 files: [{
                   path: "packs/jlens.safetensors",
@@ -217,12 +218,11 @@ function runtimeLockModelsFor(document) {
     assert.ok(resolveIndex > 1);
     return {
       runtimeIdentity: structuredClone(variant.runtimeIdentity),
-      structuredHookProfile: variant.structuredHookProfile,
       thinkingProfile: structuredClone(variant.thinkingProfile),
       convertedRepository: path.slice(0, resolveIndex).join("/"),
       convertedRevision: variant.files[0].revision,
       contextProfiles: variant.contextProfiles.map((profile) => profile.contextTokens),
-      ...fixtureLibraryContract(variant),
+      ...fixtureModelContract(variant),
     };
   }));
 }
@@ -275,7 +275,7 @@ function capabilities(overrides = {}) {
       calibrationScore: 10,
     },
     deviceSignature: "fixture-device",
-    runtimeVersion: ABI,
+    runtimeVersion: RUNTIME_VERSION,
     issues: [],
     operations: {
       download: { available: true, reasons: [] },
@@ -730,8 +730,8 @@ try {
     let activeFetches = 0;
     let peakFetches = 0;
     let manifest = { assets: [
-      "/assets/browser.worker-abc.js", "/assets/drowse-web-llm-def.js", "/assets/App-ghi.css",
-      "/assets/fitting.worker-jkl.js", "/assets/drowse_core_wasm_bg-mno.wasm",
+      "/assets/browser.worker-abc.js", "/assets/drowse-melatonin-def.js", "/assets/App-ghi.css",
+      "/assets/fitting.worker-jkl.js", "/assets/drowse_core_wasm_bg-mno.wasm", "/assets/melatonin_wasm_bg-pqr.wasm",
     ] };
     let missing = false;
     let wrongMime = false;
@@ -769,6 +769,7 @@ try {
       for (const path of [
         "https://outside.test/assets/App-abc.js", "/assets/App-%2fsecret.js", "/assets/App-abc.js?other=1",
         "/models/weights.bin", "/assets/App-abc.wasm", "/assets/drowse_core_wasm_bg-abc.js",
+        "/assets/drowse-web-llm-abc.js",
       ]) {
         manifest = { assets: [path] };
         await assert.rejects(cacheOfflineRuntimeAssets(), { code: "APP_MODULE_UNAVAILABLE" });
@@ -1109,7 +1110,7 @@ try {
       sourceRevision: REVISION,
       bytes: 64,
       required: false,
-      runtimeIdentitySha256: variant.runtimeIdentitySha256,
+      modelIdentitySha256: variant.modelIdentitySha256,
       compatibleContextBindingSha256: [bindingSha256],
       files: [{
         path: `packs/${id}.safetensors`,
@@ -1175,7 +1176,7 @@ try {
     const disjointVariant = disjoint.models[0].variants[0];
     const secondBinding = digestCanonical({
       contextTokens: 4096,
-      runtimeIdentitySha256: disjointVariant.runtimeIdentitySha256,
+      modelIdentitySha256: disjointVariant.modelIdentitySha256,
     });
     disjointVariant.contextProfiles.push({
       ...structuredClone(disjointVariant.contextProfiles[0]),
@@ -1226,14 +1227,14 @@ try {
     assert.ok(setupPacks > 0, "the default J-lens and SAE count toward the first download");
     assert.equal(
       eligible.requiredStorageBytes,
-      Math.ceil(1_200 + 250 + setupPacks + 256 * 1024 * 1024),
+      Math.ceil(1_100 + 250 + setupPacks + 256 * 1024 * 1024),
     );
     assert.equal(
       recommendation.assessModelVariant(model, variant, {
         ...base,
         installedPackIds: variant.packs.map((pack) => pack.id),
       }).requiredStorageBytes,
-      Math.ceil(1_200 + 250 + 256 * 1024 * 1024),
+      Math.ceil(1_100 + 250 + 256 * 1024 * 1024),
       "packs already on the device are not counted again",
     );
     assert.equal(recommendation.storageShortfallBytes(1_000, null), 0);
@@ -1265,7 +1266,7 @@ try {
           ...compatibleWebGpu,
           limits: {
             ...compatibleWebGpu.limits,
-            maxStorageBuffersPerShaderStage: 7,
+            maxStorageBufferBindingSize: 65_536,
           },
         },
       }),
@@ -1275,7 +1276,7 @@ try {
       insufficientBindings.hardFailures.some(
         (issue) =>
           issue.code === "WEBGPU_LIMIT_TOO_LOW" &&
-          issue.message.includes("maxStorageBuffersPerShaderStage"),
+          issue.message.includes("maxStorageBufferBindingSize"),
       ),
     );
 
@@ -1378,7 +1379,7 @@ try {
     gatedCapabilities.operations.generation = {
       available: false,
       reasons: [{
-        code: "CUSTOM_MLC_BACKEND_UNAVAILABLE",
+        code: "BROWSER_BACKEND_UNAVAILABLE",
         message: "The custom runtime has not passed feasibility",
         severity: "hard",
       }],
@@ -1390,7 +1391,7 @@ try {
     assert.equal(gated.eligible, false);
     assert.ok(
       gated.hardFailures.some(
-        (failure) => failure.code === "CUSTOM_MLC_BACKEND_UNAVAILABLE",
+        (failure) => failure.code === "BROWSER_BACKEND_UNAVAILABLE",
       ),
     );
   });
@@ -1402,7 +1403,7 @@ try {
     const profile = variant.contextProfiles[0];
     profile.contextTokens = 1024;
     profile.bindingSha256 = digestCanonical({
-      contextTokens: 1024, runtimeIdentitySha256: variant.runtimeIdentitySha256,
+      contextTokens: 1024, modelIdentitySha256: variant.modelIdentitySha256,
     });
     variant.packs[0].compatibleContextBindingSha256 = [profile.bindingSha256];
     const options = { capabilities: capabilities(), contextTokens: 2048,
@@ -1434,8 +1435,9 @@ try {
       model.variants[0].tier = tier;
       model.variants[0].packs[0].id = `core-${tier}`;
       model.variants[0].runtimeIdentitySha256 = `${index + 5}`.repeat(64);
-      model.variants[0].packs[0].runtimeIdentitySha256 =
-        model.variants[0].runtimeIdentitySha256;
+      model.variants[0].modelIdentitySha256 = `${index + 5}`.repeat(64);
+      model.variants[0].packs[0].modelIdentitySha256 =
+        model.variants[0].modelIdentitySha256;
       return model;
     });
     const ranked = recommendation.rankCatalogModels(models, {
@@ -2905,7 +2907,7 @@ try {
         exactBytes: signed.exactBytes,
         signature: signed.signature,
       },
-      expectedRuntimeAbi: ABI,
+      expectedEngine: ENGINE,
       runtimeLockModels: runtimeLockModelsFor(catalogDocument()),
     };
     const verified = await catalog.verifyCatalog(
@@ -2936,34 +2938,36 @@ try {
     );
     assert.equal(verifiedAlternateOwner.document.models[0].variants[0].files[0].url.includes("/stdlogits/"), true);
 
-    // A v5 variant's lock entry records what its library attests: a standard-v5 one its block
-    // spec (the load request's), a residual one its unit refusal, both their prefill chunk;
-    // without the spec or refusal the catalog fails.
+    // The lock entry's contract beyond the identity (the load request's prefill chunk and legacy
+    // MLC identity); nothing locked, nothing to load with.
     const lockedVariant = verified.document.models[0].variants[0];
-    assert.equal(lockedVariant.structuredHookProfile, "standard-v5");
     assert.deepEqual(
-      catalog.lockedLibraryContract(policy.runtimeLockModels, lockedVariant),
-      fixtureLibraryContract(lockedVariant),
+      catalog.lockedModelContract(policy.runtimeLockModels, lockedVariant),
+      fixtureModelContract(lockedVariant),
     );
     assert.deepEqual(
-      catalog.lockedLibraryContract([], lockedVariant),
-      { blockSpec: null, unitRefusal: null, prefillChunkSize: null },
+      catalog.lockedModelContract([], lockedVariant),
+      { prefillChunkSize: null, legacyRuntimeIdentitySha256: null },
     );
-    // The variant's declared binding must cover its units machinery at the lock's largest context:
-    // eight 256-wide KV heads make pattern_keys (16 × 8 × 2048 × 256 floats, 256 MiB) outgrow it.
+    // Another engine build refuses the catalog whole; an engine-matched lock with other weights
+    // leaves the variant unlocked.
     await rejectsCode(
       () => catalog.verifyCatalog(signed.exactBytes, signed.signature, verifier, {
         ...policy,
-        runtimeLockModels: policy.runtimeLockModels.map((model) => model.blockSpec === null ? model : ({
-          ...model, blockSpec: { ...model.blockSpec, nHeads: 8, nKvHeads: 8, headDim: 256 },
-        })),
+        expectedEngine: { ...ENGINE, melatoninVersion: "0.4.2" },
       }),
-      "CATALOG_SCHEMA_INVALID",
+      "CATALOG_RUNTIME_MISMATCH",
     );
     await rejectsCode(
       () => catalog.verifyCatalog(signed.exactBytes, signed.signature, verifier, {
         ...policy,
-        runtimeLockModels: policy.runtimeLockModels.map((model) => ({ ...model, blockSpec: null })),
+        runtimeLockModels: policy.runtimeLockModels.map((model) => ({
+          ...model,
+          runtimeIdentity: {
+            ...model.runtimeIdentity,
+            model: { ...model.runtimeIdentity.model, weightsSha256: "0".repeat(64) },
+          },
+        })),
       }),
       "CATALOG_RUNTIME_IDENTITY_UNLOCKED",
     );
@@ -3018,7 +3022,7 @@ try {
       }],
     });
     const secondVariant = structuredClone(firstVariant);
-    secondVariant.id = "smollm2-360m-q4f16-alt";
+    secondVariant.id = "smollm2-360m-q4f32-alt";
     secondVariant.packs[0].id = "smollm2-core-alt";
     duplicatePackIds.models[0].variants.push(secondVariant);
     const signedDuplicatePackIds = await signedCatalog(duplicatePackIds, signed.pair);
@@ -3081,100 +3085,33 @@ try {
       "CATALOG_SCHEMA_INVALID",
     );
 
-    // Any other profile names a library this runtime cannot load.
-    const preBlockSitesProfile = catalogDocument();
-    preBlockSitesProfile.models[0].variants[0].structuredHookProfile = "unknown-profile";
-    const signedPreBlockSitesProfile = await signedCatalog(preBlockSitesProfile, signed.pair);
-    await rejectsCode(
-      () => catalog.verifyCatalog(
-        signedPreBlockSitesProfile.exactBytes,
-        signedPreBlockSitesProfile.signature,
-        verifier,
-        policy,
-      ),
-      "CATALOG_SCHEMA_INVALID",
-    );
-
-    const unknownStructuredProfile = catalogDocument();
-    unknownStructuredProfile.models[0].variants[0].structuredHookProfile = "adapter-derived";
-    const signedUnknownStructuredProfile = await signedCatalog(
-      unknownStructuredProfile,
-      signed.pair,
-    );
-    await rejectsCode(
-      () => catalog.verifyCatalog(
-        signedUnknownStructuredProfile.exactBytes,
-        signedUnknownStructuredProfile.signature,
-        verifier,
-        policy,
-      ),
-      "CATALOG_SCHEMA_INVALID",
-    );
-
-    const exactReadout = catalogDocument();
-    const exactReadoutVariant = exactReadout.models[0].variants[0];
-    exactReadoutVariant.structuredHookProfile = "standard-v5-residual";
-    Object.assign(exactReadoutVariant.requirements.limits, {
-      maxBufferSize: 134_217_728,
-      maxStorageBufferBindingSize: 134_217_728,
-      maxComputeWorkgroupSizeX: 256,
-      maxComputeInvocationsPerWorkgroup: 256,
-    });
-    const signedExactReadout = await signedCatalog(exactReadout, signed.pair);
-    const exactReadoutPolicy = {
-      ...policy,
-      lastAcceptedSequence: null,
-      lastAcceptedIdentity: null,
-      runtimeLockModels: runtimeLockModelsFor(exactReadout),
+    // The variant's files are its weight format's layout, and its identity digests them.
+    const rejectsVariant = async (mutate, code = "CATALOG_SCHEMA_INVALID") => {
+      const document = catalogDocument();
+      mutate(document.models[0].variants[0]);
+      const signedDocument = await signedCatalog(document, signed.pair);
+      await rejectsCode(
+        () => catalog.verifyCatalog(signedDocument.exactBytes, signedDocument.signature, verifier, policy),
+        code,
+      );
     };
-    const verifiedExactReadout = await catalog.verifyCatalog(
-      signedExactReadout.exactBytes,
-      signedExactReadout.signature,
-      verifier,
-      exactReadoutPolicy,
-    );
-    assert.equal(
-      verifiedExactReadout.document.models[0].variants[0].requirements.limits
-        .maxComputeWorkgroupSizeX,
-      256,
-    );
-
-    for (const name of [
-      "maxComputeWorkgroupSizeX",
-      "maxComputeInvocationsPerWorkgroup",
-    ]) {
-      const missingExactReadoutLimit = structuredClone(exactReadout);
-      delete missingExactReadoutLimit.models[0].variants[0].requirements.limits[name];
-      const signedMissingExactReadoutLimit = await signedCatalog(
-        missingExactReadoutLimit,
-        signed.pair,
-      );
-      await rejectsCode(
-        () => catalog.verifyCatalog(
-          signedMissingExactReadoutLimit.exactBytes,
-          signedMissingExactReadoutLimit.signature,
-          verifier,
-          exactReadoutPolicy,
-        ),
-        "CATALOG_SCHEMA_INVALID",
-      );
-
-      const lowExactReadoutLimit = structuredClone(exactReadout);
-      lowExactReadoutLimit.models[0].variants[0].requirements.limits[name] = 255;
-      const signedLowExactReadoutLimit = await signedCatalog(
-        lowExactReadoutLimit,
-        signed.pair,
-      );
-      await rejectsCode(
-        () => catalog.verifyCatalog(
-          signedLowExactReadoutLimit.exactBytes,
-          signedLowExactReadoutLimit.signature,
-          verifier,
-          exactReadoutPolicy,
-        ),
-        "CATALOG_SCHEMA_INVALID",
-      );
-    }
+    await rejectsVariant((variant) => {
+      variant.files.find((file) => file.role === "weight").path = "weights/params_shard_0.bin";
+    });
+    await rejectsVariant((variant) => {
+      variant.files = variant.files.filter((file) => file.role !== "tokenizer_config");
+      variant.downloadBytes -= 100;
+    });
+    await rejectsVariant((variant) => {
+      variant.files.push({ ...variant.files[1], path: "chat_template.jinja", role: "chat_template" });
+      variant.downloadBytes += 100;
+    });
+    await rejectsVariant((variant) => {
+      variant.files.find((file) => file.role === "weight").sha256 = "b".repeat(64);
+    });
+    await rejectsVariant((variant) => { variant.modelIdentitySha256 = "c".repeat(64); });
+    await rejectsVariant((variant) => { variant.structuredHookProfile = "standard-v5"; });
+    await rejectsVariant((variant) => { variant.runtimeIdentity.engine.melatoninVersion = "0.4.2"; });
 
     const malformedThinkingProfile = catalogDocument();
     malformedThinkingProfile.models[0].variants[0].thinkingProfile = {
@@ -3220,42 +3157,8 @@ try {
       "CATALOG_RUNTIME_IDENTITY_UNLOCKED",
     );
 
-    const insufficientStructuredLimit = catalogDocument();
-    insufficientStructuredLimit.models[0].variants[0].requirements.limits
-      .maxComputeWorkgroupStorageSize = 16_384;
-    const signedInsufficientStructuredLimit = await signedCatalog(
-      insufficientStructuredLimit,
-      signed.pair,
-    );
-    await rejectsCode(
-      () => catalog.verifyCatalog(
-        signedInsufficientStructuredLimit.exactBytes,
-        signedInsufficientStructuredLimit.signature,
-        verifier,
-        policy,
-      ),
-      "CATALOG_SCHEMA_INVALID",
-    );
-
-    const insufficientStructuredBindings = catalogDocument();
-    insufficientStructuredBindings.models[0].variants[0].requirements.limits
-      .maxStorageBuffersPerShaderStage = 7;
-    const signedInsufficientStructuredBindings = await signedCatalog(
-      insufficientStructuredBindings,
-      signed.pair,
-    );
-    await rejectsCode(
-      () => catalog.verifyCatalog(
-        signedInsufficientStructuredBindings.exactBytes,
-        signedInsufficientStructuredBindings.signature,
-        verifier,
-        policy,
-      ),
-      "CATALOG_SCHEMA_INVALID",
-    );
-
     const identityMismatch = catalogDocument();
-    identityMismatch.models[0].variants[0].runtimeIdentity.hiddenSize += 1;
+    identityMismatch.models[0].variants[0].runtimeIdentity.model.hiddenSize += 1;
     const signedIdentityMismatch = await signedCatalog(identityMismatch, signed.pair);
     await rejectsCode(
       () => catalog.verifyCatalog(
@@ -3385,7 +3288,7 @@ try {
           online: true,
           minimumSequence: 7,
           lastAcceptedSequence: null,
-          expectedRuntimeAbi: ABI,
+          expectedEngine: ENGINE,
           runtimeLockModels: runtimeLockModelsFor(catalogDocument()),
         },
       ),
@@ -3401,7 +3304,7 @@ try {
       online: true,
       minimumSequence: 1,
       lastAcceptedSequence: null,
-      expectedRuntimeAbi: ABI,
+      expectedEngine: ENGINE,
       runtimeLockModels: runtimeLockModelsFor(catalogDocument()),
     };
     await rejectsCode(
