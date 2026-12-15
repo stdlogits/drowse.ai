@@ -17,8 +17,6 @@ webui/dist-local/
 # Browser-runtime compiler scratch directories are local feasibility outputs.
 browser-runtime/.v3-compile.*/
 browser-runtime/.local-build/
-browser-runtime/vendor/*.tgz
-!browser-runtime/vendor/drowse-web-llm-0.2.84-drowse.50.tgz
 
 # Virtual environments
 .venv/
