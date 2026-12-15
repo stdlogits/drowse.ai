@@ -148,7 +148,7 @@ for (const url of precacheUrls) {
 const precacheFile = url => url === "app" ? "app-shell.html" : url;
 assert.ok(precacheUrls.includes("app") && !precacheUrls.includes("app-shell.html"), "the app shell must be precached as /app");
 const precacheBytes = (await Promise.all(precacheUrls.map(url => stat(resolve(root, precacheFile(url)))))).reduce((sum, file) => sum + file.size, 0);
-// drowse-core's wasm (about 1 MB since it carries the fit surface) loads on demand with the app
+// drowse-core's wasm (about 900 KB with the grammar and fit surface) loads on demand with the app
 // and its workers, and offline setup caches it with them, so the precache stays the landing's.
 assert.ok(precacheBytes < 2.2 * 1024 * 1024, `service worker precache grew to ${precacheBytes} bytes`);
 assert.doesNotMatch(serviceWorker, /url:"assets\/[^"]+",revision:"/, "content-hashed assets must not carry a revision");

@@ -351,7 +351,7 @@ export default defineConfig({
           "assets/App-*.js",
           "assets/browser.worker-*.js",
           "assets/fitting.worker-*.js",
-          // drowse-core (about 1 MB with the fit surface) loads with the app and its workers.
+          // drowse-core (about 900 KB with the grammar and fit surface) loads with the app and its workers.
           "assets/drowse_core_wasm_bg-*.wasm",
           // Runtime registries are shared with the app shell and must remain available offline.
           "assets/drowse-web-llm-*.js",
