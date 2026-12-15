@@ -8,6 +8,7 @@ import {
   type BrowserFittedPackInput,
 } from "../src/hosted/artifacts/fittedAuthoring";
 import { BrowserActivationSpool } from "../src/hosted/fitting/activationSpool";
+import { decodeFp32Safetensors } from "../src/hosted/artifacts/safetensors";
 import {
   BrowserFittingCoordinator,
   FIT_POLICY_VERSION,
@@ -42,6 +43,9 @@ interface BuildRequest {
   rows: CaptureRow[];
   /** The builder serves `build_hosted_packs.py`'s neutral rows at `/neutral-rows`. */
   nativeNeutralRows: boolean;
+  /** A published core pack's whitener, kept as it is: the builder serves its tensors at
+   *  `/published-whitener`, and its ridge per layer comes here. */
+  publishedWhitener: { ridgePerLayer: Record<string, number> } | null;
   artifactProducer: {
     drowseVersion: string;
     producerVersion: string;
@@ -84,7 +88,18 @@ self.onmessage = async (event: MessageEvent<BuildRequest>) => {
     // differ only in the context binding their sidecars and archives carry.
     runtime = await loadBuilderRuntime(request.model, Math.max(...request.contexts));
     let fitted: FittedNeutralWhitener;
-    if (request.nativeNeutralRows) {
+    if (request.publishedWhitener !== null) {
+      // The whitener a published core pack ships (fitted from the native neutral rows, which are
+      // not published), as the app reads it: its f32 tensors and ridge per layer.
+      const response = await fetch("/published-whitener", { cache: "no-store" });
+      if (!response.ok) throw new Error("the published whitener could not be fetched");
+      fitted = publishedNeutralWhitener(
+        new Uint8Array(await response.arrayBuffer()),
+        request.publishedWhitener.ridgePerLayer,
+        layerMap,
+        columns,
+      );
+    } else if (request.nativeNeutralRows) {
       // The whitener's rows: the native neutral pass's (the units pack's write norms are measured
       // with drowse's whitener over the same rows).
       const response = await fetch("/neutral-rows", { cache: "no-store" });
@@ -132,6 +147,33 @@ self.onmessage = async (event: MessageEvent<BuildRequest>) => {
 // Chromium drops a message posted to a module worker before its module graph has evaluated
 // (melatonin's and drowse-core's wasm modules make the graph async), so the page waits for this.
 self.postMessage({ type: "ready" });
+
+function publishedNeutralWhitener(
+  tensorBytes: Uint8Array,
+  ridgePerLayer: Record<string, number>,
+  layerMap: readonly number[],
+  columns: number,
+): FittedNeutralWhitener {
+  const reader = decodeFp32Safetensors(tensorBytes, "neutral-whitener.safetensors");
+  const whiteners = new Map<number, SerializedMahalanobisWhitener>();
+  for (const layer of layerMap) {
+    const rank = reader.description.shapes.get(`layer_${layer}.basis`)?.[0];
+    const ridge = ridgePerLayer[String(layer)];
+    if (rank === undefined || typeof ridge !== "number") {
+      throw new Error(`the published whitener has no layer ${layer}`);
+    }
+    whiteners.set(layer, {
+      columns,
+      rank,
+      ridge,
+      mean: Float64Array.from(reader.tensor(`layer_${layer}.mean`, [columns]).data),
+      basis: Float64Array.from(reader.tensor(`layer_${layer}.basis`, [rank, columns]).data),
+      eigenvalues: Float64Array.from(reader.tensor(`layer_${layer}.eigenvalues`, [rank]).data),
+      inverseScales: Float64Array.from(reader.tensor(`layer_${layer}.inverse_scales`, [rank]).data),
+    });
+  }
+  return { tensorBytes, ridgePerLayer, whiteners };
+}
 
 interface FittedConcept {
   manifold: BuildRequest["manifolds"][number];

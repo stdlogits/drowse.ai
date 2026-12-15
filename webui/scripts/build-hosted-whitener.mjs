@@ -32,13 +32,17 @@ const options = parseArguments(process.argv.slice(2));
 if (options.help) {
   process.stdout.write(
     "Usage: npm run build:hosted:whitener -- MODEL_ID MODEL_DIR OUTPUT_DIR\n" +
-    "       --manifold-source DIR [--manifold-source DIR]... [--neutral-statistics DIR | --browser-neutral-rows]\n" +
+    "       --manifold-source DIR [--manifold-source DIR]...\n" +
+    "       [--neutral-statistics DIR | --published-core DIR | --browser-neutral-rows]\n" +
     "       [--browser-channel chromium] [--timeout-ms 1800000] [--runtime-lock PATH] [--manual-browser]\n" +
     "  MODEL_DIR          the converted model's files (a publish directory or a snapshot of the published\n" +
     "                     repository), checked against the runtime lock and loaded on melatonin\n" +
     "  --manifold-source  one core concept source each (browser-runtime/release-inputs/core-manifolds/*)\n" +
     "  --neutral-statistics  the core/ directory build_hosted_packs.py wrote for this model (required for\n" +
     "                        Gemma 3 and Qwen 3; the whitener is fitted from its native neutral rows)\n" +
+    "  --published-core  a published core pack of this model (a snapshot of its files): its native\n" +
+    "                        whitener and neutral statistics are kept byte for byte and rebound to the\n" +
+    "                        model identity, and only the manifolds are captured and fitted here\n" +
     "  --browser-neutral-rows  fit a natively fitted model's whitener from rows captured on melatonin instead:\n" +
     "                        an engine comparison, not a releasable core pack (it has no neutral statistics)\n",
   );
@@ -108,15 +112,24 @@ if (new Set(manifolds.map((manifold) => `${manifold.namespace}/${manifold.name}`
 if (options.browserNeutralRows && !nativeFitModel(lock)) {
   throw new Error(`${options.modelId} has no native neutral pass: its rows are always captured in the browser`);
 }
-if (nativeFitModel(lock) && !options.browserNeutralRows && options.neutralStatistics === null) {
-  throw new Error(`${options.modelId} is fitted natively: --neutral-statistics (build_hosted_packs.py core/) is required`);
+if (
+  nativeFitModel(lock) && !options.browserNeutralRows &&
+  options.neutralStatistics === null && options.publishedCore === null
+) {
+  throw new Error(
+    `${options.modelId} is fitted natively: --neutral-statistics (build_hosted_packs.py core/) ` +
+    "or --published-core (its published core pack) is required",
+  );
 }
-if (!nativeFitModel(lock) && options.neutralStatistics !== null) {
-  throw new Error(`${options.modelId} has no native neutral pass: --neutral-statistics does not apply`);
+if (!nativeFitModel(lock) && (options.neutralStatistics !== null || options.publishedCore !== null)) {
+  throw new Error(`${options.modelId} has no native neutral pass: --neutral-statistics and --published-core do not apply`);
 }
-const neutralStatistics = options.neutralStatistics === null
+const publishedCore = options.publishedCore === null
   ? null
-  : await readNeutralStatistics(resolve(options.neutralStatistics));
+  : await readPublishedCore(resolve(options.publishedCore), lock);
+const neutralStatistics = options.neutralStatistics !== null
+  ? await readNeutralStatistics(resolve(options.neutralStatistics))
+  : publishedCore?.statistics ?? null;
 const captureRequest = {
   type: "run",
   model: builder.model,
@@ -125,7 +138,8 @@ const captureRequest = {
   contexts: lock.contextProfiles,
   baselinePrompts,
   rows,
-  nativeNeutralRows: neutralStatistics !== null,
+  nativeNeutralRows: options.neutralStatistics !== null,
+  publishedWhitener: publishedCore === null ? null : { ridgePerLayer: publishedCore.whitener.ridgePerLayer },
   manifolds,
   artifactProducer,
 };
@@ -147,7 +161,7 @@ const vite = await createViteServer({
 });
 // The whitener the native rows give, refitted here with the same kernel: the browser's must be
 // it, tensors and ridge, in every context.
-const nativeRefit = neutralStatistics === null
+const nativeRefit = options.neutralStatistics === null
   ? null
   : await fitNativeNeutralWhitener(vite, neutralStatistics.rowsBytes, lock);
 const server = createHttpServer(async (request, response) => {
@@ -158,8 +172,11 @@ const server = createHttpServer(async (request, response) => {
     if (request.method === "GET" && url.pathname === "/") {
       return send(response, pageHtml(), "text/html; charset=utf-8");
     }
-    if (request.method === "GET" && url.pathname === "/neutral-rows" && neutralStatistics !== null) {
+    if (request.method === "GET" && url.pathname === "/neutral-rows" && options.neutralStatistics !== null) {
       return send(response, neutralStatistics.rowsBytes, "application/octet-stream");
+    }
+    if (request.method === "GET" && url.pathname === "/published-whitener" && publishedCore !== null) {
+      return send(response, publishedCore.whitener.tensorBytes, "application/octet-stream");
     }
     if (options.manualBrowser && request.method === "GET" && url.pathname === "/request") {
       return send(response, JSON.stringify(captureRequest), "application/json");
@@ -332,6 +349,10 @@ try {
       sha256(tensorBytes) !== sha256(nativeRefit.tensorBytes) ||
       JSON.stringify(context.ridgePerLayer) !== JSON.stringify(nativeRefit.ridgePerLayer)
     )) throw new Error(`the ${contextTokens}-token whitener is not the one the native neutral rows give`);
+    if (publishedCore !== null && (
+      sha256(tensorBytes) !== sha256(publishedCore.whitener.tensorBytes) ||
+      JSON.stringify(context.ridgePerLayer) !== JSON.stringify(publishedCore.whitener.ridgePerLayer)
+    )) throw new Error(`the ${contextTokens}-token whitener is not the published one`);
     const directory = resolve(stage, String(contextTokens));
     await mkdir(directory, { recursive: true });
     await writeFile(resolve(directory, "neutral-whitener.safetensors"), tensorBytes);
@@ -351,13 +372,19 @@ try {
     }
   }
   if (neutralStatistics !== null) {
-    if (neutralStatistics.record.runtime_identity_sha256 !== result.modelIdentitySha256) {
+    if (
+      options.neutralStatistics !== null &&
+      neutralStatistics.record.runtime_identity_sha256 !== result.modelIdentitySha256
+    ) {
       throw new Error("the neutral statistics were built for another model identity");
     }
     // The shipped record names the whitener the rows gave in each context, which the units
     // pack's binding reaches through it (browserInstrumentPacks.ts; validate-hosted-core-pack.mjs).
     const shipped = {
       ...neutralStatistics.record,
+      // A published core pack's statistics are rebound: the same native tensors, now named by
+      // the model identity.
+      runtime_identity_sha256: result.modelIdentitySha256,
       whitener: {
         rows_sha256: neutralStatistics.record.neutral.rows_sha256,
         tensors_sha256: Object.fromEntries(result.contexts.map((context) =>
@@ -386,7 +413,11 @@ process.stdout.write(`${JSON.stringify({
   weightsSha256: builder.weightsSha256,
   neutralRows: neutralStatistics === null
     ? { source: "browser capture (melatonin)", rows: rows.length }
-    : { source: "native", rows: neutralStatistics.record.neutral_rows.rows, sha256: neutralStatistics.record.neutral.rows_sha256 },
+    : {
+        source: publishedCore === null ? "native" : "native, through the published core pack's whitener",
+        rows: neutralStatistics.record.neutral_rows.rows,
+        sha256: neutralStatistics.record.neutral.rows_sha256,
+      },
   hiddenSize: lock.hiddenSize,
   layers: lock.layerMap.length,
   modelIdentitySha256: result.modelIdentitySha256,
@@ -406,6 +437,7 @@ function parseArguments(args) {
     browserNeutralRows: false,
     manifoldSources: [],
     neutralStatistics: null,
+    publishedCore: null,
     runtimeLock: null,
     manualBrowser: false,
     timeoutMs: 1_800_000,
@@ -427,7 +459,7 @@ function parseArguments(args) {
     if (
       argument !== "--browser-channel" && argument !== "--manifold-source" &&
       argument !== "--timeout-ms" && argument !== "--runtime-lock" &&
-      argument !== "--neutral-statistics"
+      argument !== "--neutral-statistics" && argument !== "--published-core"
     ) {
       throw new Error(`unexpected argument ${argument}`);
     }
@@ -436,6 +468,7 @@ function parseArguments(args) {
     if (argument === "--browser-channel") result.browserChannel = value;
     else if (argument === "--manifold-source") result.manifoldSources.push(value);
     else if (argument === "--neutral-statistics") result.neutralStatistics = value;
+    else if (argument === "--published-core") result.publishedCore = value;
     else if (argument === "--runtime-lock") result.runtimeLock = value;
     else result.timeoutMs = Number(value);
     index += 1;
@@ -446,8 +479,8 @@ function parseArguments(args) {
   if (result.manifoldSources.length === 0) {
     throw new Error("--manifold-source is required for a releasable core pack");
   }
-  if (result.browserNeutralRows && result.neutralStatistics !== null) {
-    throw new Error("--browser-neutral-rows and --neutral-statistics are exclusive");
+  if ([result.browserNeutralRows, result.neutralStatistics !== null, result.publishedCore !== null].filter(Boolean).length > 1) {
+    throw new Error("--browser-neutral-rows, --neutral-statistics and --published-core are exclusive");
   }
   if (!Number.isSafeInteger(result.timeoutMs) || result.timeoutMs < 1_000) {
     throw new Error("timeout must be an integer of at least 1000 ms");
@@ -484,6 +517,45 @@ async function readNeutralStatistics(directory) {
     throw new Error("the neutral rows do not match their record");
   }
   return { record, tensorBytes, rowsBytes };
+}
+
+/** A published core pack's native half: its whitener (one tensor file, the same in every
+ *  context, with its ridge per layer) and its neutral statistics, checked against the records
+ *  that name them. The rows the whitener was fitted from are not published; the whitener is
+ *  kept as it is. */
+async function readPublishedCore(directory, lock) {
+  let whitener = null;
+  for (const contextTokens of lock.contextProfiles) {
+    const tensorBytes = await readFile(resolve(directory, String(contextTokens), "neutral-whitener.safetensors"));
+    const sidecar = await readJson(resolve(directory, String(contextTokens), "neutral-whitener.json"));
+    if (sidecar?.tensors_sha256 !== sha256(tensorBytes) || typeof sidecar.ridge_per_layer !== "object") {
+      throw new Error(`the published ${contextTokens}-token whitener does not match its sidecar`);
+    }
+    if (JSON.stringify(Object.keys(sidecar.ridge_per_layer).map(Number)) !== JSON.stringify(lock.layerMap)) {
+      throw new Error(`the published ${contextTokens}-token whitener does not cover the model's layers`);
+    }
+    const current = { tensorBytes, ridgePerLayer: sidecar.ridge_per_layer };
+    if (whitener !== null && (
+      sha256(whitener.tensorBytes) !== sha256(tensorBytes) ||
+      JSON.stringify(whitener.ridgePerLayer) !== JSON.stringify(current.ridgePerLayer)
+    )) throw new Error("the published whitener differs between contexts");
+    whitener = current;
+  }
+  const record = await readJson(resolve(directory, "neutral-statistics.json"));
+  if (
+    record?.format !== "drowse-neutral-statistics-v1" || record.tensor_file !== "neutral-statistics.safetensors" ||
+    !/^[0-9a-f]{64}$/u.test(record.neutral?.rows_sha256 ?? "") ||
+    record.whitener?.rows_sha256 !== record.neutral.rows_sha256 ||
+    Object.values(record.whitener?.tensors_sha256 ?? {}).some((digest) => digest !== sha256(whitener.tensorBytes))
+  ) {
+    throw new Error("the published neutral statistics do not name the published whitener");
+  }
+  const tensorBytes = await readFile(resolve(directory, record.tensor_file));
+  if (sha256(tensorBytes) !== record.tensor_sha256) {
+    throw new Error("the published neutral statistics tensor does not match its record");
+  }
+  const { whitener: _published, ...statistics } = record;
+  return { whitener, statistics: { record: statistics, tensorBytes } };
 }
 
 async function requireMissing(path, label) {
