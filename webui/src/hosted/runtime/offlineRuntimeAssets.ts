@@ -2,7 +2,7 @@ const CACHE_NAME = "drowse-hosted-on-demand-assets-v1";
 // The app code a loaded model runs on (the melatonin engine chunk and its wasm, the fitting worker
 // included), and drowse-core's wasm, which
 // the app, the runtime worker and the fitting worker all load.
-const MODULE_PATH = /^\/assets\/(?:(?:App|browser\.worker|fitting\.worker|registry|runtime-shared|drowse-melatonin|melatoninBackend)-[A-Za-z0-9_-]+\.(?:css|js)|(?:drowse_core_wasm_bg|melatonin_wasm_bg)-[A-Za-z0-9_-]+\.wasm)$/u;
+const MODULE_PATH = /^\/assets\/(?:(?:App|browser\.worker|fitting\.worker|registry|worker-inbox|runtime-shared|drowse-melatonin|melatoninBackend)-[A-Za-z0-9_-]+\.(?:css|js)|(?:drowse_core_wasm_bg|melatonin_wasm_bg)-[A-Za-z0-9_-]+\.wasm)$/u;
 const CODE_MIME = /^(?:text\/css|(?:text|application)\/javascript)\b/iu;
 // WebAssembly.instantiateStreaming accepts nothing else.
 const WASM_MIME = /^application\/wasm\b/iu;

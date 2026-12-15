@@ -31,7 +31,7 @@ test("the 404 page renders real tokens, chooses a fresh unique message, and load
   const download = await page.request.get("/recordings/404-gemma3-4b.json");
   // The raw provenance recording stays in the repository; the page ships the curated messages.
   expect(download.headers()["content-type"]).not.toContain("application/json");
-  expect(requests.filter(request => /huggingface|browser\.worker|drowse-melatonin|melatoninBackend|runtime-shared|\.wasm|catalog\/v[0-9]/.test(request))).toEqual([]);
+  expect(requests.filter(request => /huggingface|browser\.worker|worker-inbox|drowse-melatonin|melatoninBackend|runtime-shared|\.wasm|catalog\/v[0-9]/.test(request))).toEqual([]);
   expect(errors).toEqual([]);
 });
 

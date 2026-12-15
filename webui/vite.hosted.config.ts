@@ -261,7 +261,7 @@ const offlineRuntimeAssets: Plugin = {
   enforce: "post",
   generateBundle(_, bundle) {
     const assets = Object.keys(bundle).filter(name =>
-      /^assets\/(?:(?:App|browser\.worker|fitting\.worker|registry|runtime-shared|drowse-melatonin|melatoninBackend)-[^/]+\.(?:css|js)|(?:drowse_core_wasm_bg|melatonin_wasm_bg)-[^/]+\.wasm)$/u.test(name)
+      /^assets\/(?:(?:App|browser\.worker|fitting\.worker|registry|worker-inbox|runtime-shared|drowse-melatonin|melatoninBackend)-[^/]+\.(?:css|js)|(?:drowse_core_wasm_bg|melatonin_wasm_bg)-[^/]+\.wasm)$/u.test(name)
     ).sort();
     this.emitFile({
       type: "asset",
@@ -359,7 +359,7 @@ export default defineConfig({
           "assets/drowse_core_wasm_bg-*.wasm",
           // The melatonin engine (its module and wasm) loads with the first model; offline setup
           // stores it with the other runtime assets (runtime-assets.json).
-          "assets/{runtime-shared,drowse-melatonin,melatoninBackend}-*.js",
+          "assets/{worker-inbox,runtime-shared,drowse-melatonin,melatoninBackend}-*.js",
           "assets/melatonin_wasm_bg-*.wasm",
           "social/**",
         ],
@@ -396,7 +396,7 @@ export default defineConfig({
           },
           {
             urlPattern:
-              /\/assets\/(?:(?:App|browser\.worker|fitting\.worker|registry|runtime-shared|drowse-melatonin|melatoninBackend)-[^/]+\.(?:css|js)|(?:drowse_core_wasm_bg|melatonin_wasm_bg)-[^/]+\.wasm)$/,
+              /\/assets\/(?:(?:App|browser\.worker|fitting\.worker|registry|worker-inbox|runtime-shared|drowse-melatonin|melatoninBackend)-[^/]+\.(?:css|js)|(?:drowse_core_wasm_bg|melatonin_wasm_bg)-[^/]+\.wasm)$/,
             handler: "CacheFirst",
             options: {
               cacheName: "drowse-hosted-on-demand-assets-v1",
@@ -465,11 +465,18 @@ export default defineConfig({
           // package is named here; a manual chunk also takes in its unassigned dependencies, which
           // for the backend's modules would pull the worker's shared code into the lazy chunk.
           if (id.includes("/node_modules/@stdlogits/melatonin/")) return "drowse-melatonin";
+          // The early-message inbox gets a chunk of its own, which a worker entry imports ahead of
+          // runtime-shared. runtime-shared ends in a top-level await (drowse-core's wasm init), and a
+          // chunk import runs before the importing chunk's own code. With the inbox inlined in the
+          // entry, the worker listened only after that await, so the page's first request (check)
+          // arrived with no listener and was dropped, and the app hung at "Opening your local
+          // workspace". check-hosted-build asserts the order.
+          if (id.endsWith("/src/hosted/runtime/workerInbox.ts")) return "worker-inbox";
         },
         // What the runtime worker shares with its lazy backend chunk (the loom and the code both
         // run) lands in one chunk the worker imports statically: named here so the offline closure
         // and the on-demand cache can list it (runtime-assets.json).
-        chunkFileNames: (chunk) => chunk.isDynamicEntry || chunk.name === "drowse-melatonin"
+        chunkFileNames: (chunk) => chunk.isDynamicEntry || chunk.name === "drowse-melatonin" || chunk.name === "worker-inbox"
           ? "assets/[name]-[hash].js"
           : "assets/runtime-shared-[hash].js",
       },

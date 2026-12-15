@@ -41,7 +41,7 @@ const serviceWorker = await readFile(resolve(root, "sw.js"), "utf8");
 assert.match(serviceWorker, /\.clientsClaim\(\)/u, "first-visit model code must be controlled and cached without a reload");
 const offlineRuntimeManifest = JSON.parse(await readFile(resolve(root, "runtime-assets.json"), "utf8"));
 const offlineRuntimeFiles = (await readdir(resolve(root, "assets"))).filter(name =>
-  /^(?:(?:App|browser\.worker|fitting\.worker|registry|runtime-shared|drowse-melatonin|melatoninBackend)-[^/]+\.(?:css|js)|(?:drowse_core_wasm_bg|melatonin_wasm_bg)-[^/]+\.wasm)$/u.test(name)
+  /^(?:(?:App|browser\.worker|fitting\.worker|registry|worker-inbox|runtime-shared|drowse-melatonin|melatoninBackend)-[^/]+\.(?:css|js)|(?:drowse_core_wasm_bg|melatonin_wasm_bg)-[^/]+\.wasm)$/u.test(name)
 ).map(name => `/assets/${name}`).sort();
 assert.deepEqual(offlineRuntimeManifest.assets, offlineRuntimeFiles, "offline model setup must include its exact app-code closure");
 const headers = await readFile(resolve(root, "_headers"), "utf8");
@@ -264,7 +264,7 @@ assert.ok(
 );
 for (const pattern of [
   /^App-.*\.(?:css|js)$/u, /^fitting\.worker-.*\.js$/u, /^drowse_core_wasm_bg-.*\.wasm$/u, /^melatonin_wasm_bg-.*\.wasm$/u,
-  /^(?:runtime-shared|melatoninBackend|drowse-melatonin)-.*\.js$/u,
+  /^(?:worker-inbox|runtime-shared|melatoninBackend|drowse-melatonin)-.*\.js$/u,
 ]) {
   for (const name of assets.filter((asset) => pattern.test(asset))) {
     assert.ok(
@@ -302,6 +302,16 @@ const staticallyImports = (source, name) => quoted(name).some((specifier) =>
   new RegExp(`(?:^|[;}\\s])import[^(]*?from\\s*${escapeRegExp(specifier)}`).test(source)
 );
 const runtimeWorkerSource = await readFile(resolve(root, "assets", runtimeWorkers[0]), "utf8");
+// The worker must listen before anything awaits at top level: runtime-shared ends in drowse-core's
+// wasm init, and a chunk's imports run before its own code, so the early-message inbox is a chunk
+// of its own that the entry imports first and that imports nothing itself.
+const inboxChunks = assets.filter((name) => /^worker-inbox-[A-Za-z0-9_-]+\.js$/u.test(name));
+assert.equal(inboxChunks.length, 1, "hosted build must put the worker's early-message inbox in one chunk");
+const firstImport = runtimeWorkerSource.match(/^\s*import\s*(?:[^"'`(]*?from\s*)?(["'`])\.\/([^"'`]+)\1/u);
+assert.equal(firstImport?.[2], inboxChunks[0], "the runtime worker must import its early-message inbox before any other chunk");
+const inboxSource = await readFile(resolve(root, "assets", inboxChunks[0]), "utf8");
+assert.doesNotMatch(inboxSource, /(?:^|[;}\s])import\b/u, "the early-message inbox chunk must import nothing");
+assert.match(inboxSource, /addEventListener\(\s*["'`]message["'`]/u, "the early-message inbox chunk must listen for messages");
 for (const startup of [runtimeWorkers[0], ...sharedChunks]) {
   const source = await readFile(resolve(root, "assets", startup), "utf8");
   for (const lazy of [...engineChunks, ...backendChunks]) {
