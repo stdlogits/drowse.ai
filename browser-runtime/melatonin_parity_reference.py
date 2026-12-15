@@ -50,6 +50,13 @@ MODELS = {
 #: the hosted repository at the locked revision (gemma3-270m-instruct's tokenizer.json is
 #: byte-identical to gemma3-1b-instruct's; the base checkpoint's weights stand in for -it's).
 CHAT_TOKENIZERS = {"gemma3": "models--stdlogits--drowse-web-gemma3-1b"}
+#: Published MLC q4f32_1 repositories, run natively through mlc_q4_torch's fp32 oracle (the
+#: dequantized checkpoint as a Transformers model); melatonin loads the repository as published.
+MLC_MODELS = {
+    "gemma3-1b-q4": "models--stdlogits--drowse-web-gemma3-1b",
+    "qwen3-1.7b-q4": "models--stdlogits--drowse-web-qwen3-1.7b",
+}
+CHAT_MODELS = {"gemma3", "gemma3-1b-q4", "qwen3-1.7b-q4"}
 PROMPT = "Hello there, how are you doing today?"
 CASES = [
     ("off", ""),
@@ -192,6 +199,33 @@ def register_vectors(session, *names: str) -> None:
         session.registry.put_profile(name, Profile(tensors))
 
 
+def mlc_session(name: str) -> tuple[pathlib.Path, DrowseSession]:
+    """The MLC repository linked into OUT (melatonin's copy) and native drowse over the
+    mlc_q4_torch oracle built from it."""
+    import mlc_q4_torch
+    from transformers import AutoTokenizer
+
+    snapshot = pathlib.Path(glob.glob(os.path.expanduser(f"~/.cache/huggingface/hub/{MLC_MODELS[name]}/snapshots/*"))[0])
+    target = OUT / f"model-{name}"
+    target.mkdir(parents=True, exist_ok=True)
+    for path in snapshot.iterdir():
+        if not (target / path.name).exists():
+            (target / path.name).symlink_to(path.resolve())
+    model = mlc_q4_torch.build_transformers_model(snapshot).float().eval()
+    # On CPU fp32 an MlcLinear is `F.linear` in fp32; an nn.Linear over the same parameters is
+    # the same arithmetic and gives drowse's unit surfaces (head writes, MLP rows) their module.
+    for parent in list(model.modules()):
+        for child_name, child in list(parent.named_children()):
+            if isinstance(child, mlc_q4_torch.MlcLinear) and child.output_dtype is None:
+                linear = torch.nn.Linear(child.weight.shape[1], child.weight.shape[0], bias=child.bias is not None)
+                linear.weight, linear.bias = child.weight, child.bias
+                setattr(parent, child_name, linear)
+    # The neutral cache and source registry key on the model's id; a built model has none.
+    model.config._name_or_path = MLC_MODELS[name].removeprefix("models--").replace("--", "/")
+    tokenizer = AutoTokenizer.from_pretrained(str(snapshot))
+    return target, DrowseSession(model, tokenizer, probes=[])
+
+
 def f16_copy(name: str) -> pathlib.Path:
     snapshot = pathlib.Path(glob.glob(os.path.expanduser(f"~/.cache/huggingface/hub/{MODELS[name]}/snapshots/*"))[0])
     target = OUT / f"model-{name}"
@@ -286,9 +320,12 @@ def main() -> None:
     record_builder()
     names = sys.argv[2:] or ["gpt2", "pythia"]
     for name in names:
-        model_dir = f16_copy(name)
         started = time.time()
-        session = DrowseSession.from_pretrained(str(model_dir), device="cpu", dtype=torch.float32, probes=[])
+        if name in MLC_MODELS:
+            model_dir, session = mlc_session(name)
+        else:
+            model_dir = f16_copy(name)
+            session = DrowseSession.from_pretrained(str(model_dir), device="cpu", dtype=torch.float32, probes=[])
         register_vectors(session, "a", "b", "c", "d")
         session._neutral.ensure()
         from drowse.fit.neutral import load_or_compute_neutral_cache
@@ -303,14 +340,14 @@ def main() -> None:
         cases = []
         for case_id, expr in CASES:
             try:
-                cases.append(run_case(session, expr, model_dir, case_id, 32, name in CHAT_TOKENIZERS))
+                cases.append(run_case(session, expr, model_dir, case_id, 32, name in CHAT_MODELS))
                 print(f"{name} {case_id}: {cases[-1]['text']!r}", flush=True)
             except Exception as error:  # a case the model cannot run is reported, not fatal
                 print(f"{name} {case_id}: SKIPPED {type(error).__name__}: {error}", flush=True)
         reference = {
             "model": name, "prompt": PROMPT, "vocab": int(session.model.config.vocab_size),
             "neutral": neutral, "cases": cases,
-            "chat": name in CHAT_TOKENIZERS,
+            "chat": name in CHAT_MODELS,
             "prompt_ids": cases[0]["ids"][0] if cases else session.tokenizer.encode(PROMPT),
         }
         (model_dir / "reference.json").write_text(json.dumps(reference))

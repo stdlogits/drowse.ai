@@ -126,7 +126,11 @@ export async function parity(base: string, options: { prefillChunk: number; cont
     const input: MelatoninGenerationPlan["input"] = reference.chat
       ? { kind: "chat", messages: [{ role: "user", content: reference.prompt }] }
       : { kind: "raw", prompt: reference.prompt };
-    const promptIds = runtime.renderPrompt({ input }).ids;
+    // Native chat leaves thinking at the template's default, which is on for a family with a
+    // think pair (Qwen3's `enable_thinking`): the turn stays open and decode starts thinking.
+    const thinkingProfile = reference.chat ? runtime.thinkingProfile() : null;
+    const thinking = thinkingProfile !== null;
+    const promptIds = runtime.renderPrompt({ input, thinking }).ids;
     const fit = new core.WhitenerFit();
     const init = reference.cases.flatMap((entry) => entry.calls).find((call) => call.op === "init") as
       | Extract<Call, { op: "init" }>
@@ -167,6 +171,8 @@ export async function parity(base: string, options: { prefillChunk: number; cont
       const tokens: number[] = [];
       const plan: MelatoninGenerationPlan = {
         input,
+        thinking,
+        thinkingProfile,
         sampling: { temperature: 0, max_tokens: entry.tokens.length },
         hookProgram: program === null ? null : compiled,
         onRawToken: (row) => { if (row.tokenId !== null) tokens.push(row.tokenId); },
