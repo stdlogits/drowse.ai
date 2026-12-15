@@ -57,11 +57,13 @@ try {
       input: { kind: "chat", messages },
       generationSeat: golden.genSeat,
       generationRoleName: golden.genLabel,
+      // The thinking the golden was rendered with (a format-1 golden has none: off).
+      thinking: golden.thinking ?? false,
     }, { kind: "grammar", grammar }, core, promptTokenizer);
     const at = golden.ids.findIndex((id, index) => ids[index] !== id);
     const same = at === -1 && ids.length === golden.ids.length;
     if (!same) failed = true;
-    console.log(`  ${golden.id.padEnd(11)} ${same ? "=" : `≠ at ${at === -1 ? ids.length : at}`} (${golden.ids.length} ids, ${golden.source})`);
+    console.log(`  ${golden.id.padEnd(18)} ${same ? "=" : `≠ at ${at === -1 ? ids.length : at}`} (${golden.ids.length} ids, ${golden.source})`);
   }
   if (failed) {
     console.error("prompt goldens: FAILED");

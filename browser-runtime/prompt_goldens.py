@@ -11,6 +11,12 @@ For a chat model's pinned tokenizer files (a directory holding the hosted reposi
    plain alternating ones, and native drowse's ``build_chat_input`` through the built-in grammar
    for the ones with cast labels or the user seat, both tokenized whole by HF ``tokenizers``.
 
+The autopsy takes the think pair as native's grammar resolution does (``<think>``/``</think>`` when
+the template names it). Each golden records the thinking it was rendered with: the template's
+default for ``apply_chat_template`` (on, for a template that takes ``enable_thinking``), and
+``build_chat_input``'s (off); a template with a think pair also gets each plain scene with
+``enable_thinking=False`` (``-nothink``), which closes the assistant turn on an empty think block.
+
 The browser check renders the same scenes with ``renderPrompt`` and tokenizes them segment by
 segment with melatonin's tokenizer; the ids must be equal.
 
@@ -55,7 +61,9 @@ def main() -> None:
     tokenizer_dir, model_type, grammar_name, out = sys.argv[1:5]
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir)
     builtin = _core.TurnGrammar.builtin(grammar_name)
-    extracted = extract_turn_grammar(tokenizer, model_type)
+    # Native resolves a family's grammar with its think pair (drowse.model.scene, _resolve_grammar).
+    think = ("<think>", "</think>") if "<think>" in (tokenizer.chat_template or "") else None
+    extracted = extract_turn_grammar(tokenizer, model_type, think_delimiters=think)
     want, got = json.loads(builtin.to_json()), json.loads(extracted.to_json())
     differs = {
         key: {"builtin": want.get(key), "autopsy": got.get(key)}
@@ -70,22 +78,29 @@ def main() -> None:
             {"role": seat, "content": text, **({"label": label} if label else {})}
             for seat, text, label in turns
         ]
+        renders = []
         if labelled:
             ids = build_chat_input(
                 tokenizer, messages, system, scene=builtin, gen_seat=gen_seat, gen_role=gen_label,
             )
-            source = "build_chat_input"
+            renders.append((case_id, "build_chat_input", False, ids))
         else:
             chat = ([{"role": "system", "content": system}] if system else []) + messages
             ids = tokenizer.apply_chat_template(chat, add_generation_prompt=True, return_tensors="pt")
-            source = "apply_chat_template"
-        ids = ids if not hasattr(ids, "keys") else ids["input_ids"]
-        cases.append({
-            "id": case_id, "source": source, "system": system,
-            "turns": [{"seat": s, "text": t, "label": label} for s, t, label in turns],
-            "genSeat": gen_seat, "genLabel": gen_label,
-            "ids": [int(i) for i in ids[0].tolist()],
-        })
+            renders.append((case_id, "apply_chat_template", think is not None, ids))
+            if think is not None:
+                ids = tokenizer.apply_chat_template(
+                    chat, add_generation_prompt=True, return_tensors="pt", enable_thinking=False,
+                )
+                renders.append((f"{case_id}-nothink", "apply_chat_template", False, ids))
+        for render_id, source, thinking, ids in renders:
+            ids = ids if not hasattr(ids, "keys") else ids["input_ids"]
+            cases.append({
+                "id": render_id, "source": source, "system": system, "thinking": thinking,
+                "turns": [{"seat": s, "text": t, "label": label} for s, t, label in turns],
+                "genSeat": gen_seat, "genLabel": gen_label,
+                "ids": [int(i) for i in ids[0].tolist()],
+            })
     Path(out).write_text(json.dumps({
         "grammar": grammar_name, "modelType": model_type,
         "autopsyMatchesBuiltin": not differs, "autopsyDiffers": differs, "cases": cases,

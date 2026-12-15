@@ -1,62 +1,90 @@
 #!/usr/bin/env python3
 """Native drowse references for the melatonin browser parity check (webui/scripts/melatonin-model-check.mjs).
 
-For each model it writes an f16 safetensors copy of the cached HF snapshot, so both executors load
-the same weights, and runs native drowse (torch CPU fp32) on a fixed prompt under each case's
-steering expression, 32 greedy tokens. Per case it records the expression, the PlanBuilder calls
-the steering scope made (the browser rebuilds the identical drowse-core Program from them in wasm),
-the unit gates' constructor arguments, the tokens, and each forward's fed ids, frame, gate scores
-and last-position logits. The neutral activations the whitener is fitted from go beside them, so
-wasm refits the same whitener.
+Models are runtime-lock ids, read from the HF cache at their locked revisions. A safetensors-f16
+model is converted from its lock source by ``convert_f16_artifacts`` into ``model-ID`` (the artifact
+the catalog will publish), which native drowse (torch CPU fp32) and the browser both load, so both
+run the same weights; ``model-ID-source`` links the unmodified source snapshot beside the same
+references, for the browser to load as HF ships it (melatonin 0.4.2 skips HF's mask buffers and
+non-float tensors itself). An mlc-q4f32_1 model is the published repository at its converted
+revision, run natively through ``mlc_q4_torch``'s fp32 oracle.
 
-GPT-2 has a second copy, ``model-gpt2-browser``, with ``wpe.weight`` flattened: melatonin's wasm
-loader (v0.3.1) uploads every 2-D tensor as a matrix, and its GPT-2 graph then finds no position
-embedding.
+Each case runs native drowse on a fixed prompt under its steering expression, 32 greedy tokens, and
+records the expression, the PlanBuilder calls the steering scope made (the browser rebuilds the
+drowse-core Program from them in wasm), the program native ran as drowse-core's Program JSON (the
+browser runs exactly that program, and checks its own rebuild against it), the unit gates'
+constructor arguments, the tokens, and each forward's fed ids, gen_step, frame, gate scores and
+last-position logits. The neutral activations the whitener is fitted from go beside them, so wasm
+refits the same whitener.
 
-Usage: melatonin_parity_reference.py OUT_DIR [gpt2|pythia|gemma3 ...]
-Then:  node webui/scripts/melatonin-model-check.mjs --parity pythia-70m-base=OUT_DIR/model-pythia \
-           --parity gpt2-base=OUT_DIR/model-gpt2-browser
+Usage: melatonin_parity_reference.py OUT_DIR [MODEL_ID ...]   (default: gpt2-base pythia-70m-base)
+Then:  node webui/scripts/melatonin-model-check.mjs --parity pythia-70m-base=OUT_DIR/model-pythia-70m-base \
+           --parity pythia-70m-base=OUT_DIR/model-pythia-70m-base-source ...
 """
 
 from __future__ import annotations
 
-import glob
 import json
 import os
 import pathlib
-import shutil
+import argparse
 import sys
 import time
 import zlib
 
-OUT = pathlib.Path(sys.argv[1]).resolve()
+ARGS = argparse.ArgumentParser(description="Native references for melatonin-model-check --parity.")
+ARGS.add_argument("out", type=pathlib.Path)
+ARGS.add_argument("models", nargs="*", default=["gpt2-base", "pythia-70m-base"])
+ARGS.add_argument(
+    "--program-cases", type=pathlib.Path, default=None,
+    help="a JSON file whose `cases` carry `expr` and `program_json` (melatonin_app_compile_reference's "
+    "output): run those programs as given, instead of the built-in cases, with thinking off",
+)
+ARGS.add_argument("--prompt", default=None)
+ARGS.add_argument("--max-tokens", type=int, default=None)
+ARGS = ARGS.parse_args()
+OUT = ARGS.out.resolve()
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "browser-runtime"))
 os.environ.setdefault("DROWSE_HOME", str(OUT / "drowse-home"))
 os.environ["HF_HUB_OFFLINE"] = "1"
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
-from safetensors.torch import load_file, save_file  # noqa: E402
 
 from drowse.generation.sampling import SamplingConfig  # noqa: E402
 from drowse.session.session import DrowseSession  # noqa: E402
+from drowse import _core  # noqa: E402
 from drowse.steering import composer as composer_module  # noqa: E402
+from drowse.steering.hooks import SteeringPlan  # noqa: E402
 
-MODELS = {
-    "gpt2": "models--openai-community--gpt2",
-    "pythia": "models--EleutherAI--pythia-70m",
-    "gemma3": "models--google--gemma-3-270m",
-}
-#: Chat models: their prompt goes through the chat template, and their tokenizer files come from
-#: the hosted repository at the locked revision (gemma3-270m-instruct's tokenizer.json is
-#: byte-identical to gemma3-1b-instruct's; the base checkpoint's weights stand in for -it's).
-CHAT_TOKENIZERS = {"gemma3": "models--stdlogits--drowse-web-gemma3-1b"}
-#: Published MLC q4f32_1 repositories, run natively through mlc_q4_torch's fp32 oracle (the
-#: dequantized checkpoint as a Transformers model); melatonin loads the repository as published.
-MLC_MODELS = {
-    "gemma3-1b-q4": "models--stdlogits--drowse-web-gemma3-1b",
-    "qwen3-1.7b-q4": "models--stdlogits--drowse-web-qwen3-1.7b",
-}
-CHAT_MODELS = {"gemma3", "gemma3-1b-q4", "qwen3-1.7b-q4"}
+LOCK = json.loads((ROOT / "browser-runtime" / "runtime-lock.json").read_text(encoding="utf-8"))
+
+
+def lock_model(model_id: str) -> dict:
+    for model in LOCK["models"]:
+        if model["id"] == model_id:
+            return model
+    raise SystemExit(f"unknown runtime-lock model {model_id}")
+
+
+def cached_snapshot(repository: str, revision: str | None) -> pathlib.Path:
+    """The HF cache's snapshot of ``repository`` at ``revision`` (the only one when None)."""
+    snapshots = pathlib.Path(os.path.expanduser("~/.cache/huggingface/hub")) / f"models--{repository.replace('/', '--')}" / "snapshots"
+    if revision is not None:
+        path = snapshots / revision
+        if not path.is_dir():
+            raise SystemExit(f"{repository}@{revision} is not in the HF cache")
+        return path
+    found = sorted(snapshots.glob("*"))
+    if len(found) != 1:
+        raise SystemExit(f"{repository}: expected one cached snapshot, found {len(found)}")
+    return found[0]
+
+
+def is_chat(model_id: str) -> bool:
+    """Chat models render the prompt as a user turn (the lock's base models run raw text)."""
+    return lock_model(model_id).get("modelType") != "base"
 PROMPT = "Hello there, how are you doing today?"
 CASES = [
     ("off", ""),
@@ -68,6 +96,10 @@ CASES = [
     # Units ablated under gates on their own taps: a tap reads the unit before the forward's
     # writes (drowse decision 12), so the gate sees the unablated activation.
     ("self-gated", "!neuron/L1n3@when:neuron/L1n3>=0.05 + !head/L2h0@when:head/L2h0>0.5 + 4 a@after:2"),
+    # Head gates only: a head ablated under another head's gate, and a push under a third. On a
+    # Gemma 3 block the head's write reaches the residual through the post-attention norm, so the
+    # gate's gram carries that norm's gain (native head_write_matrix; melatonin's normWeights).
+    ("head-gated", "!head/L2h0@when:head/L1h1>0.5 + 2 c@when:head/L2h1<=1"),
 ]
 #: Curved `%` writes on an authored three-node open curve (drowse's tests/melatonin fixture: a
 #: periodic loop sits near its cut locus on a small model and is ill-conditioned in both
@@ -240,7 +272,8 @@ def mlc_session(name: str) -> tuple[pathlib.Path, DrowseSession]:
     import mlc_q4_torch
     from transformers import AutoTokenizer
 
-    snapshot = pathlib.Path(glob.glob(os.path.expanduser(f"~/.cache/huggingface/hub/{MLC_MODELS[name]}/snapshots/*"))[0])
+    entry = lock_model(name)
+    snapshot = cached_snapshot(entry["convertedRepository"], entry["convertedRevision"])
     target = OUT / f"model-{name}"
     target.mkdir(parents=True, exist_ok=True)
     for path in snapshot.iterdir():
@@ -256,7 +289,7 @@ def mlc_session(name: str) -> tuple[pathlib.Path, DrowseSession]:
                 linear.weight, linear.bias = child.weight, child.bias
                 setattr(parent, child_name, linear)
     # The neutral cache and source registry key on the model's id; a built model has none.
-    model.config._name_or_path = MLC_MODELS[name].removeprefix("models--").replace("--", "/")
+    model.config._name_or_path = entry["convertedRepository"]
     tokenizer = AutoTokenizer.from_pretrained(str(snapshot))
     return target, DrowseSession(model, tokenizer, probes=[])
 
@@ -324,39 +357,35 @@ def fit_curve(session) -> None:
     session.fit(manifold_dir("local", "temp"))
 
 
-def f16_copy(name: str) -> pathlib.Path:
-    snapshot = pathlib.Path(glob.glob(os.path.expanduser(f"~/.cache/huggingface/hub/{MODELS[name]}/snapshots/*"))[0])
+def f16_artifact(name: str) -> pathlib.Path:
+    """``model-ID``: the lock source converted as the catalog's f16 artifact (convert_f16_artifacts,
+    tokenizer files from the converted repository's cached snapshot, checked against the lock), and
+    ``model-ID-source``: the unmodified source snapshot, linked."""
+    import convert_f16_artifacts
+
+    model = lock_model(name)
+    source = cached_snapshot(model["sourceRepository"], model["sourceRevision"])
     target = OUT / f"model-{name}"
-    if (target / "model.safetensors").exists():
-        return target
-    target.mkdir(parents=True, exist_ok=True)
-    for path in snapshot.iterdir():
-        if path.suffix in (".json", ".jinja", ".model", ".txt") and path.is_file():
-            shutil.copy(path.resolve(), target / path.name)
-    if name in CHAT_TOKENIZERS:
-        pinned = pathlib.Path(glob.glob(os.path.expanduser(
-            f"~/.cache/huggingface/hub/{CHAT_TOKENIZERS[name]}/snapshots/*"))[0])
-        for file in ("tokenizer.json", "tokenizer_config.json"):
-            (target / file).unlink(missing_ok=True)
-            shutil.copy((pinned / file).resolve(), target / file)
-    tensors = load_file(str(snapshot / "model.safetensors"))
-    # HF's causal-mask buffers (gpt2 `attn.bias`/`attn.masked_bias`, GPT-NeoX's U8
-    # `attention.bias`) are not weights: melatonin refuses a U8 tensor, and the model rebuilds them.
-    buffers = (".attn.bias", ".attn.masked_bias", ".attention.bias", ".attention.masked_bias")
-    weights = {
-        k: v.to(torch.float16).contiguous() for k, v in tensors.items()
-        if v.is_floating_point() and not k.endswith(buffers)
-    }
-    save_file(weights, str(target / "model.safetensors"), metadata={"format": "pt"})
-    if "wpe.weight" in weights:
-        browser = OUT / f"model-{name}-browser"
-        browser.mkdir(exist_ok=True)
-        weights["wpe.weight"] = weights["wpe.weight"].reshape(-1).contiguous()
-        save_file(weights, str(browser / "model.safetensors"), metadata={"format": "pt"})
+    if not (target / "model.safetensors").exists():
+        tokenizer = cached_snapshot(model["convertedRepository"], model["convertedRevision"])
+        convert_f16_artifacts.convert(LOCK, name, source, tokenizer, target)
+    linked = OUT / f"model-{name}-source"
+    linked.mkdir(parents=True, exist_ok=True)
+    for path in source.iterdir():
+        if path.is_file() and not (linked / path.name).exists():
+            (linked / path.name).symlink_to(path.resolve())
+    # A source cached without tokenizer files (pythia-70m-deduped, unsloth's gemma) takes the
+    # artifact's, which are the lock's.
+    for file in ("tokenizer.json", "tokenizer_config.json"):
+        if not (linked / file).exists():
+            (linked / file).symlink_to((target / file).resolve())
     return target
 
 
-def run_case(session, expr: str, model_dir: pathlib.Path, case_id: str, max_tokens: int, chat: bool) -> dict:
+def run_case(
+    session, expr: str, model_dir: pathlib.Path, case_id: str, max_tokens: int, chat: bool,
+    *, program_json: str | None = None, prompt: str = PROMPT, thinking: bool | None = None,
+) -> dict:
     model = session.model
     manager = session._steering
     ids: list[list[int]] = []
@@ -391,15 +420,24 @@ def run_case(session, expr: str, model_dir: pathlib.Path, case_id: str, max_toke
     gates = {}
     try:
         sampling = SamplingConfig(temperature=0, max_tokens=max_tokens)
+        kwargs = {"raw": not chat, "stateless": True, "sampling": sampling}
+        if chat and thinking is not None:
+            kwargs["thinking"] = thinking
+        composer = session._steering_composer
+        if program_json is not None:
+            # A given program runs as given: the scope's own composition is replaced by it.
+            given = SteeringPlan(_core.Program.from_json(program_json))
+            composer.plan_for = lambda _flat: given
         if expr:
-            with session.steering(expr):
+            with session.steering("1 a" if program_json is not None else expr):
                 program = manager.plan.program
-                result = session.generate(PROMPT, raw=not chat, stateless=True, sampling=sampling)
+                result = session.generate(prompt, **kwargs)
                 gates = unit_gate_args(session, program)
         else:
-            result = session.generate(PROMPT, raw=not chat, stateless=True, sampling=sampling)
+            result = session.generate(prompt, **kwargs)
     finally:
         del manager.begin_forward
+        session._steering_composer.__dict__.pop("plan_for", None)
         for handle in handles:
             handle.remove()
     tokens = [int(t) for t in result.first.tokens]
@@ -409,6 +447,7 @@ def run_case(session, expr: str, model_dir: pathlib.Path, case_id: str, max_toke
         "tokens": tokens, "text": result.first.text, "ids": ids,
         "frames": frames if expr else [], "scores": scores if expr else [],
         "gen_steps": gen_steps if expr else [],
+        "program_json": None if program is None else program.to_json(),
         "controls": None if program is None else len(program.controls),
         "forwards": len(logits),
     }
@@ -416,13 +455,16 @@ def run_case(session, expr: str, model_dir: pathlib.Path, case_id: str, max_toke
 
 def main() -> None:
     record_builder()
-    names = sys.argv[2:] or ["gpt2", "pythia"]
+    names = ARGS.models
+    given = None if ARGS.program_cases is None else json.loads(ARGS.program_cases.read_text(encoding="utf-8"))
+    prompt = ARGS.prompt or PROMPT
     for name in names:
         started = time.time()
-        if name in MLC_MODELS:
+        mlc = lock_model(name)["weightFormat"] == "mlc-q4f32_1"
+        if mlc:
             model_dir, session = mlc_session(name)
         else:
-            model_dir = f16_copy(name)
+            model_dir = f16_artifact(name)
             session = DrowseSession.from_pretrained(str(model_dir), device="cpu", dtype=torch.float32, probes=[])
         register_vectors(session, "a", "b", "c", "d")
         session._neutral.ensure()
@@ -437,28 +479,41 @@ def main() -> None:
             neutral[str(int(layer))] = {"rows": int(acts.shape[0]), "dim": int(acts.shape[1])}
         cases = []
         curved: list[tuple[str, str]] = []
-        if name not in MLC_MODELS:
+        if not mlc:
             fit_curve(session)
             curved = CURVED_CASES
-        for case_id, expr in CASES + curved:
+        runs = [(case_id, expr, None) for case_id, expr in CASES + curved]
+        if given is not None:
+            # Probe-gated programs need a probe this harness does not attach; they are left out.
+            runs = [("off", "", None)] + [
+                (f"given-{index}", case["expr"], case["program_json"])
+                for index, case in enumerate(given["cases"])
+                if not json.loads(case["program_json"])["gate_keys"]
+            ]
+        for case_id, expr, program_json in runs:
             try:
-                cases.append(run_case(session, expr, model_dir, case_id, 32, name in CHAT_MODELS))
+                cases.append(run_case(
+                    session, expr, model_dir, case_id, ARGS.max_tokens or 32, is_chat(name),
+                    program_json=program_json, prompt=prompt,
+                    thinking=None if given is None else False,
+                ))
                 print(f"{name} {case_id}: {cases[-1]['text']!r}", flush=True)
             except Exception as error:  # a case the model cannot run is reported, not fatal
                 print(f"{name} {case_id}: SKIPPED {type(error).__name__}: {error}", flush=True)
-        capture = capture_reference(session, model_dir)
+        capture = capture_reference(session, model_dir) if given is None else []
         reference = {
-            "model": name, "prompt": PROMPT, "vocab": int(session.model.config.vocab_size),
+            "model": name, "prompt": prompt, "vocab": int(session.model.config.vocab_size),
             "neutral": neutral, "cases": cases, "capture": capture,
-            "chat": name in CHAT_MODELS,
-            "prompt_ids": cases[0]["ids"][0] if cases else session.tokenizer.encode(PROMPT),
+            "chat": is_chat(name), "thinking": None if given is None else False,
+            "prompt_ids": cases[0]["ids"][0] if cases else session.tokenizer.encode(prompt),
         }
         (model_dir / "reference.json").write_text(json.dumps(reference))
-        browser = OUT / f"model-{name}-browser"
-        if browser.exists():
+        # The unmodified source loads beside the same references.
+        linked = OUT / f"model-{name}-source"
+        if linked.exists():
             for path in model_dir.iterdir():
-                if path.name != "model.safetensors" and not (browser / path.name).exists():
-                    (browser / path.name).symlink_to(path)
+                if (path.suffix == ".bin" or path.name == "reference.json") and not (linked / path.name).exists():
+                    (linked / path.name).symlink_to(path)
         session.close()
         print(f"{name}: {len(cases)} cases in {time.time() - started:.1f}s", flush=True)
 

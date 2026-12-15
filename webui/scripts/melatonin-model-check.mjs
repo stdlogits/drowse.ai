@@ -2,8 +2,10 @@
 // Real-model checks of the melatonin runtime in headless Chromium (WebGPU):
 //
 //   --parity ID=DIR   DIR holds a checkpoint and native drowse's references (reference.json,
-//                     logits-*.bin, neutral-*.bin); every case's greedy tokens, frames, gate scores
-//                     and logits are compared with native drowse (torch CPU fp32).
+//                     logits-*.bin, neutral-*.bin); every case runs the program native ran (its
+//                     Program JSON), and its greedy tokens, frames, gen_steps, gate scores and logits
+//                     are compared with native drowse (torch CPU fp32); the wasm Composer's rebuild of
+//                     the program is compared with native's JSON.
 //   --perf ID=DIR     prefill and decode tokens per second and peak GPU memory, unsteered and under a
 //                     vector-plus-ablation program on every layer.
 //   --out FILE        the report as JSON (it is printed either way).
@@ -80,7 +82,9 @@ try {
     printCapture(result);
     if (
       !result.promptIdsMatch ||
-      result.cases.some((item) => !item.tokensMatch || !item.framesMatch || item.maxScoreErr > 1e-3) ||
+      result.cases.some((item) =>
+        !item.tokensMatch || !item.framesMatch || !item.genStepsMatch || item.maxScoreErr > 1e-3 ||
+        item.nativeBoundGates.length > 0) ||
       result.capture.some((item) => !item.idsMatch || !item.positionMatch || !(item.maxRel <= 1e-3))
     ) {
       failed = true;
@@ -120,6 +124,8 @@ function printParity(id, result) {
     console.log(
       `  ${item.id.padEnd(9)} tokens ${item.tokensMatch ? "=" : `≠ at ${item.firstDivergence}`} (${item.tokens}) ` +
       `logits rel ≤ ${item.maxLogitRel.toExponential(1)} frames ${item.framesMatch ? "=" : "≠"} ` +
+      `gen_step ${item.genStepsMatch ? "=" : "≠"} ` +
+      (item.composerJsonDiff === null ? "" : `program ${item.composerJsonDiff === 0 ? "=" : `≈${item.composerJsonDiff.toExponential(1)}`} `) +
       `scores ${item.scoresCompared} ≤ ${item.maxScoreErr.toExponential(1)}` +
       (item.nativeBoundGates?.length ? ` [native-bound ${item.nativeBoundGates.join(",")}]` : "") +
       (item.gatesFired === null ? "" : ` gates ${item.gatesFired}`),

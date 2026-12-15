@@ -36,6 +36,11 @@ interface ReferenceCase {
   scores: (Record<string, number> | null)[];
   controls: number | null;
   forwards: number;
+  /** Each forward's gen_step as native's driver passed it (0 in the prefill, then the index of
+   *  the generated token the forward produces). */
+  gen_steps: number[];
+  /** The program native ran, as drowse-core's Program JSON. */
+  program_json: string | null;
 }
 
 interface Reference {
@@ -44,6 +49,8 @@ interface Reference {
   /** The prompt is a user turn through the chat template, not raw text. */
   chat?: boolean;
   prompt_ids: number[];
+  /** Native's thinking flag when it was set (false); absent: the template's default. */
+  thinking?: boolean | null;
   vocab: number;
   neutral: Record<string, { rows: number; dim: number }>;
   cases: ReferenceCase[];
@@ -112,6 +119,27 @@ function buildProgram(core: DrowseCore, calls: Call[], whitener: Whitener | null
   return composer.finish();
 }
 
+/** The largest difference between two Program JSON documents' numbers, relative to the larger
+ *  magnitude (Infinity when their shapes differ): how far the wasm rebuild is from native's. */
+function programJsonDiff(left: string, right: string): number {
+  if (left === right) return 0;
+  let worst = 0;
+  const walk = (a: unknown, b: unknown): boolean => {
+    if (typeof a === "number" && typeof b === "number") {
+      worst = Math.max(worst, Math.abs(a - b) / Math.max(1, Math.abs(a), Math.abs(b)));
+      return true;
+    }
+    if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((value, index) => walk(value, b[index]));
+    if (a !== null && b !== null && typeof a === "object" && typeof b === "object") {
+      const keys = Object.keys(a as object);
+      return keys.length === Object.keys(b as object).length &&
+        keys.every((key) => walk((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]));
+    }
+    return a === b;
+  };
+  return walk(JSON.parse(left), JSON.parse(right)) ? worst : Number.POSITIVE_INFINITY;
+}
+
 const rel = (a: ArrayLike<number>, b: ArrayLike<number>, n = b.length) => {
   let diff = 0;
   let scale = 0;
@@ -135,8 +163,9 @@ export async function parity(base: string, options: { prefillChunk: number; cont
       : { kind: "raw", prompt: reference.prompt };
     // Native chat leaves thinking at the template's default, which is on for a family with a
     // think pair (Qwen3's `enable_thinking`): the turn stays open and decode starts thinking.
+    // A reference that ran with thinking off says so (`thinking: false`).
     const thinkingProfile = reference.chat ? runtime.thinkingProfile() : null;
-    const thinking = thinkingProfile !== null;
+    const thinking = thinkingProfile !== null && reference.thinking !== false;
     const promptIds = runtime.renderPrompt({ input, thinking }).ids;
     const fit = new core.WhitenerFit();
     const init = reference.cases.flatMap((entry) => entry.calls).find((call) => call.op === "init") as
@@ -153,12 +182,20 @@ export async function parity(base: string, options: { prefillChunk: number; cont
     }
     const cases = [];
     for (const entry of reference.cases) {
-      const program = entry.calls.length === 0 ? null : buildProgram(core, entry.calls, whitener);
+      // The program native ran (its Program JSON) is the one executed here, so the engines are
+      // compared on the same program; the wasm Composer's rebuild from native's PlanBuilder calls
+      // is checked against it separately (byte-equal JSON, or its largest numeric difference).
+      const rebuilt = entry.calls.length === 0 ? null : buildProgram(core, entry.calls, whitener);
+      const program = entry.program_json == null ? rebuilt : core.Program.fromJson(entry.program_json);
+      const composerJsonDiff = rebuilt === null || entry.program_json == null
+        ? null
+        : programJsonDiff(rebuilt.toJson(), entry.program_json);
+      if (rebuilt !== program) rebuilt?.free();
       // The gates are bound as the backend binds them (`MelatoninRuntime.unitGates`: a head's gram
       // from melatonin's head weights, its norm from the checkpoint), with native's scales; their
       // scores are then checked against native's, which used native's own grams.
-      // A gate melatonin cannot bind yet (a head behind a normed mixer: no gain read) takes
-      // native's constructor arguments instead, and the case says so.
+      // A gate the runtime refuses to bind takes native's constructor arguments instead, and the
+      // case says so (the check fails on it: every unit gate binds on melatonin 0.4.2).
       const units = new Map<string, UnitGatePort>();
       const nativeBound: string[] = [];
       for (const [probe, gate] of Object.entries(entry.unit_gates)) {
@@ -191,7 +228,12 @@ export async function parity(base: string, options: { prefillChunk: number; cont
         rel(row, nativeLogits.subarray(index * vocab, (index + 1) * vocab), Math.min(vocab, row.length)));
       const records = run.prepared?.records ?? [];
       const frames = records.map((record) => record.frame);
-      const nativeFrames = entry.controls !== null && entry.controls > 1 ? entry.frames : frames;
+      const genSteps = records.map((record) => record.genStep);
+      // The browser runs exactly the native token count (max_tokens), so where native stopped on
+      // an end-of-turn token it ran one forward more: the records compare over the browser's.
+      const forwardsAligned = records.length === 0 || records.length === entry.forwards ||
+        records.length === entry.forwards - 1;
+      const nativeFrames = entry.controls !== null && entry.controls > 1 ? entry.frames.slice(0, frames.length) : frames;
       let scoreErr = 0;
       let scoresCompared = 0;
       records.forEach((record, index) => {
@@ -217,6 +259,9 @@ export async function parity(base: string, options: { prefillChunk: number; cont
         maxLogitRel: Math.max(...logitErr),
         firstLogitRel: logitErr[0],
         framesMatch: JSON.stringify(frames) === JSON.stringify(nativeFrames),
+        genStepsMatch: program === null ||
+          (forwardsAligned && JSON.stringify(genSteps) === JSON.stringify(entry.gen_steps.slice(0, genSteps.length))),
+        composerJsonDiff,
         gatesFired: entry.controls !== null && entry.controls > 1
           ? frames.slice(1).map((frame) => frame.slice(1).map(Number).join("")).join(" ")
           : null,
