@@ -44,6 +44,7 @@ import {
   type SteeringModelPort,
   type UnitGatePort,
 } from "./steering";
+import { SessionPrefix } from "./sessionPrefix";
 import type { UnitRef } from "../units/unitReader";
 import type {
   PreparedCaptureRow,
@@ -220,6 +221,8 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
   readonly baseModel: boolean;
   /** How a chat input renders, or null when drowse-core has no grammar for this family. */
   readonly promptFormat: PromptFormat | null;
+  /** What the session holds that the next generation may reuse; every reset goes through it. */
+  readonly sessionPrefix: SessionPrefix;
   private readonly promptTokenizer: PromptTokenizer;
   private prepared: { compiled: CompiledMelatoninSteering; steering: PreparedSteering } | null = null;
   private freed = false;
@@ -241,6 +244,7 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     this.stopTokenIds = new Set(settings.eosTokenIds);
     this.specialTokenIds = settings.specialTokenIds;
     this.baseModel = baseModel;
+    this.sessionPrefix = new SessionPrefix(session);
     const grammar = baseModel ? null : grammarName(model.info.model_type);
     const builtin = grammar === null ? null : renderer.builtinGrammar(grammar);
     this.promptFormat = baseModel
@@ -372,8 +376,9 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     return tokenIds.map((id) => this.tokenizer.decode([id]));
   }
 
+  /** Reset the session, dropping the prefix a generation could reuse. */
   resetSession(): void {
-    this.session.reset();
+    this.sessionPrefix.reset();
   }
 
   async forward(
@@ -442,7 +447,7 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     const values = new Float32Array(layers * positions.length * hidden);
     const end = positions.at(-1)! + 1;
     try {
-      this.session.reset();
+      this.resetSession();
       let filled = 0;
       for (let start = 0; start < end; start += this.prefillChunkSize) {
         const stop = Math.min(start + this.prefillChunkSize, end);
@@ -464,7 +469,7 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
       throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
     } finally {
       prepared.free();
-      this.session.reset();
+      this.resetSession();
     }
     return { layerCount: layers, positionCount: positions.length, hiddenSize: hidden, positions: [...positions], values };
   }

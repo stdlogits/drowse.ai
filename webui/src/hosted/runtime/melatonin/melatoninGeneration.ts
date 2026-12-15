@@ -22,6 +22,7 @@ import {
 } from "./drowseSampler";
 import type { PromptPlan, RenderedPrompt } from "./promptIds";
 import type { PreparedHooksPort, PreparedSteering, SteeringGateBindings, SteeringProgramPort, TensorReadPort } from "./steering";
+import { prefillEnd, prefillIdentity, type SessionPrefixPort } from "./sessionPrefix";
 import {
   type CapturedGenerationRow,
   type ClassifiedGenerationRow,
@@ -81,6 +82,8 @@ export interface MelatoninGenerationEngine {
   stopStrings?(plan: PromptPlan, stop: readonly string[]): string[];
   decode(tokenIds: readonly number[]): string;
   resetSession(): void;
+  /** The session's reusable prefix (`sessionPrefix.ts`); without it every generation resets. */
+  readonly sessionPrefix?: SessionPrefixPort;
   forward(
     tokenIds: readonly number[],
     hooks: PreparedHooksPort | null,
@@ -184,17 +187,22 @@ export async function streamMelatoninGeneration(
   };
 
   try {
-    engine.resetSession();
+    // The session keeps what it can of the last prompt's prefill under the same program
+    // (`sessionPrefix.ts`), and the prefill runs from there to the chunk grid and on it.
+    const prefix = engine.sessionPrefix ?? null;
+    const chunk = engine.prefillChunkSize;
+    const reused = prefix === null ? (engine.resetSession(), 0) : prefix.begin(promptIds, prefillIdentity(plan), chunk);
     steering?.reset();
     // Prefill, in chunks split where a steering-position span starts or ends.
     const prefillStart = now();
     let forward: MelatoninForwardResult | null = null;
-    for (const [start, end] of prefillPieces(promptIds.length, engine.prefillChunkSize, steering ? spans : null)) {
+    for (const [start, end] of prefillPieces(promptIds.length, chunk, steering ? spans : null, reused)) {
       if (stopRequested()) break;
       throwIfAborted(plan.signal);
       const last = end === promptIds.length;
       steering?.begin(true, thinking.active, 0, inSpans(spans, start));
       forward = await engine.forward(promptIds.slice(start, end), hooks, last ? "last" : "none");
+      prefix?.prefilled(promptIds, start, end);
       if (last && steering?.hasGates) await steering.score(forward.reads);
     }
     const prefillSeconds = (now() - prefillStart) / 1000;
@@ -282,7 +290,7 @@ export async function streamMelatoninGeneration(
       usage,
       meanLogprob,
       meanSurprise: meanLogprob === null ? null : -meanLogprob,
-      prefillTokensPerSecond: rate(promptIds.length, prefillSeconds),
+      prefillTokensPerSecond: rate(promptIds.length - reused, prefillSeconds),
       decodeTokensPerSecond: rate(decodeForwards, decodeSeconds),
     };
   } catch (error) {
@@ -291,18 +299,21 @@ export async function streamMelatoninGeneration(
   }
 }
 
-/** The prefill's forwards `[start, end)`: chunks of `chunk` positions, cut again at every span
- *  boundary so each forward lies wholly inside or outside the steering positions. */
+/** The prefill's forwards `[start, end)` from `from` (the position a reused prefix ends at): up
+ *  to the chunk grid and on it, cut again at every span boundary so each forward lies wholly
+ *  inside or outside the steering positions. (A generation with spans never reuses a prefix, so
+ *  its prefill starts at 0.) */
 export function prefillPieces(
   length: number,
   chunk: number,
   spans: readonly SteeringPositionSpan[] | null,
+  from = 0,
 ): [number, number][] {
-  const cuts = new Set<number>([0, length]);
-  for (let at = chunk; at < length; at += chunk) cuts.add(at);
+  const cuts = new Set<number>([from, length]);
+  for (let at = prefillEnd(from, length, chunk); at < length; at += chunk) cuts.add(at);
   for (const [start, end] of spans ?? []) {
-    if (start > 0 && start < length) cuts.add(start);
-    if (end > 0 && end < length) cuts.add(end);
+    if (start > from && start < length) cuts.add(start);
+    if (end > from && end < length) cuts.add(end);
   }
   const points = [...cuts].sort((a, b) => a - b);
   const pieces: [number, number][] = [];

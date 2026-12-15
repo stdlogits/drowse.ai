@@ -513,6 +513,171 @@ try {
     assert.equal(lastContentIndex([], new Set(), decode), 0);
   }
 
+  // Prefix reuse: the session keeps the prompt positions the last generation's prefill wrote in
+  // forwards of more than four tokens, under the same prefill identity; the next generation
+  // truncates to what it shares with them and prefills from there to the chunk grid and on it, so
+  // its last forward is the fresh prefill's, and its first is never a matrix-vector one where the
+  // fresh prefill's is not.
+  {
+    const { SessionPrefix, prefillIdentity, reusableStart } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/sessionPrefix.ts");
+    const both = { prompt: true, generated: true, thinking: true, response: true, first_n: null, after_n: null, gate: null };
+    const vectorProgram = (alpha) => {
+      const factors = new core.WhitenerFactors();
+      const identity = Float64Array.from({ length: 16 }, (_, index) => (index % 5 === 0 ? 1 : 0));
+      for (const layer of [0, 1]) factors.addLayer(layer, [0, 0, 0, 0], identity, [1, 1, 1, 1], 1e-3);
+      const composer = new core.Composer(2, { 0: [0, 0, 0, 0], 1: [0, 0, 0, 0] }, factors.finish());
+      composer.addVector("a", { 0: [1, 0, 0, 0], 1: [1, 0, 0, 0] }, alpha, { control: both });
+      return { program: composer.finish(), gates: {} };
+    };
+    const fakeSession = ({ truncateThrows = false } = {}) => ({
+      log: [],
+      reset() { this.log.push("reset"); },
+      truncate(length) {
+        if (truncateThrows) throw new Error("a recurrent layout rewinds only to 0 or its position");
+        this.log.push(`truncate ${length}`);
+      },
+    });
+    const prefixEngine = (model, { chunk = 8, truncateThrows = false } = {}) => {
+      const session = fakeSession({ truncateThrows });
+      const prefix = new SessionPrefix(session);
+      const prepared = new Map();
+      return {
+        ...engineFor(model, PreparedSteering, { chunk }),
+        session,
+        sessionPrefix: prefix,
+        resetSession() { prefix.reset(); },
+        async prepareSteering(compiled) {
+          if (!prepared.has(compiled)) prepared.set(compiled, await PreparedSteering.prepare(model, compiled.program, compiled.gates));
+          return prepared.get(compiled);
+        },
+      };
+    };
+    const turn = (engine, prompt, hookProgram = null) => run(streamMelatoninGeneration, engine, {
+      input: { kind: "raw", prompt },
+      sampling: { temperature: 0, max_tokens: 2 },
+      hookProgram,
+    });
+    const ids = (from, to) => Array.from({ length: to - from }, (_, index) => (from + index) % 3);
+    const text = (length) => "abc".repeat(12).slice(0, length);
+    const spans = (model) => model.forwards.filter((entry) => entry.logits === "none" || entry.ids.length > 1);
+
+    // The start: the shared prefix below the prompt's last position, backed off when the forward
+    // to the grid line would be four tokens or fewer (chunk 8).
+    assert.equal(reusableStart(ids(0, 10), ids(0, 20), 8), 10);
+    assert.equal(reusableStart(ids(0, 12), ids(0, 20), 8), 11);
+    assert.equal(reusableStart(ids(0, 16), ids(0, 30), 8), 16);
+    assert.equal(reusableStart(ids(0, 20), ids(0, 20), 8), 16);
+    assert.equal(reusableStart(ids(0, 10), ids(0, 12), 8), 8);
+    assert.equal(reusableStart([...ids(0, 9), 4], ids(0, 20), 8), 9);
+    assert.equal(reusableStart(ids(0, 3), ids(0, 4), 4), 0);
+
+    // Unsteered, chunk 8. Turn 1 (14 tokens) prefills [0, 8) and [8, 14) and keeps all 14. Turn 2
+    // (26) shares them: the forward [14, 16) would be two tokens, so it starts at 11, then runs
+    // [16, 24) and [24, 26); that last forward is two tokens, so the session keeps 24. Turn 3 (30)
+    // starts there.
+    {
+      const model = new ScriptedModel({ next: () => 1 });
+      const engine = prefixEngine(model);
+      await turn(engine, text(14));
+      assert.deepEqual(spans(model).map((entry) => entry.ids.length), [8, 6]);
+      assert.deepEqual(engine.session.log, ["reset"]);
+      assert.equal(engine.sessionPrefix.held, 14);
+      model.forwards.length = 0;
+      await turn(engine, `${text(14)}xxabcabcabca`);
+      assert.deepEqual(engine.session.log, ["reset", "truncate 11"]);
+      assert.deepEqual(spans(model).map((entry) => [entry.ids.length, entry.logits]), [[5, "none"], [8, "none"], [2, "last"]]);
+      assert.deepEqual(spans(model)[0].ids, encode(`${text(14)}xx`.slice(11, 16)));
+      assert.equal(engine.sessionPrefix.held, 24);
+      model.forwards.length = 0;
+      await turn(engine, `${text(14)}xxabcabcabcabbbb`);
+      assert.deepEqual(engine.session.log.slice(2), ["truncate 24"]);
+      assert.deepEqual(spans(model).map((entry) => entry.ids.length), [6]);
+      // A prompt that shares less truncates further back, and one that shares nothing resets.
+      await turn(engine, `${text(10)}xxxxxxxx`);
+      assert.deepEqual(engine.session.log.slice(3), ["truncate 10"]);
+      await turn(engine, "xabc");
+      assert.deepEqual(engine.session.log.slice(4), ["reset"]);
+    }
+
+    // Steering: the same program's JSON (another object) reuses; another program resets, and so
+    // does going back to unsteered.
+    {
+      const model = new ScriptedModel({ next: () => 1 });
+      const engine = prefixEngine(model);
+      const first = vectorProgram(0.8);
+      const same = vectorProgram(0.8);
+      const other = vectorProgram(0.5);
+      assert.notEqual(first.program, same.program);
+      assert.equal(prefillIdentity({ hookProgram: first }), prefillIdentity({ hookProgram: same }));
+      assert.notEqual(prefillIdentity({ hookProgram: first }), prefillIdentity({ hookProgram: other }));
+      await turn(engine, text(14), first);
+      await turn(engine, text(20), same);
+      assert.deepEqual(engine.session.log, ["reset", "truncate 11"]);
+      await turn(engine, text(24), other);
+      assert.deepEqual(engine.session.log.slice(2), ["reset"]);
+      await turn(engine, text(28), null);
+      assert.deepEqual(engine.session.log.slice(3), ["reset"]);
+    }
+
+    // No reuse and no prefix left behind: a program with declared state (curved feet), position
+    // targeting, a program without its JSON. A forward of four tokens or fewer, or one that does
+    // not continue what the session holds, adds nothing.
+    {
+      assert.equal(prefillIdentity({ hookProgram: { program: { stateLens: Uint32Array.of(3), toJson: () => "{}" } } }), null);
+      assert.equal(prefillIdentity({ hookProgram: { program: { stateLens: new Uint32Array(0) } } }), null);
+      assert.equal(prefillIdentity({ position_spans: [{ start: 0, end: 1 }] }), null);
+      assert.equal(prefillIdentity({ hookProgram: null }), "");
+      const session = fakeSession();
+      const prefix = new SessionPrefix(session);
+      assert.equal(prefix.begin(ids(0, 12), "", 8), 0);
+      prefix.prefilled(ids(0, 12), 0, 8);
+      prefix.prefilled(ids(0, 12), 8, 12);
+      assert.equal(prefix.held, 8);
+      prefix.prefilled(ids(0, 12), 9, 12);
+      assert.equal(prefix.held, 8);
+      assert.equal(prefix.begin(ids(0, 20), null, 8), 0);
+      prefix.prefilled(ids(0, 20), 0, 8);
+      assert.equal(prefix.held, 0);
+      assert.equal(prefix.begin(ids(0, 24), null, 8), 0);
+      assert.deepEqual(session.log, ["reset", "reset", "reset"]);
+    }
+
+    // melatonin refuses the truncation (a recurrent layout): the session resets instead.
+    {
+      const model = new ScriptedModel({ next: () => 1 });
+      const engine = prefixEngine(model, { truncateThrows: true });
+      await turn(engine, text(14));
+      model.forwards.length = 0;
+      await turn(engine, text(20));
+      assert.deepEqual(engine.session.log, ["reset", "reset"]);
+      assert.deepEqual(model.forwards[0].ids, encode(text(8)));
+    }
+
+    // Another use of the session (fitting capture goes through `resetSession`) drops the prefix.
+    {
+      const model = new ScriptedModel({ next: () => 1 });
+      const engine = prefixEngine(model);
+      await turn(engine, text(14));
+      engine.resetSession();
+      assert.equal(engine.sessionPrefix.held, 0);
+      await turn(engine, text(20));
+      assert.deepEqual(engine.session.log, ["reset", "reset", "reset"]);
+    }
+
+    // A prefill stopped between forwards keeps only the forwards that ran.
+    {
+      const model = new ScriptedModel({ next: () => 1 });
+      const engine = prefixEngine(model);
+      let forwards = 0;
+      const forward = engine.forward;
+      engine.forward = async (...args) => { forwards += 1; return forward(...args); };
+      await streamMelatoninGeneration(engine, { input: { kind: "raw", prompt: text(20) }, sampling: greedy }, () => {}, () => forwards >= 2);
+      assert.equal(engine.sessionPrefix.held, 16);
+      await turn(engine, text(22));
+      assert.deepEqual(engine.session.log, ["reset", "truncate 16"]);
+    }
+  }
+
   console.log("melatonin generation: ok");
 } finally {
   await server.close();

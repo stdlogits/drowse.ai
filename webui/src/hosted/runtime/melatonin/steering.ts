@@ -34,6 +34,10 @@ export interface SteeringProgramPort {
   /** The program's writes and gate reads after drowse-core's replay reducers (a node replay's
    *  unit activity). */
   toActivityWire(plan: ActivityPlan, sites: MelatoninSites, sparseDown?: SparseDown | null): SteeringWirePort & { readonly stateSlot: string };
+  /** One foot length per curved write's state (a program with state never reuses a prefix). */
+  readonly stateLens?: ArrayLike<number>;
+  /** The program as byte-stable JSON: the prefill identity a reused prefix is keyed on. */
+  toJson?(): string;
 }
 
 /** The slice of a `MelatoninWire` a generation drives. */
