@@ -80,9 +80,9 @@ The steering grammar and the fit are drowse's own: `@stdlogits/drowse/core`
 is drowse-core's wasm build (wasm-bindgen, `--target web`), the same Rust the
 Python engine calls as `drowse._core`. `src/hosted/runtime/drowseCore.ts` loads
 it once per context: the workers fetch the `.wasm` from beside the module (Vite
-emits it as an asset; the service worker precaches it), and Vite's SSR runner,
-which the script tests use, reads the bytes instead. The page itself never loads
-it. `steeringExpression.ts` awaits the load at the top level, so a runtime worker
+emits it as an asset that loads on demand, and offline setup caches it with the
+runtime's app code), and Vite's SSR runner, which the script tests use, reads the
+bytes instead. The page itself never loads it. `steeringExpression.ts` awaits the load at the top level, so a runtime worker
 entry imports `src/hosted/runtime/workerInbox.ts` first: with that await in its
 graph the worker receives messages before the runtime listens, and the inbox
 holds them until it does. The fitting worker loads the core on its first job.

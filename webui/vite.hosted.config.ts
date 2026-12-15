@@ -257,7 +257,7 @@ const offlineRuntimeAssets: Plugin = {
   enforce: "post",
   generateBundle(_, bundle) {
     const assets = Object.keys(bundle).filter(name =>
-      /^assets\/(?:App|browser\.worker|registry|drowse-web-llm)-[^/]+\.(?:css|js)$/u.test(name)
+      /^assets\/(?:(?:App|browser\.worker|fitting\.worker|registry|drowse-web-llm)-[^/]+\.(?:css|js)|drowse_core_wasm_bg-[^/]+\.wasm)$/u.test(name)
     ).sort();
     this.emitFile({
       type: "asset",
@@ -351,6 +351,8 @@ export default defineConfig({
           "assets/App-*.js",
           "assets/browser.worker-*.js",
           "assets/fitting.worker-*.js",
+          // drowse-core (about 1 MB with the fit surface) loads with the app and its workers.
+          "assets/drowse_core_wasm_bg-*.wasm",
           // Runtime registries are shared with the app shell and must remain available offline.
           "assets/drowse-web-llm-*.js",
           "social/**",
@@ -388,7 +390,7 @@ export default defineConfig({
           },
           {
             urlPattern:
-              /\/assets\/(?:App|browser\.worker|fitting\.worker|registry|drowse-web-llm)-[^/]+\.(?:css|js)$/,
+              /\/assets\/(?:(?:App|browser\.worker|fitting\.worker|registry|drowse-web-llm)-[^/]+\.(?:css|js)|drowse_core_wasm_bg-[^/]+\.wasm)$/,
             handler: "CacheFirst",
             options: {
               cacheName: "drowse-hosted-on-demand-assets-v1",

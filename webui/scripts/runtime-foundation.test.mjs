@@ -729,7 +729,10 @@ try {
     const fetched = [];
     let activeFetches = 0;
     let peakFetches = 0;
-    let manifest = { assets: ["/assets/browser.worker-abc.js", "/assets/drowse-web-llm-def.js", "/assets/App-ghi.css"] };
+    let manifest = { assets: [
+      "/assets/browser.worker-abc.js", "/assets/drowse-web-llm-def.js", "/assets/App-ghi.css",
+      "/assets/fitting.worker-jkl.js", "/assets/drowse_core_wasm_bg-mno.wasm",
+    ] };
     let missing = false;
     let wrongMime = false;
     let networkFailed = false;
@@ -751,7 +754,8 @@ try {
       await new Promise(resolve => setTimeout(resolve, 10));
       activeFetches -= 1;
       return new Response("module", { status: missing ? 404 : 200, headers: {
-        "Content-Type": wrongMime ? "text/html" : path.endsWith(".css") ? "text/css" : "text/javascript",
+        "Content-Type": wrongMime ? "text/html" : path.endsWith(".css") ? "text/css"
+          : path.endsWith(".wasm") ? "application/wasm" : "text/javascript",
       } });
     };
     try {
@@ -762,7 +766,10 @@ try {
       fetched.length = 0;
       await cacheOfflineRuntimeAssets();
       assert.deepEqual(fetched, ["/runtime-assets.json"]);
-      for (const path of ["https://outside.test/assets/App-abc.js", "/assets/App-%2fsecret.js", "/assets/App-abc.js?other=1", "/models/weights.bin"]) {
+      for (const path of [
+        "https://outside.test/assets/App-abc.js", "/assets/App-%2fsecret.js", "/assets/App-abc.js?other=1",
+        "/models/weights.bin", "/assets/App-abc.wasm", "/assets/drowse_core_wasm_bg-abc.js",
+      ]) {
         manifest = { assets: [path] };
         await assert.rejects(cacheOfflineRuntimeAssets(), { code: "APP_MODULE_UNAVAILABLE" });
       }
@@ -772,7 +779,16 @@ try {
       missing = false;
       wrongMime = true;
       await assert.rejects(cacheOfflineRuntimeAssets(), { code: "APP_MODULE_UNAVAILABLE" });
+      // instantiateStreaming takes only application/wasm, so a wasm served as script is refused.
+      manifest = { assets: ["/assets/drowse_core_wasm_bg-new.wasm"] };
       wrongMime = false;
+      const servedAs = globalThis.fetch;
+      globalThis.fetch = async (path) => path.endsWith(".wasm")
+        ? new Response("module", { headers: { "Content-Type": "text/javascript" } })
+        : servedAs(path);
+      await assert.rejects(cacheOfflineRuntimeAssets(), { code: "APP_MODULE_UNAVAILABLE" });
+      globalThis.fetch = servedAs;
+      manifest = { assets: ["/assets/App-new.js"] };
       networkFailed = true;
       await assert.rejects(cacheOfflineRuntimeAssets(), { code: "APP_MODULE_UNAVAILABLE" });
       assert.equal(files.has("/assets/App-new.js"), false);

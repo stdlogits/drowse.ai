@@ -40,7 +40,7 @@ const serviceWorker = await readFile(resolve(root, "sw.js"), "utf8");
 assert.match(serviceWorker, /\.clientsClaim\(\)/u, "first-visit model code must be controlled and cached without a reload");
 const offlineRuntimeManifest = JSON.parse(await readFile(resolve(root, "runtime-assets.json"), "utf8"));
 const offlineRuntimeFiles = (await readdir(resolve(root, "assets"))).filter(name =>
-  /^(?:App|browser\.worker|registry|drowse-web-llm)-[^/]+\.(?:css|js)$/u.test(name)
+  /^(?:(?:App|browser\.worker|fitting\.worker|registry|drowse-web-llm)-[^/]+\.(?:css|js)|drowse_core_wasm_bg-[^/]+\.wasm)$/u.test(name)
 ).map(name => `/assets/${name}`).sort();
 assert.deepEqual(offlineRuntimeManifest.assets, offlineRuntimeFiles, "offline model setup must include its exact app-code closure");
 const headers = await readFile(resolve(root, "_headers"), "utf8");
@@ -148,9 +148,9 @@ for (const url of precacheUrls) {
 const precacheFile = url => url === "app" ? "app-shell.html" : url;
 assert.ok(precacheUrls.includes("app") && !precacheUrls.includes("app-shell.html"), "the app shell must be precached as /app");
 const precacheBytes = (await Promise.all(precacheUrls.map(url => stat(resolve(root, precacheFile(url)))))).reduce((sum, file) => sum + file.size, 0);
-// drowse-core's wasm (about 1 MB since it carries the fit surface, 285 KB before) is precached with
-// the rest of the wasm, though only the runtime and fitting workers load it.
-assert.ok(precacheBytes < 2.9 * 1024 * 1024, `service worker precache grew to ${precacheBytes} bytes`);
+// drowse-core's wasm (about 1 MB since it carries the fit surface) loads on demand with the app
+// and its workers, and offline setup caches it with them, so the precache stays the landing's.
+assert.ok(precacheBytes < 2.2 * 1024 * 1024, `service worker precache grew to ${precacheBytes} bytes`);
 assert.doesNotMatch(serviceWorker, /url:"assets\/[^"]+",revision:"/, "content-hashed assets must not carry a revision");
 for (const cache of ["drowse-hosted-on-demand-assets-v1", "drowse-hosted-sae-descriptions-v1"]) {
   assert.match(serviceWorker, new RegExp(`cacheName:"${cache}",(?:matchOptions:\\{[^}]*\\},)?plugins:\\[new [A-Za-z_$][\\w$]*\\.ExpirationPlugin\\(`), `${cache} must be bounded`);
@@ -252,7 +252,7 @@ assert.ok(
   !serviceWorker.includes(`url:"assets/${runtimeWorkers[0]}"`),
   "hosted service worker must not download the browser worker on the landing page",
 );
-for (const pattern of [/^App-.*\.(?:css|js)$/u, /^fitting\.worker-.*\.js$/u]) {
+for (const pattern of [/^App-.*\.(?:css|js)$/u, /^fitting\.worker-.*\.js$/u, /^drowse_core_wasm_bg-.*\.wasm$/u]) {
   for (const name of assets.filter((asset) => pattern.test(asset))) {
     assert.ok(
       !serviceWorker.includes(`url:"assets/${name}"`),
