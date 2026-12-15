@@ -58,6 +58,9 @@ CASES = [
     ("units", "!neuron/L1n3 + !head/L2h0"),
     ("windows", "4 a@after:4 + 0.5 !b@first:3 + 2 c@prompt"),
     ("gated", "4 a@when:neuron/L1n3>=0.05 + 0.5 !b@when:head/L1h1>0.5 + 2 c@after:4"),
+    # Units ablated under gates on their own taps: a tap reads the unit before the forward's
+    # writes (drowse decision 12), so the gate sees the unablated activation.
+    ("self-gated", "!neuron/L1n3@when:neuron/L1n3>=0.05 + !head/L2h0@when:head/L2h0>0.5 + 4 a@after:2"),
 ]
 
 
