@@ -10,12 +10,16 @@ import { collectPackArtifacts } from "./assemble-hosted-pack.mjs";
 import { readCoreManifoldSource } from "./hosted-core-manifold-source.mjs";
 import { nativeFitModel } from "./hosted-native-models.mjs";
 import { fitNativeNeutralWhitener } from "./neutral-whitener-node.mjs";
+import { lockPackBinding } from "./hosted-pack-binding.mjs";
 
 const options = parseArguments(process.argv.slice(2));
 if (!options) {
   throw new Error(
     "usage: validate-hosted-core-pack.mjs MODEL_ID PACK_DIR [--runtime-lock PATH] [--neutral-rows FILE]\n" +
-    "  --neutral-rows  build_hosted_packs.py's core/neutral-rows.safetensors: refit the whitener from it",
+    "       [--weights-sha256 HEX]\n" +
+    "  --neutral-rows    build_hosted_packs.py's core/neutral-rows.safetensors: refit the whitener from it\n" +
+    "  --weights-sha256  a pending lock model's converted files' digest (convert_f16_artifacts.py lock-entry.json)\n" +
+    "Every sidecar and archive in the pack binds the model identity (modelIdentitySha256).",
   );
 }
 const { modelId, input } = options;
@@ -28,21 +32,15 @@ const runtimeLockPath = options.runtimeLock
   : resolve(repositoryRoot, "browser-runtime/runtime-lock.json");
 const { value: runtimeLock } = await readRuntimeLock(runtimeLockPath);
 const runtimeLockSource = options.runtimeLock ? "override" : "repository";
-const lock = runtimeLock.models.find((entry) => entry.id === modelId);
-if (!lock) throw new Error(`unknown runtime-lock model ${modelId}`);
-const runtimeIdentity = {
-  sourceModel: lock.sourceRepository,
-  sourceRevision: lock.sourceRevision,
-  convertedManifestSha256: lock.manifestSha256,
-  quantization: lock.quantization,
-  tokenizerSha256: lock.tokenizerSha256,
-  chatTemplateSha256: lock.chatTemplateSha256,
-  modelLibrarySha256: lock.librarySha256,
-  runtimeAbi: runtimeLock.runtimeAbi,
-  hookAbi: runtimeLock.hookAbi,
-  hiddenSize: lock.hiddenSize,
-  layerMap: [...lock.layerMap],
-};
+const binding = lockPackBinding(runtimeLock, modelId, { weightsSha256: options.weightsSha256 });
+const { lock } = binding;
+// Every sidecar and archive of the pack names the model identity.
+function requireBinding(identitySha256, contextBindingSha256OrNull, contextTokens, label) {
+  assert.equal(identitySha256, binding.modelIdentitySha256, `${label} binds ${identitySha256}, not the model identity`);
+  if (contextBindingSha256OrNull !== null) {
+    assert.equal(contextBindingSha256OrNull, binding.contextBinding(contextTokens), `${label}'s context binding`);
+  }
+}
 
 const vite = await createServer({
   root: webuiRoot,
@@ -53,21 +51,16 @@ const vite = await createServer({
 });
 try {
   const [{
-    contextBindingSha256,
-    runtimeIdentitySha256,
-  }, {
     decodeFp32Safetensors,
   }, {
     validateDrowseArchive,
   }, {
     BrowserFeasibilityCorePackCompiler,
   }] = await Promise.all([
-    vite.ssrLoadModule("/src/lib/runtime/catalog.ts"),
     vite.ssrLoadModule("/src/hosted/artifacts/safetensors.ts"),
     vite.ssrLoadModule("/src/hosted/artifacts/drowseArchive.ts"),
     vite.ssrLoadModule("/src/hosted/runtime/browserCorePack.ts"),
   ]);
-  const identitySha256 = runtimeIdentitySha256(runtimeIdentity);
   const tensorSha256ByContext = {};
   const sidecarSha256ByContext = {};
   const ridgeByContext = {};
@@ -94,10 +87,11 @@ try {
       "tensors_sha256",
     ]);
     assert.equal(sidecar.format_version, 1);
-    assert.equal(sidecar.runtime_identity_sha256, identitySha256);
-    assert.equal(
+    requireBinding(
+      sidecar.runtime_identity_sha256,
       sidecar.context_binding_sha256,
-      contextBindingSha256(identitySha256, contextTokens),
+      contextTokens,
+      `${contextTokens}/neutral-whitener.json`,
     );
     assert.equal(sidecar.hidden_size, lock.hiddenSize);
     assert.deepEqual(sidecar.layer_map, lock.layerMap);
@@ -144,9 +138,14 @@ try {
     const verified = await validateDrowseArchive(new Blob([archiveBytes]));
     assert.equal(verified.fittedArtifacts.length, 1);
     assert.equal(verified.fittedArtifacts[0].modelId, lock.sourceRepository);
-    assert.equal(verified.fittedArtifacts[0].modelFingerprint, identitySha256);
-    assert.equal(verified.fittedArtifacts[0].variant, "raw");
     const context = path.split("/")[0];
+    requireBinding(
+      verified.fittedArtifacts[0].modelFingerprint,
+      verified.fittedArtifacts[0].contextBindingSha256,
+      Number(context),
+      `manifolds/${path}`,
+    );
+    assert.equal(verified.fittedArtifacts[0].variant, "raw");
     const identity = verified.primaryIdentity.join("/");
     const identities = identitiesByContext.get(context) ?? new Set();
     assert.ok(!identities.has(identity), `context ${context} repeats ${identity}`);
@@ -184,6 +183,7 @@ try {
       : `${modelId} has no native neutral pass: its core pack carries no neutral statistics`);
   if (recordBytes !== null) {
     const record = JSON.parse(recordBytes.toString("utf8"));
+    requireBinding(record.runtime_identity_sha256, null, null, "neutral-statistics.json");
     coreArtifacts.push(
       artifact("neutral-statistics.json", recordBytes),
       artifact(record.tensor_file, await readFile(resolve(directory, record.tensor_file))),
@@ -220,24 +220,15 @@ try {
   assert.deepEqual(actualArtifacts.files.map((file) => file.path).sort(),
     coreArtifacts.map((entry) => entry.manifest.path).sort(),
     "core pack contains files outside the validated artifact closure");
-  const contextProfiles = lock.contextProfiles.map((contextTokens) => ({
-    contextTokens,
-    bindingSha256: contextBindingSha256(identitySha256, contextTokens),
-  }));
   const requiredCorePack = {
     files: coreArtifacts.map((entry) => entry.manifest),
   };
   for (const contextTokens of lock.contextProfiles) {
+    // The app's loader, as a load of this model reads the pack.
     const compiler = await BrowserFeasibilityCorePackCompiler.load({
-      model: { id: modelId },
-      variant: {
-        id: `${modelId}-${lock.quantization}`,
-        structuredHookProfile: lock.structuredHookProfile,
-        thinkingProfile: lock.thinkingProfile,
-        runtimeIdentity,
-        runtimeIdentitySha256: identitySha256,
-        contextProfiles,
-      },
+      model: { id: modelId, modelType: lock.modelType === "base" ? "base" : "chat" },
+      variant: binding.variant(),
+      prefillChunkSize: lock.prefillChunkSize,
       requiredCorePack,
       contextTokens,
       artifacts: coreArtifacts,
@@ -266,7 +257,7 @@ try {
   process.stdout.write(`${JSON.stringify({
     modelId,
     runtimeLockSource,
-    identitySha256,
+    modelIdentitySha256: binding.modelIdentitySha256,
     tensorSha256ByContext,
     manifoldSha256ByPath,
     manifolds: [...manifoldIdentities].sort(),
@@ -280,7 +271,7 @@ try {
 
 function parseArguments(args) {
   const positional = [];
-  const flags = { "--runtime-lock": null, "--neutral-rows": null };
+  const flags = { "--runtime-lock": null, "--neutral-rows": null, "--weights-sha256": null };
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
     if (!(argument in flags)) {
@@ -298,6 +289,7 @@ function parseArguments(args) {
     input: positional[1],
     runtimeLock: flags["--runtime-lock"],
     neutralRows: flags["--neutral-rows"],
+    weightsSha256: flags["--weights-sha256"],
   };
 }
 

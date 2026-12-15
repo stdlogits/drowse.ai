@@ -7,44 +7,36 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createServer } from "vite";
 import { verifyArtifactFile } from "./verify-artifact-file.mjs";
+import { lockPackBinding } from "./hosted-pack-binding.mjs";
 
 const exec = promisify(execFile);
 const webuiRoot = resolve(import.meta.dirname, "..");
 const repositoryRoot = resolve(webuiRoot, "..");
-const runtimeScript = resolve(
-  import.meta.dirname,
-  "browser-instrument-runtime.mjs",
-);
-await exec(process.execPath, ["--check", runtimeScript]);
-assert.match(await readFile(runtimeScript, "utf8"), /\.\.\.executionProfiles/);
-assert.match(await readFile(runtimeScript, "utf8"), /--jlens-layer-limit/);
-// The repository lock with qwen3-1.7b's library-bound fields filled, as a W4 candidate lock is.
+// The repository lock: qwen3-1.7b is resolved (packs bind its model identity). A pending model
+// (gpt2-base with no converted revision or weights digest yet) is made from it below.
 const runtimeLock = JSON.parse(
   await readFile(
     resolve(repositoryRoot, "browser-runtime/runtime-lock.json"),
     "utf8",
   ),
 );
-for (const model of runtimeLock.models) {
-  model.manifestSha256 ??= "c".repeat(64);
-  model.librarySha256 ??= "d".repeat(64);
-}
 const lock = runtimeLock.models.find(
   (entry) => entry.id === "qwen3-1.7b",
 );
-const runtimeIdentity = {
-  sourceModel: lock.sourceRepository,
-  sourceRevision: lock.sourceRevision,
-  convertedManifestSha256: lock.manifestSha256,
-  quantization: lock.quantization,
-  tokenizerSha256: lock.tokenizerSha256,
-  chatTemplateSha256: lock.chatTemplateSha256,
-  modelLibrarySha256: lock.librarySha256,
-  runtimeAbi: runtimeLock.runtimeAbi,
-  hookAbi: runtimeLock.hookAbi,
-  hiddenSize: lock.hiddenSize,
-  layerMap: [...lock.layerMap],
-};
+const binding = lockPackBinding(runtimeLock, lock.id);
+const fingerprint = binding.modelIdentitySha256;
+assert.deepEqual(
+  binding.variant().contextProfiles.map((profile) => profile.bindingSha256),
+  lock.contextProfiles.map((contextTokens) => binding.contextBinding(contextTokens)),
+);
+const pendingLock = structuredClone(runtimeLock);
+Object.assign(pendingLock.models.find((entry) => entry.id === "gpt2-base"), { convertedRevision: null, weightsSha256: null });
+assert.throws(() => lockPackBinding(pendingLock, "gpt2-base"), /pending in the runtime lock/);
+assert.equal(lockPackBinding(pendingLock, "gpt2-base", { weightsSha256: "e".repeat(64) }).pending, true);
+assert.throws(
+  () => lockPackBinding(runtimeLock, lock.id, { weightsSha256: "e".repeat(64) }),
+  /is not the lock's/,
+);
 const vite = await createServer({
   root: webuiRoot,
   configFile: false,
@@ -53,43 +45,13 @@ const vite = await createServer({
   server: { middlewareMode: true, watch: null },
 });
 let encodeFp32Safetensors;
-let fingerprint;
 try {
-  const runtimeWorker = await vite.transformRequest(
-    "/scripts/hosted-instrument-runtime.worker.ts",
-  );
-  assert.ok(
-    runtimeWorker?.code.includes(
-      "structuredHookProfile: event.data.structuredHookProfile",
-    ),
-  );
-  assert.ok(
-    runtimeWorker.code.includes("thinkingProfile: event.data.thinkingProfile"),
-  );
-  assert.ok(runtimeWorker.code.includes("setSaeDictionary"));
-  assert.ok(runtimeWorker.code.includes("standard-v5 or standard-v5-residual"));
-  assert.ok(
-    runtimeWorker.code.includes("exact full-vocabulary R-lens readout"),
-  );
-  assert.ok(runtimeWorker.code.includes("exact full-dictionary SAE readout"));
-  assert.ok(runtimeWorker.code.includes("artifact_staging"));
-  assert.ok(runtimeWorker.code.includes("prior_step_gated_generation"));
-  assert.ok(runtimeWorker.code.includes("token_milestone"));
-  assert.ok(runtimeWorker.code.includes("activationTransitionIndices"));
-  assert.ok(runtimeWorker.code.includes("timedStep"));
-  assert.ok(runtimeWorker.code.includes("maxComputeWorkgroupSizeX"));
-  assert.ok(runtimeWorker.code.includes("maxComputeInvocationsPerWorkgroup"));
-  assert.ok(runtimeWorker.code.includes("diagnosticJlensLayerLimit"));
-  assert.ok(runtimeWorker.code.includes("limitJlensLayers"));
-  assert.ok(runtimeWorker.code.includes("referenceCapture"));
-  assert.ok(runtimeWorker.code.includes("inputIds.length !== generation.usage.promptTokens"));
   ({ encodeFp32Safetensors } = await vite.ssrLoadModule(
     "/src/hosted/artifacts/safetensors.ts",
   ));
-  const { runtimeIdentitySha256 } = await vite.ssrLoadModule(
-    "/src/lib/runtime/catalog.ts",
-  );
-  fingerprint = runtimeIdentitySha256(runtimeIdentity);
+  const { modelIdentitySha256 } = await vite.ssrLoadModule("/src/lib/runtime/catalog.ts");
+  // The tools' digest is the app's.
+  assert.equal(modelIdentitySha256(binding.modelIdentity), fingerprint);
 } finally {
   await vite.close();
 }
@@ -97,21 +59,6 @@ try {
 const root = await mkdtemp(join(tmpdir(), "drowse-instrument-validator-"));
 const candidateLock = join(root, "candidate-runtime-lock.json");
 await writeFile(candidateLock, JSON.stringify(runtimeLock));
-const invalidRuntimeLock = join(root, "invalid-runtime-lock.json");
-await writeFile(invalidRuntimeLock, JSON.stringify({ ...runtimeLock, runtimeAbi: "unsupported" }));
-await assert.rejects(
-  exec(process.execPath, [runtimeScript,
-    "--model-id", lock.id,
-    "--model-directory", root,
-    "--model-library", join(root, "model.wasm"),
-    "--webllm", join(root, "webllm.js"),
-    "--core-directory", root,
-    "--jlens-directory", root,
-    "--sae-directory", root,
-    "--runtime-lock", invalidRuntimeLock,
-  ]),
-  /runtime lock has an unsupported schema or ABI/,
-);
 const integrityFixture = join(root, "integrity.bin");
 const integrityBytes = Buffer.from("verified instrument artifact");
 await writeFile(integrityFixture, integrityBytes);
@@ -216,6 +163,29 @@ const valid = await exec(process.execPath, [script, lock.id, "sae", sae, "--runt
 const result = JSON.parse(valid.stdout);
 assert.equal(result.descriptor.features, 2);
 assert.equal(result.descriptor.layer, 16);
+assert.equal(result.modelIdentitySha256, fingerprint);
+
+// The same pack bound to another model identity.
+for (const [name, modelFingerprint, accepted] of [
+  ["foreign-sae-pack", "f".repeat(64), false],
+]) {
+  const directory = join(root, name);
+  await mkdir(join(directory, "packs", "sae"), { recursive: true });
+  const manifest = Buffer.from(saeManifest.toString("utf8").replace(fingerprint, modelFingerprint));
+  await Promise.all([
+    writeFile(join(directory, saeTensorName), saeTensor),
+    writeFile(join(directory, "packs/sae/manifest.json"), manifest),
+    writeFile(join(directory, "packs/sae/features.json"), saeFeatures),
+  ]);
+  await writePackManifest(directory, [
+    ["packs/sae/manifest.json", manifest],
+    ["packs/sae/features.json", saeFeatures],
+    [saeTensorName, saeTensor],
+  ]);
+  const run = exec(process.execPath, [script, lock.id, "sae", directory, "--runtime-lock", candidateLock]);
+  if (accepted) assert.equal(JSON.parse((await run).stdout).descriptor.features, 2);
+  else await assert.rejects(run, /SAE_PACK_INVALID|does not match/);
+}
 
 const jlens = join(root, "jlens-pack");
 const jlensRoot = join(jlens, "packs", "jlens");

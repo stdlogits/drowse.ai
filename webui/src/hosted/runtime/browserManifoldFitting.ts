@@ -1,5 +1,3 @@
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
 import baselinePrompts from "@stdlogits/drowse/data/baseline_prompts.json";
 import type { RuntimeProgressEvent, RuntimeServiceRequest } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import type { ExtractRequest, FitManifoldRequest, GenerateManifoldRequest } from "@stdlogits/drowse/webui/lib/types";
@@ -42,27 +40,28 @@ import type { ManifoldDomain } from "@stdlogits/drowse/webui/lib/types";
 import type { BrowserModelLoadRequest } from "./modelBackend";
 import { BrowserFeasibilityCorePackCompiler } from "./browserCorePack";
 import {
-  resolveStructuredHookProfile,
-  type StructuredHookCapacityProfile,
-} from "./structuredHookProfile";
-import {
   browserArtifactProducer,
   type BrowserArtifactProducer,
 } from "./buildProvenance";
+import type { ElicitationPrompt } from "@stdlogits/drowse/core";
 import {
-  prepareWebLlmActivationCaptureRows,
-  WebLlmActivationCaptureSource,
-  type WebLlmCaptureRuntimePort,
-} from "./webLlmActivationCapture";
-import type { DrowseCaptureMessage, DrowseCaptureRow } from "./webLlmEngine";
-import type {
-  WebLlmGeneratedToken,
-  WebLlmGenerationPlan,
-  WebLlmGenerationResult,
-} from "./webLlmGeneration";
-import type { StructuredHookProgramBuffers } from "./structuredHookProgram";
+  prepareActivationCaptureRows,
+  recordedCaptureMatches,
+  ActivationCaptureSource,
+  type CaptureRuntimePort,
+  type PreparedActivationCapture,
+  type RecordedCapture,
+} from "./activationCapture";
+import type { CaptureMessage as DrowseCaptureMessage, CaptureRow as DrowseCaptureRow } from "./generationPlan";
+import { choiceSequences } from "./choiceScoring";
+import type { GenerationInput, GenerationPlan } from "./generationPlan";
+import {
+  type GeneratedToken,
+  type GenerationResult,
+} from "./generationPlan";
+import { MELATONIN_MAX_INTRINSIC_DIM } from "./capabilities";
+import { boundTo, modelPackBinding } from "./packBindings";
 
-const CAPTURE_VERSION = 3;
 const LENGTH_DIRECTIVE = "Answer in one short paragraph.";
 const RESPONSE_MAX_TOKENS = 256;
 const DEFAULT_NAMESPACE = "local";
@@ -70,12 +69,35 @@ const NAME = /^[a-z][a-z0-9._-]{0,63}$/;
 const LABEL = /^[a-z][a-z0-9_-]{0,63}$/;
 const ROLE = /^[a-z0-9._-]+$/;
 
-export interface BrowserAuthoringRuntimePort extends WebLlmCaptureRuntimePort {
+/** The layouts browser fitting produces: what melatonin's steering and curved geometry take
+ *  (`MELATONIN_MAX_INTRINSIC_DIM` authored dimensions, two embedding coordinates each) and the
+ *  rank and node counts the browser has always fitted to, so the same requests fit as before. */
+const BROWSER_FIT_LIMITS = Object.freeze({
+  maxRank: 8,
+  maxIntrinsicDim: MELATONIN_MAX_INTRINSIC_DIM,
+  maxEmbedDim: 2 * MELATONIN_MAX_INTRINSIC_DIM,
+  maxCurveNodes: 32,
+});
+
+/** What fitting runs on: capture, generation and the tokenizer. `P` is the compiled steering the
+ *  engine's generations run (melatonin's prepared program). */
+export interface BrowserAuthoringRuntimePort<P = unknown> extends CaptureRuntimePort {
   streamGeneration(
-    plan: WebLlmGenerationPlan,
-    onToken: (token: WebLlmGeneratedToken) => void | Promise<void>,
-  ): Promise<WebLlmGenerationResult>;
+    plan: GenerationPlan<P>,
+    onToken: (token: GeneratedToken) => void | Promise<void>,
+  ): Promise<GenerationResult>;
   tokenizeText?(text: string): Promise<number[]>;
+  /** A scoring context's render: the conversation with a generation prompt, thinking off (native
+   *  `choice_sequences`). */
+  renderScoringContext?(input: GenerationInput): Promise<number[]>;
+  /** Teacher-forced scoring (native `_score_choice_set`): each sequence's log-probabilities of its
+   *  tokens from its cut on, at temperature 1 under `hookProgram` at rest. */
+  scoreSequences?(request: {
+    sequences: readonly (readonly number[])[];
+    cuts: readonly number[];
+    hookProgram: P | null;
+    signal: AbortSignal;
+  }): Promise<number[][]>;
   exactSaeFitting?(selector: string): Promise<BrowserExactSaeFittingPort | null>;
 }
 
@@ -91,19 +113,19 @@ export interface BrowserManifoldArtifactPort {
   ): Promise<T>;
 }
 
-export interface BrowserManifoldFittingContext {
+export interface BrowserManifoldFittingContext<P = unknown> {
   request: RuntimeServiceRequest;
   loadRequest: BrowserModelLoadRequest;
-  runtime: BrowserAuthoringRuntimePort;
+  runtime: BrowserAuthoringRuntimePort<P>;
   onProgress: (event: RuntimeProgressEvent) => void;
   signal: AbortSignal;
-  compileSteering?: (expression: string) => Promise<StructuredHookProgramBuffers>;
+  compileSteering?: (expression: string) => Promise<P>;
 }
 
 interface BrowserFittingCoordinatorPort {
   fitGeometry(
     plan: BrowserGeometryFittingPlan,
-    source: WebLlmActivationCaptureSource,
+    source: ActivationCaptureSource,
     options: {
       signal?: AbortSignal;
       onProgress?: (progress: BrowserFittingCoordinatorProgress) => void;
@@ -126,7 +148,7 @@ export interface BrowserManifoldFittingDependencies {
   loadExactSae(
     request: BrowserModelLoadRequest,
     selector: string,
-    runtime: BrowserAuthoringRuntimePort,
+    runtime: BrowserAuthoringRuntimePort<unknown>,
   ): Promise<BrowserExactSaeFittingPort | null>;
   buildFittedPack: typeof browserFittedPack;
   buildDiscoverPack: typeof mergedDiscoverManifoldPack;
@@ -188,7 +210,7 @@ export class BrowserManifoldFitting {
     this.fittingWorker?.dispose();
   }
 
-  async request(context: BrowserManifoldFittingContext): Promise<unknown> {
+  async request<P>(context: BrowserManifoldFittingContext<P>): Promise<unknown> {
     if (context.request.service === "manifolds" && context.request.method === "fit") {
       return this.fit(context);
     }
@@ -208,8 +230,8 @@ export class BrowserManifoldFitting {
     );
   }
 
-  private async scoreTemplate(
-    context: BrowserManifoldFittingContext,
+  private async scoreTemplate<P>(
+    context: BrowserManifoldFittingContext<P>,
   ): Promise<ScoreTemplateResponse> {
     if (context.request.args.length !== 3) {
       throw fittingError(
@@ -245,11 +267,11 @@ export class BrowserManifoldFitting {
       context.onProgress,
     ));
     validateTemplateForScoring(template, namespace, name);
-    const tokenizeText = context.runtime.tokenizeText?.bind(context.runtime);
-    if (tokenizeText === undefined) {
+    const runtime = context.runtime;
+    if (!runtime.tokenizeText || !runtime.renderScoringContext || !runtime.scoreSequences) {
       throw fittingError(
         "BROWSER_TEMPLATE_SCORING_UNAVAILABLE",
-        "Exact browser template scoring requires the runtime tokenizer port",
+        "Exact browser template scoring requires the runtime's teacher-forced scoring port",
         501,
       );
     }
@@ -259,99 +281,47 @@ export class BrowserManifoldFitting {
       const templateContext = template.contexts[contextIndex];
       const slotIndex = templateContext.assistant.indexOf(template.slot);
       const assistantPrefix = templateContext.assistant.slice(0, slotIndex);
-      const prefixTokenIds = await tokenizeText(assistantPrefix);
-      const choices: ChoiceScore[] = [];
-      for (let choiceIndex = 0; choiceIndex < template.values.length; choiceIndex += 1) {
-        context.signal.throwIfAborted();
-        const value = template.values[choiceIndex];
-        const fullTokenIds = await tokenizeText(
-          assistantPrefix + value,
-        );
-        const scoreStart = sharedTokenPrefix(prefixTokenIds, fullTokenIds);
-        const scoredTokenIds = fullTokenIds.slice(scoreStart);
-        let sumLogprob = 0;
-        if (scoredTokenIds.length > 0) {
-          const rows: Array<{ tokenId: number | null; replayScore?: {
-            requestedLogprobs: Array<{ tokenId: number; logprob: number }>;
-          } }> = [];
-          const uniqueScoreTokenIds = [...new Set(scoredTokenIds)];
-          await context.runtime.streamGeneration({
-            input: {
-              kind: "chat",
-              messages: templateContext.turns.map((turn) => ({
-                role: requireChatRole(turn.role),
-                content: turn.content,
-              })),
-            },
-            sampling: {
-              temperature: 1,
-              top_p: 1,
-              top_k: 0,
-              max_tokens: fullTokenIds.length,
-              presence_penalty: 0,
-              frequency_penalty: 0,
-            },
-            generationSeat: "assistant",
-            replay: {
-              forcedPrefixTokenIds: fullTokenIds,
-              scoreTokenIds: uniqueScoreTokenIds,
-            },
-            steeringExpression: steering,
-            hookProgram,
-            signal: context.signal,
-            onRawToken(token) {
-              rows.push(token);
-            },
-          }, () => undefined);
-          if (rows.length !== fullTokenIds.length) {
-            throw fittingError(
-              "INCOMPLETE_TEMPLATE_REPLAY",
-              "The browser model stopped before the forced template candidate was complete",
-              500,
-            );
-          }
-          for (let index = scoreStart; index < fullTokenIds.length; index += 1) {
-            const expectedTokenId = fullTokenIds[index];
-            const row = rows[index];
-            if (row.tokenId !== expectedTokenId || row.replayScore === undefined) {
-              throw fittingError(
-                "INVALID_TEMPLATE_REPLAY",
-                "The browser model did not return exact forced-replay metadata",
-                500,
-              );
-            }
-            const scored = row.replayScore.requestedLogprobs.find(
-              (entry) => entry.tokenId === expectedTokenId,
-            );
-            if (scored === undefined || Number.isNaN(scored.logprob)) {
-              throw fittingError(
-                "INVALID_TEMPLATE_REPLAY",
-                "The browser model omitted a forced token log-probability",
-                500,
-              );
-            }
-            sumLogprob += scored.logprob;
-          }
+      // Native `choice_sequences`: the render, then `prefix + choice` tokenized after it.
+      const renderIds = await runtime.renderScoringContext({
+        kind: "chat",
+        messages: templateContext.turns.map((turn) => ({
+          role: requireChatRole(turn.role),
+          content: turn.content,
+        })),
+      });
+      const encoded = new Map<string, readonly number[]>();
+      for (const text of [assistantPrefix, ...template.values.map((value) => assistantPrefix + value)]) {
+        if (text !== "" && !encoded.has(text)) encoded.set(text, await runtime.tokenizeText(text));
+      }
+      const { seqs, cuts } = choiceSequences(renderIds, (text) => encoded.get(text)!, assistantPrefix, template.values);
+      const scored = await runtime.scoreSequences({ sequences: seqs, cuts, hookProgram, signal: context.signal });
+      const choices: ChoiceScore[] = template.values.map((value, choiceIndex) => {
+        const logprobs = scored[choiceIndex];
+        if (logprobs.length !== Math.max(0, seqs[choiceIndex].length - cuts[choiceIndex]) || logprobs.some(Number.isNaN)) {
+          throw fittingError(
+            "INVALID_TEMPLATE_SCORE",
+            "The browser model returned an incomplete template candidate score",
+            500,
+          );
         }
-        choices.push({
+        const sumLogprob = logprobs.reduce((total, logprob) => total + logprob, 0);
+        return {
           text: value,
           label: template.labels[choiceIndex],
-          n_tokens: scoredTokenIds.length,
+          n_tokens: logprobs.length,
           sum_logprob: sumLogprob,
-          mean_logprob: scoredTokenIds.length === 0
-            ? sumLogprob
-            : sumLogprob / scoredTokenIds.length,
+          mean_logprob: logprobs.length === 0 ? sumLogprob : sumLogprob / logprobs.length,
           prob_sum: 0,
           prob_mean: 0,
-        });
-      }
+        };
+      });
       applyRestrictedChoiceProbabilities(choices);
       contexts.push({ steering, choices });
     }
     return { template: name, namespace, steering, contexts };
   }
 
-  private async fit(context: BrowserManifoldFittingContext): Promise<unknown> {
+  private async fit<P>(context: BrowserManifoldFittingContext<P>): Promise<unknown> {
     if (context.request.args.length !== 3) {
       throw fittingError("INVALID_FIT_REQUEST", "Browser manifold fitting expects namespace, name, and options");
     }
@@ -360,16 +330,13 @@ export class BrowserManifoldFitting {
       throw fittingError("INVALID_FIT_REQUEST", "Browser manifold fitting requires a canonical identity");
     }
     const options = fitOptions(rawOptions);
-    const hookProfile = resolveStructuredHookProfile(
-      context.loadRequest.variant.structuredHookProfile,
-    );
     context.signal.throwIfAborted();
     const detail = requireManifold(await this.artifacts.request(
       { service: "manifolds", method: "get", args: [namespace, name] },
       context.onProgress,
     ));
     const manifold = await this.resolveManifold(detail, options, context.onProgress);
-    assertFitWithinProfile(manifold, hookProfile);
+    assertFitWithinProfile(manifold);
     const rowsAndOffsets = await this.captureRows(manifold, detail.template_ref, context.onProgress);
     const closure = fittedSourceClosure(detail, rowsAndOffsets.template);
     const sae = options.sae === undefined || options.sae === null
@@ -386,9 +353,9 @@ export class BrowserManifoldFitting {
     const layers = sae === null
       ? resolveBrowserFitLayerIndices(
           options.layers,
-          context.loadRequest.variant.runtimeIdentity.layerMap,
+          context.loadRequest.variant.runtimeIdentity.model.layerMap,
         )
-      : saeFitLayers(options.layers, sae.layers, context.loadRequest.variant.runtimeIdentity.layerMap);
+      : saeFitLayers(options.layers, sae.layers, context.loadRequest.variant.runtimeIdentity.model.layerMap);
     const saeProvenance = sae === null
       ? null
       : selectedSaeProvenance(sae.provenance, layers, options.layers === undefined || options.layers === null);
@@ -402,21 +369,21 @@ export class BrowserManifoldFitting {
       }
       return [layer, whitener] as const;
     }));
-    const rendered = await prepareWebLlmActivationCaptureRows(
+    // Captures and fits bind the model identity (an engine release leaves them valid, as it
+    // leaves the catalog's packs valid): it is the fit's `model_fingerprint` and so what
+    // drowse-core's capture identity binds the rows to. The field names are the spool's and
+    // archive's.
+    const runtimeIdentitySha256 = context.loadRequest.variant.modelIdentitySha256;
+    const contextBindingSha256 = requireContextBinding(context.loadRequest);
+    const rendered = await prepareActivationCaptureRows(
       context.runtime,
       rowsAndOffsets.rows,
       rowsAndOffsets.groupOffsets,
+      { modelFingerprint: runtimeIdentitySha256, prompts: rowsAndOffsets.prompts },
       context.signal,
     );
-    const runtimeIdentitySha256 = context.loadRequest.variant.runtimeIdentitySha256;
-    const contextBindingSha256 = requireContextBinding(context.loadRequest);
-    const captureSha256 = digest({
-      captureRenderSha256: rendered.captureRenderSha256,
-      captureVersion: CAPTURE_VERSION,
-      contextBindingSha256,
-      runtimeIdentitySha256,
-    });
-    const hiddenSize = context.loadRequest.variant.runtimeIdentity.hiddenSize;
+    const { captureSha256 } = rendered.identity;
+    const hiddenSize = context.loadRequest.variant.runtimeIdentity.model.hiddenSize;
     const descriptor = {
       runtimeIdentitySha256,
       contextBindingSha256,
@@ -428,11 +395,11 @@ export class BrowserManifoldFitting {
         expectedBytes: rowsAndOffsets.rows.length * hiddenSize * 4,
       })),
     };
-    const source = new WebLlmActivationCaptureSource(context.runtime, {
+    const source = new ActivationCaptureSource(context.runtime, {
       descriptor,
       rows: rowsAndOffsets.rows,
       preparedRows: rendered.preparedRows,
-      layerMap: context.loadRequest.variant.runtimeIdentity.layerMap,
+      layerMap: context.loadRequest.variant.runtimeIdentity.model.layerMap,
     });
     const coordinator = this.dependencies.createCoordinator(context.loadRequest);
     const progressOptions = {
@@ -444,18 +411,15 @@ export class BrowserManifoldFitting {
       runtimeIdentitySha256,
       contextBindingSha256,
       modelSourceFingerprint: browserModelSourceFingerprint(context.loadRequest),
-      captureSha256,
-      captureVersion: CAPTURE_VERSION,
-      captureRenderSha256: rendered.captureRenderSha256,
-      baselinePromptsSha256: rowsAndOffsets.baselinePromptsSha256,
+      ...rendered.identity,
       fitPolicyVersion: FIT_POLICY_VERSION,
     };
-    const maxComponents = Math.min(hookProfile.maxRank, hiddenSize);
+    const maxComponents = Math.min(BROWSER_FIT_LIMITS.maxRank, hiddenSize);
     const fitted = await coordinator.fitGeometry({
       descriptor,
       groupOffsets: rowsAndOffsets.groupOffsets,
       whiteners,
-      request: geometryRequest(manifold, hookProfile, maxComponents, sae === null
+      request: geometryRequest(manifold, maxComponents, sae === null
         ? "raw"
         : `sae-${sae.provenance.release}`),
       transformCentroids: sae === null ? undefined : checkedSaeTransform(sae.transformCentroids),
@@ -466,7 +430,7 @@ export class BrowserManifoldFitting {
     const archive = await this.dependencies.buildFittedPack({
       manifold,
       closure,
-      modelId: context.loadRequest.variant.runtimeIdentity.sourceModel,
+      modelId: context.loadRequest.variant.runtimeIdentity.model.sourceModel,
       producerVersion: this.producerVersion,
       drowseVersion: this.drowseVersion,
       identity,
@@ -491,15 +455,12 @@ export class BrowserManifoldFitting {
     );
   }
 
-  private async generate(context: BrowserManifoldFittingContext): Promise<unknown> {
+  private async generate<P>(context: BrowserManifoldFittingContext<P>): Promise<unknown> {
     if (context.request.args.length !== 1) {
       throw fittingError("INVALID_GENERATE_REQUEST", "Browser manifold generation expects one request body");
     }
     const request = generateOptions(context.request.args[0]);
     this.assertDiscoverModeAllowed(request.fitMode);
-    const hookProfile = resolveStructuredHookProfile(
-      context.loadRequest.variant.structuredHookProfile,
-    );
     const existing = request.force
       ? null
       : await this.installedManifold(request.namespace, request.name, context.onProgress);
@@ -522,7 +483,7 @@ export class BrowserManifoldFitting {
     const hyperparams = existing
       ? sanitizeHyperparameters(fitMode, existing.hyperparams)
       : sanitizeHyperparameters(fitMode, request.hyperparams);
-    assertDiscoverHyperparametersWithinProfile(hyperparams, hookProfile);
+    assertDiscoverHyperparametersWithinProfile(hyperparams);
     let published = false;
     for (const concept of request.concepts) {
       if (existingLabels.has(concept)) continue;
@@ -565,7 +526,7 @@ export class BrowserManifoldFitting {
     );
   }
 
-  private async extract(context: BrowserManifoldFittingContext): Promise<unknown> {
+  private async extract<P>(context: BrowserManifoldFittingContext<P>): Promise<unknown> {
     if (
       context.request.args.length < 1 || context.request.args.length > 2 ||
       context.request.args[1] !== undefined && context.request.args[1] !== "default"
@@ -624,8 +585,7 @@ export class BrowserManifoldFitting {
         );
       }
       const cached = await this.profileForInstalled(
-        request.namespace,
-        canonical,
+        existing,
         storedName,
         registryName,
         context,
@@ -664,7 +624,7 @@ export class BrowserManifoldFitting {
         nodes,
       }, context);
     }
-    await this.fit({
+    const fitted = requireManifold(await this.fit({
       ...context,
       request: {
         service: "manifolds",
@@ -677,10 +637,9 @@ export class BrowserManifoldFitting {
           hyperparams: { max_dim: 1, var_threshold: 0.7 },
         }],
       },
-    });
+    }));
     const profile = await this.profileForInstalled(
-      request.namespace,
-      canonical,
+      fitted,
       storedName,
       registryName,
       context,
@@ -696,13 +655,13 @@ export class BrowserManifoldFitting {
     return { done: true, canonical: registryName, profile };
   }
 
-  private async generateCorpus(
+  private async generateCorpus<P>(
     concept: string,
     kind: "abstract" | "concrete" | "custom",
     customSystem: string | null,
     explicitRole: string | undefined,
     samplesPerPrompt: number,
-    context: BrowserManifoldFittingContext,
+    context: BrowserManifoldFittingContext<P>,
   ): Promise<string[]> {
     const conceptHuman = concept.replaceAll("_", " ");
     const system = `${LENGTH_DIRECTIVE} ${conceptSystem(conceptHuman, kind, customSystem)}`;
@@ -741,9 +700,9 @@ export class BrowserManifoldFitting {
     return responses;
   }
 
-  private async publishDiscover(
+  private async publishDiscover<P>(
     manifold: BrowserMergedDiscoverManifold,
-    context: BrowserManifoldFittingContext,
+    context: BrowserManifoldFittingContext<P>,
   ): Promise<void> {
     context.signal.throwIfAborted();
     const archive = await this.dependencies.buildDiscoverPack(manifold, this.producerVersion);
@@ -782,14 +741,14 @@ export class BrowserManifoldFitting {
     ));
   }
 
-  private async profileForInstalled(
-    namespace: string,
-    name: string,
+  private async profileForInstalled<P>(
+    detail: ManifoldInfo,
     storedName: string,
     registryName: string,
-    context: BrowserManifoldFittingContext,
+    context: BrowserManifoldFittingContext<P>,
     sae: BrowserSaeFitIdentity | null,
   ): Promise<VectorInfo | null> {
+    const { namespace, name } = detail;
     const archive = await this.artifacts.request({
       service: "manifolds",
       method: "drowseArchiveExport",
@@ -806,9 +765,12 @@ export class BrowserManifoldFitting {
       (saeRelease === null
         ? artifact.variant === "raw" && artifact.variantIdentity === null
         : artifact.variant === "sae" && artifact.variantIdentity === saeRelease) &&
-      artifact.modelId === context.loadRequest.variant.runtimeIdentity.sourceModel &&
-      artifact.modelFingerprint === context.loadRequest.variant.runtimeIdentitySha256 &&
-      artifact.contextBindingSha256 === requireContextBinding(context.loadRequest)
+      artifact.modelId === context.loadRequest.variant.runtimeIdentity.model.sourceModel &&
+      boundTo(
+        modelPackBinding(context.loadRequest, context.loadRequest.contextTokens),
+        artifact.modelFingerprint,
+        artifact.contextBindingSha256,
+      )
     );
     if (!fitted) return null;
     const sidecarBytes = await readVerifiedDrowseArchiveFile(
@@ -816,20 +778,21 @@ export class BrowserManifoldFitting {
       fitted.sidecarPath,
       context.signal,
     );
-    const sidecar = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(sidecarBytes)) as {
+    const sidecar = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(sidecarBytes)) as RecordedCapture & {
       fitted_layers?: unknown;
       sae_fingerprint?: unknown;
       sae_revision?: unknown;
-      capture_version?: unknown;
       fit_policy_version?: unknown;
     };
-    // A fit of another capture or fit policy is stale: a miss that refits in place.
+    // A fit of another capture or fit policy is stale: a miss that refits in place. The capture
+    // is checked as native's registry checks it on load: the manifold's rows rendered on the
+    // loaded model now against the recorded identity.
     if (
-      sidecar.capture_version !== CAPTURE_VERSION ||
       sidecar.fit_policy_version !== FIT_POLICY_VERSION ||
       sae !== null && (
         sidecar.sae_fingerprint !== sae.fingerprint || sidecar.sae_revision !== sae.revision
-      )
+      ) ||
+      !await recordedCaptureMatches(sidecar, await this.currentCapture(detail, context))
     ) return null;
     if (
       !Array.isArray(sidecar.fitted_layers) || sidecar.fitted_layers.length === 0 ||
@@ -845,6 +808,29 @@ export class BrowserManifoldFitting {
         name: storedName,
       },
     };
+  }
+
+  /** The capture a fit of `detail` makes on the loaded model now: its rows as `fit` renders them
+   *  and their identity. */
+  private async currentCapture<P>(
+    detail: ManifoldInfo,
+    context: BrowserManifoldFittingContext<P>,
+  ): Promise<PreparedActivationCapture> {
+    if (!detail.nodes || detail.nodes.length === 0) {
+      throw fittingError("BROWSER_FIT_RESULT_INVALID", "The fitted manifold has no capture corpus", 500);
+    }
+    const { rows, groupOffsets, prompts } = await this.captureRows(
+      { nodes: detail.nodes },
+      detail.template_ref,
+      context.onProgress,
+    );
+    return prepareActivationCaptureRows(
+      context.runtime,
+      rows,
+      groupOffsets,
+      { modelFingerprint: context.loadRequest.variant.modelIdentitySha256, prompts },
+      context.signal,
+    );
   }
 
   private async resolveManifold(
@@ -926,13 +912,13 @@ export class BrowserManifoldFitting {
   }
 
   private async captureRows(
-    manifold: BrowserFittableManifold,
+    manifold: { nodes: ReadonlyArray<{ label: string; statements: readonly string[]; role: string | null }> },
     templateRef: string | null,
     onProgress: (event: RuntimeProgressEvent) => void,
   ): Promise<{
     rows: DrowseCaptureRow[];
     groupOffsets: Uint32Array;
-    baselinePromptsSha256: string;
+    prompts: ElicitationPrompt[];
     template: TemplateDetail | null;
   }> {
     const template = templateRef === null
@@ -965,7 +951,11 @@ export class BrowserManifoldFitting {
     return {
       rows,
       groupOffsets,
-      baselinePromptsSha256: digest(prompts),
+      // The prompts as native's capture identity names them: the baseline strings, or each
+      // template context's turns as `{role, content}` (`TemplateContext.messages()`).
+      prompts: prompts.map((prompt) => typeof prompt === "string"
+        ? prompt
+        : (prompt as { role: string; content: string }[]).map(({ role, content }) => ({ role, content }))),
       template,
     };
   }
@@ -1451,7 +1441,6 @@ function checkedSaeTransform(transform: BrowserCentroidTransform): BrowserCentro
  */
 function geometryRequest(
   manifold: BrowserFittableManifold,
-  profile: StructuredHookCapacityProfile,
   maxComponents: number,
   featureSpace: string,
 ): GeometryRequest {
@@ -1472,6 +1461,7 @@ function geometryRequest(
     };
   }
   const hyperparams = manifold.hyperparams;
+  const profile = BROWSER_FIT_LIMITS;
   const rank = integerHyperparameter(hyperparams.max_subspace_dim, maxComponents, profile.maxRank);
   const maxDimensions = integerHyperparameter(
     hyperparams.max_dim,
@@ -1529,21 +1519,19 @@ function selectedSaeProvenance(
 }
 
 function browserModelSourceFingerprint(request: BrowserModelLoadRequest): string {
-  const fingerprint = request.variant.runtimeIdentity.convertedManifestSha256;
+  const fingerprint = request.variant.runtimeIdentity.model.weightsSha256;
   if (!/^[a-f0-9]{64}$/.test(fingerprint)) {
     throw fittingError(
       "BROWSER_MODEL_SOURCE_IDENTITY_INVALID",
-      "The browser model runtime has no exact converted-manifest fingerprint",
+      "The browser model runtime has no exact weights fingerprint",
       500,
     );
   }
   return fingerprint;
 }
 
-function assertFitWithinProfile(
-  manifold: BrowserFittableManifold,
-  profile: StructuredHookCapacityProfile,
-): void {
+function assertFitWithinProfile(manifold: BrowserFittableManifold): void {
+  const profile = BROWSER_FIT_LIMITS;
   if (manifold.fitMode === "authored") {
     const intrinsicDimensions = manifold.nodes[0].coords.length;
     const embeddedDimensions = embeddedDomainDimensions(manifold.domain);
@@ -1559,7 +1547,7 @@ function assertFitWithinProfile(
     }
     return;
   }
-  assertDiscoverHyperparametersWithinProfile(manifold.hyperparams, profile);
+  assertDiscoverHyperparametersWithinProfile(manifold.hyperparams);
   if (manifold.fitMode === "spectral" && manifold.nodes.length > profile.maxCurveNodes) {
     throw fittingError(
       "BROWSER_FIT_PROFILE_LIMIT",
@@ -1580,8 +1568,8 @@ function embeddedDomainDimensions(domain: ManifoldDomain): number {
 
 function assertDiscoverHyperparametersWithinProfile(
   hyperparams: Readonly<Record<string, number | string>>,
-  profile: StructuredHookCapacityProfile,
 ): void {
+  const profile = BROWSER_FIT_LIMITS;
   const maxDimensions = hyperparams.max_dim;
   const maxSubspaceDimensions = hyperparams.max_subspace_dim;
   if (
@@ -1770,13 +1758,6 @@ function validateTemplateForScoring(
   }
 }
 
-function sharedTokenPrefix(left: readonly number[], right: readonly number[]): number {
-  const length = Math.min(left.length, right.length);
-  let index = 0;
-  while (index < length && left[index] === right[index]) index += 1;
-  return index;
-}
-
 function requireChatRole(value: string): "system" | "user" | "assistant" {
   if (value !== "system" && value !== "user" && value !== "assistant") {
     throw fittingError(
@@ -1814,10 +1795,6 @@ function applyRestrictedChoiceProbabilities(choices: ChoiceScore[]): void {
   };
   assign("sum_logprob", "prob_sum");
   assign("mean_logprob", "prob_mean");
-}
-
-function digest(value: unknown): string {
-  return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(value))));
 }
 
 function fittingError(code: string, message: string, status = 409): Error & {

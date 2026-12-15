@@ -19,7 +19,7 @@ function model(
     tier: fit === "recommended" ? "fastest" : fit === "eligible" ? "balanced" : "quality",
     name: `${fit} model`,
     sourceUrl: "https://huggingface.co/a9lim/polythetic",
-    license: "Apache-2.0",
+    license: { name: "Apache-2.0", url: "https://huggingface.co/a9lim/drowse-web-fixture/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/LICENSE.model", notice: null },
     size: "1 GB",
     context: "2K context",
     contextTokens: 2048,

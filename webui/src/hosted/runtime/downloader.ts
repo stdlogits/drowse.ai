@@ -10,11 +10,10 @@ import type {
   CatalogInstrumentPack,
   DownloadFileProgress,
   DownloadProgress,
+  CatalogDocument,
   ModelVariant,
   RuntimeFailure,
-  VerifiedCatalog,
 } from "@stdlogits/drowse/webui/lib/runtime/contracts";
-import { CatalogValidationError } from "../../lib/runtime/catalog";
 import type {
   ContentAddressedStore,
   ContentObjectDescriptor,
@@ -42,7 +41,6 @@ const DEFAULT_DURABLE_CHECKPOINT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_DURABLE_CHECKPOINT_INTERVAL_MS = 10_000;
 
 export type ArtifactDownloadErrorCode =
-  | "CATALOG_DOWNLOADS_DISABLED"
   | "MODEL_VARIANT_NOT_FOUND"
   | "MODEL_VARIANT_AMBIGUOUS"
   | "REQUIRED_CORE_PACK_INVALID"
@@ -141,11 +139,9 @@ export interface ArtifactDownloadOptions {
   onProgress?: (progress: DownloadProgress) => void;
   signal?: AbortSignal;
   retainFirstRangeProbe?: boolean;
+  /** Checked once the download holds its shared lock, before any transfer (a pack's model
+   *  install, for instance). */
   authorizeSelection?(signal: AbortSignal): void | Promise<void>;
-  withCatalogAuthorization?<T>(
-    operation: () => Promise<T>,
-    signal: AbortSignal,
-  ): Promise<T>;
 }
 
 export interface ArtifactDownloadResult {
@@ -220,24 +216,15 @@ interface ProgressTracker {
 }
 
 export function selectDownloadManifest(
-  catalog: VerifiedCatalog,
+  catalog: CatalogDocument,
   modelVariantId: string,
-  options: { requireDownloadAuthorization?: boolean } = {},
 ): DownloadManifestSelection {
-  if (options.requireDownloadAuthorization !== false && !catalog.allowDownloads) {
-    throw downloadError(
-      "CATALOG_DOWNLOADS_DISABLED",
-      "This catalog may load installed artifacts but cannot authorize new downloads",
-      409,
-      false,
-    );
-  }
-  const variants = catalog.document.models.flatMap((model) => model.variants)
+  const variants = catalog.models.flatMap((model) => model.variants)
     .filter((variant) => variant.id === modelVariantId);
   if (variants.length === 0) {
     throw downloadError(
       "MODEL_VARIANT_NOT_FOUND",
-      `Model variant ${modelVariantId} is not present in the verified catalog`,
+      `Model variant ${modelVariantId} is not in the catalog`,
       404,
       false,
     );
@@ -245,7 +232,7 @@ export function selectDownloadManifest(
   if (variants.length > 1) {
     throw downloadError(
       "MODEL_VARIANT_AMBIGUOUS",
-      `Model variant ${modelVariantId} is not unique in the verified catalog`,
+      `Model variant ${modelVariantId} is not unique in the catalog`,
       409,
       false,
     );
@@ -274,7 +261,7 @@ export function selectDownloadManifest(
   ) {
     throw downloadError(
       "REQUIRED_CORE_PACK_INVALID",
-      `Model variant ${modelVariantId} has inconsistent signed byte totals`,
+      `Model variant ${modelVariantId} has inconsistent byte totals`,
       422,
       false,
     );
@@ -286,34 +273,22 @@ export function selectDownloadManifest(
     totalBytes,
     installId: variant.id,
     installKind: "model",
-    partialOwner: {
-      id: variant.id,
-      kind: "model",
-      catalogSequence: catalog.document.sequence,
-    },
+    partialOwner: { id: variant.id, kind: "model" },
     validPartialOwners: validPartialOwnersForCatalog(catalog),
   };
 }
 
 export function selectOptionalPackManifest(
-  catalog: VerifiedCatalog,
+  catalog: CatalogDocument,
   modelVariantId: string,
   packId: string,
 ): OptionalPackDownloadManifestSelection {
-  if (!catalog.allowDownloads) {
-    throw downloadError(
-      "CATALOG_DOWNLOADS_DISABLED",
-      "This catalog may load installed artifacts but cannot authorize new downloads",
-      409,
-      false,
-    );
-  }
-  const variants = catalog.document.models.flatMap((model) => model.variants)
+  const variants = catalog.models.flatMap((model) => model.variants)
     .filter((variant) => variant.id === modelVariantId);
   if (variants.length === 0) {
     throw downloadError(
       "MODEL_VARIANT_NOT_FOUND",
-      `Model variant ${modelVariantId} is not present in the verified catalog`,
+      `Model variant ${modelVariantId} is not in the catalog`,
       404,
       false,
     );
@@ -321,7 +296,7 @@ export function selectOptionalPackManifest(
   if (variants.length > 1) {
     throw downloadError(
       "MODEL_VARIANT_AMBIGUOUS",
-      `Model variant ${modelVariantId} is not unique in the verified catalog`,
+      `Model variant ${modelVariantId} is not unique in the catalog`,
       409,
       false,
     );
@@ -360,11 +335,7 @@ export function selectOptionalPackManifest(
     totalBytes: sumBytes(files),
     installId: pack.id,
     installKind: "pack",
-    partialOwner: {
-      id: pack.id,
-      kind: "pack",
-      catalogSequence: catalog.document.sequence,
-    },
+    partialOwner: { id: pack.id, kind: "pack" },
     validPartialOwners: validPartialOwnersForCatalog(catalog),
   };
 }
@@ -372,7 +343,7 @@ export function selectOptionalPackManifest(
 /** One on-demand layer file of an installed pack, as a selection that also names every file the
  *  install already holds, so the install record grows by that file and nothing else. */
 export function selectOptionalPackFile(
-  catalog: VerifiedCatalog,
+  catalog: CatalogDocument,
   modelVariantId: string,
   packId: string,
   path: string,
@@ -474,7 +445,7 @@ export class VerifiedArtifactDownloader {
   }
 
   async download(
-    catalog: VerifiedCatalog,
+    catalog: CatalogDocument,
     modelVariantId: string,
     options: ArtifactDownloadOptions,
   ): Promise<ArtifactDownloadResult> {
@@ -483,7 +454,7 @@ export class VerifiedArtifactDownloader {
   }
 
   async downloadPack(
-    catalog: VerifiedCatalog,
+    catalog: CatalogDocument,
     modelVariantId: string,
     packId: string,
     options: ArtifactDownloadOptions,
@@ -495,7 +466,7 @@ export class VerifiedArtifactDownloader {
   /** Fetch one on-demand layer file of an installed pack into its install (a read's first use
    *  of that layer). `installedHashes` is the install record's current closure. */
   async downloadPackFile(
-    catalog: VerifiedCatalog,
+    catalog: CatalogDocument,
     modelVariantId: string,
     packId: string,
     path: string,
@@ -529,25 +500,12 @@ export class VerifiedArtifactDownloader {
     };
 
     try {
-      return await this.runDownloadShared(
-        controller.signal,
-        () => options.withCatalogAuthorization
-          ? options.withCatalogAuthorization(
-              async () => {
-                await options.authorizeSelection?.(controller.signal);
-                return this.runDownload(selection, options, controller.signal);
-              },
-              controller.signal,
-            )
-          : (async () => {
-              await options.authorizeSelection?.(controller.signal);
-              return this.runDownload(selection, options, controller.signal);
-            })(),
-      );
+      return await this.runDownloadShared(controller.signal, async () => {
+        await options.authorizeSelection?.(controller.signal);
+        return this.runDownload(selection, options, controller.signal);
+      });
     } catch (error) {
-      if (error instanceof ArtifactDownloadError || error instanceof CatalogValidationError) {
-        throw error;
-      }
+      if (error instanceof ArtifactDownloadError) throw error;
       if (isRuntimeFailure(error)) throw error;
       if (controller.signal.aborted || isAbortError(error)) {
         throw cancelledError(selection.installId, error);
@@ -872,7 +830,7 @@ export class VerifiedArtifactDownloader {
         const duplicate = storedByHash.get(file.sha256);
         if (duplicate) {
           if (duplicate.expectedBytes !== file.bytes) {
-            throw new Error(`Content object ${file.sha256} has conflicting signed sizes`);
+            throw new Error(`Content object ${file.sha256} has conflicting catalog sizes`);
           }
           stored.push({ bytes: duplicate.bytes, verified: duplicate.verified });
           continue;
@@ -941,10 +899,10 @@ export class VerifiedArtifactDownloader {
         error,
       );
     }
-    const signedOrigin = new URL(file.url).origin;
+    const catalogOrigin = new URL(file.url).origin;
     if (
       finalUrl.protocol !== "https:" || finalUrl.username || finalUrl.password ||
-      (finalUrl.origin !== signedOrigin &&
+      (finalUrl.origin !== catalogOrigin &&
         !this.allowedRedirectOrigins.has(finalUrl.origin))
     ) {
       throw downloadError(
@@ -952,7 +910,7 @@ export class VerifiedArtifactDownloader {
         `The final download origin for ${artifactLabel(file)} is not allowed`,
         502,
         false,
-        { path: file.path, signedOrigin, responseOrigin: finalUrl.origin },
+        { path: file.path, catalogOrigin, responseOrigin: finalUrl.origin },
       );
     }
   }
@@ -1222,7 +1180,7 @@ export class VerifiedArtifactDownloader {
             ) {
               throw downloadError(
                 "DOWNLOAD_SIZE_MISMATCH",
-                `The response for ${artifactLabel(file)} exceeds its signed size`,
+                `The response for ${artifactLabel(file)} exceeds its catalog size`,
                 502,
                 true,
                 { path: file.path, expectedBytes: file.bytes },
@@ -1605,11 +1563,14 @@ function descriptorFor(
   };
 }
 
-function validPartialOwnersForCatalog(
-  catalog: VerifiedCatalog,
+/** What a catalog owns in the content store, by install: each variant's model install (its files
+ *  and its required core pack's) and each optional pack's install (every file of the pack, layer
+ *  files fetched on demand included). Partial downloads and installs are kept to these closures. */
+export function validPartialOwnersForCatalog(
+  catalog: CatalogDocument,
 ): ValidPartialOwner[] {
   const owners: ValidPartialOwner[] = [];
-  for (const model of catalog.document.models) {
+  for (const model of catalog.models) {
     for (const variant of model.variants) {
       owners.push({
         id: variant.id,
@@ -1642,13 +1603,13 @@ function artifactLabel(file: CatalogFile): string {
     case "weight":
       return "a model data file";
     case "tokenizer":
+    case "tokenizer_config":
     case "chat_template":
       return "the model language files";
     case "configuration":
-    case "converted_manifest":
+    case "weight_manifest":
+    case "generation_config":
       return "the model setup files";
-    case "model_library":
-      return "the local model engine";
     case "core_pack":
       return "the required response controls";
     case "instrument":

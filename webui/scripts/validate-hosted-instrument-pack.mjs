@@ -7,7 +7,7 @@ import { resolve } from "node:path";
 import { createServer } from "vite";
 import { validatePackDirectory } from "./build-hosted-catalog.mjs";
 import { validateReleaseInstrumentPack } from "./hosted-instrument-release-policy.mjs";
-import { lockedRuntimeIdentity } from "./hosted-runtime-identity.mjs";
+import { lockPackBinding } from "./hosted-pack-binding.mjs";
 import { fitNativeNeutralWhitener, neutralWhitenerSidecar } from "./neutral-whitener-node.mjs";
 
 const KINDS = ["sae", "jlens", "slens", "units"];
@@ -18,6 +18,7 @@ const companions = [];
 let coreStatistics = null;
 let release = false;
 let runtimeLockInput = null;
+let weightsSha256 = null;
 for (let index = 0; index < arguments_.length; index += 1) {
   const argument = arguments_[index];
   if (argument === "--core-statistics") {
@@ -30,6 +31,12 @@ for (let index = 0; index < arguments_.length; index += 1) {
     const value = arguments_[++index];
     if (!value || value.startsWith("--")) throw new Error("--with requires a pack directory");
     companions.push(resolve(value));
+    continue;
+  }
+  if (argument === "--weights-sha256") {
+    const value = arguments_[++index];
+    if (!value || value.startsWith("--")) throw new Error("--weights-sha256 requires a digest");
+    weightsSha256 = value;
     continue;
   }
   if (argument === "--release") {
@@ -55,9 +62,11 @@ const [modelId, kind, input] = values;
 if (!modelId || !KINDS.includes(kind) || !input || values.length !== 3) {
   throw new Error(
     "usage: validate-hosted-instrument-pack.mjs MODEL_ID sae|jlens|slens|units PACK_DIR " +
-    "[--with PACK_DIR]... [--core-statistics DIR] [--release] [--runtime-lock PATH]\n" +
+    "[--with PACK_DIR]... [--core-statistics DIR] [--release] [--runtime-lock PATH] [--weights-sha256 HEX]\n" +
     "  --with loads another pack beside it (a units pack is read through the R and S packs it binds)\n" +
-    "  --core-statistics names the core pack, or build_hosted_packs.py's staged core/ (units bind its neutral pass and whitener)",
+    "  --core-statistics names the core pack, or build_hosted_packs.py's staged core/ (units bind its neutral pass and whitener)\n" +
+    "  --weights-sha256 a pending lock model's converted files' digest (convert_f16_artifacts.py lock-entry.json)\n" +
+    "A pack binds the model identity (modelIdentitySha256).",
   );
 }
 
@@ -70,8 +79,8 @@ const runtimeLockPath = runtimeLockInput === null
 const runtimeLock = JSON.parse(
   await readFile(runtimeLockPath, "utf8"),
 );
-const lock = runtimeLock.models.find((entry) => entry.id === modelId);
-if (!lock) throw new Error(`unknown runtime-lock model ${modelId}`);
+const binding = lockPackBinding(runtimeLock, modelId, { weightsSha256 });
+const { lock } = binding;
 // Each kind's one record: a lens pack's manifest.json, the units pack's units.json.
 const RECORD = { sae: "manifest.json", jlens: "manifest.json", slens: "manifest.json", units: "units.json" };
 const revision = "a".repeat(40);
@@ -155,7 +164,7 @@ async function companionKind(packDirectory) {
 
 const manifest = await validatePackDirectory(directory);
 const { files, artifacts } = await packEntry(directory, kind);
-const runtimeIdentity = lockedRuntimeIdentity(runtimeLock, modelId);
+const modelIdentity = binding.modelIdentity;
 let releaseQuality = null;
 if (release) {
   const instrumentManifest = JSON.parse(await readFile(resolve(
@@ -184,22 +193,15 @@ const vite = await createServer({
   server: { middlewareMode: true, watch: null },
 });
 try {
-  const [{ BrowserInstrumentRegistry }, { runtimeIdentitySha256, contextBindingSha256 }] = await Promise.all([
+  const [{ BrowserInstrumentRegistry }, { contextBindingSha256 }] = await Promise.all([
     vite.ssrLoadModule("/src/hosted/runtime/browserInstrumentPacks.ts"),
     vite.ssrLoadModule("/src/lib/runtime/catalog.ts"),
   ]);
-  const fingerprint = runtimeIdentitySha256(runtimeIdentity);
+  const fingerprint = binding.modelIdentitySha256;
   const registry = await BrowserInstrumentRegistry.load({
-    model: { id: modelId },
-    variant: {
-      id: `${modelId}-${lock.quantization}`,
-      runtimeIdentity,
-      runtimeIdentitySha256: fingerprint,
-      contextProfiles: lock.contextProfiles.map((contextTokens) => ({
-        contextTokens,
-        bindingSha256: contextBindingSha256(fingerprint, contextTokens),
-      })),
-    },
+    model: { id: modelId, modelType: lock.modelType === "base" ? "base" : "chat" },
+    variant: binding.variant(),
+    prefillChunkSize: lock.prefillChunkSize,
     requiredCorePack: { files: [] },
     contextTokens: lock.contextProfiles[0],
     adapter: {},
@@ -219,7 +221,7 @@ try {
           id: `${modelId}-${kind}`,
           kind,
           displayName: `${modelId} ${kind}`,
-          runtimeIdentitySha256: fingerprint,
+          modelIdentitySha256: fingerprint,
           files,
         },
         artifacts,
@@ -232,7 +234,7 @@ try {
             id: `${modelId}-${companionPackKind}`,
             kind: companionPackKind,
             displayName: `${modelId} ${companionPackKind}`,
-            runtimeIdentitySha256: fingerprint,
+            modelIdentitySha256: fingerprint,
             files: entry.files,
           },
           artifacts: entry.artifacts,
@@ -245,7 +247,7 @@ try {
   });
   const descriptor = registry.descriptor();
   const signal = new AbortController().signal;
-  const square = runtimeIdentity.hiddenSize * runtimeIdentity.hiddenSize;
+  const square = modelIdentity.hiddenSize * modelIdentity.hiddenSize;
   let readBack = null;
   // Each family's layers read back through the loader: the first, last and middle layer of
   // every site, as a first read fetches them.
@@ -276,7 +278,7 @@ try {
   } else if (kind === "slens") {
     assert.equal(registry.capabilities().slens, true);
     const statistics = await registry.embeddingStatistics(signal);
-    assert.equal(statistics.meanE.length, runtimeIdentity.hiddenSize);
+    assert.equal(statistics.meanE.length, modelIdentity.hiddenSize);
     assert.equal(statistics.sigmaE.length, square);
     readBack = {
       lens: await lensReadBack("S"),
@@ -310,6 +312,7 @@ try {
     modelId,
     kind,
     runtimeLockSource: runtimeLockInput === null ? "repository" : "override",
+    modelIdentitySha256: binding.modelIdentitySha256,
     files: files.length,
     bytes: files.reduce((sum, file) => sum + file.bytes, 0),
     closureSha256: digest(files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 }))),

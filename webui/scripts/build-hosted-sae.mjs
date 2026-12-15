@@ -13,29 +13,31 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { dirname, extname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createServer as createViteServer } from "vite";
-import { lockedModelExecutionProfiles } from "./hosted-model-profiles.mjs";
+import {
+  builderOptimizeDeps,
+  isolateResponse,
+  prepareBuilderModel,
+  serveBuilderModelFile,
+} from "./melatonin-builder.mjs";
 import {
   releaseInstrumentMinimums,
   validateReleaseCorpusInputs,
 } from "./hosted-instrument-release-policy.mjs";
-import {
-  grantReleaseToolStorageQuota,
-  launchReleaseToolContext,
-  releaseToolGpuArgs,
-} from "./release-tool-storage-quota.mjs";
+import { launchReleaseToolContext, releaseToolGpuArgs } from "./release-tool-storage-quota.mjs";
+import { readRuntimeLock } from "./runtime-lock-document.mjs";
 import { selectHostedSaeLayer } from "./hosted-sae-layer.mjs";
-import { verifyArtifactFile } from "./verify-artifact-file.mjs";
 
 const exec = promisify(execFile);
 const options = parseArguments(process.argv.slice(2));
 if (options.help) {
   process.stdout.write(
-    "Usage: npm run build:hosted:sae -- MODEL_ID MODEL_DIR MODEL.wasm WEBLLM.js CORPUS.json OUTPUT_DIR\n" +
+    "Usage: npm run build:hosted:sae -- MODEL_ID MODEL_DIR CORPUS.json OUTPUT_DIR\n" +
+    "       MODEL_DIR: the converted model's files, checked against the runtime lock and run on melatonin\n" +
     "       [--layer N] [--tokens N] [--features N] [--seq-len N] [--epochs N]\n" +
-    "       [--batch-size N] [--device auto] [--browser-channel chrome]\n" +
+    "       [--batch-size N] [--device auto] [--browser-channel chromium] [--runtime-lock PATH]\n" +
     "       [--feature-metadata FEATURES.json]\n" +
     "       [--release-corpus RELEASE-CORPUS.json --release-corpus-source APPROVED-SOURCE.json]\n" +
     "       [--release-license-evidence LICENSE-EVIDENCE]\n" +
@@ -47,50 +49,24 @@ if (options.help) {
 
 const webuiRoot = resolve(import.meta.dirname, "..");
 const repositoryRoot = resolve(webuiRoot, "..");
-const runtimeLock = JSON.parse(
-  await readFile(resolve(repositoryRoot, "browser-runtime/runtime-lock.json"), "utf8"),
-);
-const lock = runtimeLock.models.find((entry) => entry.id === options.modelId);
-if (!lock) throw new Error(`unknown runtime-lock model ${options.modelId}`);
-const layer = selectHostedSaeLayer(lock.layerMap, options.layer);
-const featureCount = options.features ?? Math.min(lock.hiddenSize * 4, 8192);
-const modelDirectory = resolve(options.modelDirectory);
-const modelLibraryPath = resolve(options.modelLibrary);
-const webLlmPath = resolve(options.webLlm);
+const runtimeLockPath = options.runtimeLock === null
+  ? resolve(repositoryRoot, "browser-runtime/runtime-lock.json")
+  : resolve(options.runtimeLock);
+const { value: runtimeLock } = await readRuntimeLock(runtimeLockPath);
 const corpusPath = resolve(options.corpusPath);
 const outputDirectory = resolve(options.outputDirectory);
 await Promise.all([
-  requireFile(modelLibraryPath, "model library"),
-  requireFile(webLlmPath, "WebLLM bundle"),
   requireFile(corpusPath, "SAE corpus"),
   ...(options.featureMetadata === null
     ? []
     : [requireFile(resolve(options.featureMetadata), "SAE feature metadata")]),
   requireMissing(outputDirectory, "output directory"),
 ]);
+const builder = await prepareBuilderModel(runtimeLock, options.modelId, options.modelDirectory);
+const { lock } = builder;
+const layer = selectHostedSaeLayer(lock.layerMap, options.layer);
+const featureCount = options.features ?? Math.min(lock.hiddenSize * 4, 8192);
 
-const artifactsManifest = JSON.parse(
-  await readFile(resolve(modelDirectory, "hosted-artifacts.json"), "utf8"),
-);
-const executionProfiles = lockedModelExecutionProfiles(lock, artifactsManifest);
-if (
-  artifactsManifest.runtimeAbi !== runtimeLock.runtimeAbi ||
-  artifactsManifest.hookAbi !== runtimeLock.hookAbi ||
-  artifactsManifest.quantization !== lock.quantization ||
-  artifactsManifest.hiddenSize !== lock.hiddenSize ||
-  JSON.stringify(artifactsManifest.layerMap) !== JSON.stringify(lock.layerMap)
-) throw new Error("hosted model artifacts do not match runtime-lock identity");
-const artifacts = artifactsManifest.files.map((file) => ({ ...file }));
-for (const artifact of artifacts) {
-  const path = artifact.role === "model_library"
-    ? modelLibraryPath
-    : resolve(modelDirectory, artifact.path);
-  await verifyArtifactFile(
-    path,
-    artifact,
-    `model ${artifact.path}`,
-  );
-}
 const corpusBytes = await readFile(corpusPath);
 const documents = JSON.parse(corpusBytes);
 if (
@@ -125,20 +101,6 @@ if (options.releaseCorpus !== null) {
     corpusBytes,
   });
 }
-const runtimeIdentity = {
-  sourceModel: lock.sourceRepository,
-  sourceRevision: lock.sourceRevision,
-  convertedManifestSha256: lock.manifestSha256,
-  quantization: lock.quantization,
-  tokenizerSha256: lock.tokenizerSha256,
-  chatTemplateSha256: lock.chatTemplateSha256,
-  modelLibrarySha256: lock.librarySha256,
-  runtimeAbi: runtimeLock.runtimeAbi,
-  hookAbi: runtimeLock.hookAbi,
-  hiddenSize: lock.hiddenSize,
-  layerMap: [...lock.layerMap],
-};
-
 const stage = await mkdtemp(join(dirname(outputDirectory), ".drowse-sae-"));
 const capturePath = resolve(stage, "activations.f32");
 const captureMetadataPath = resolve(stage, "capture.json");
@@ -158,16 +120,14 @@ try {
     appType: "custom",
     logLevel: "silent",
     publicDir: resolve(webuiRoot, "public-hosted"),
-  server: { middlewareMode: true, watch: null },
+  server: { middlewareMode: true, hmr: false, watch: null },
+  optimizeDeps: builderOptimizeDeps(),
   });
   server = createHttpServer(async (request, response) => {
-    for (const [name, value] of Object.entries({
-      "Cross-Origin-Opener-Policy": "same-origin",
-      "Cross-Origin-Embedder-Policy": "require-corp",
-      "Cross-Origin-Resource-Policy": "same-origin",
-    })) response.setHeader(name, value);
+    isolateResponse(response);
     try {
       const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      if (await serveBuilderModelFile(request, response, url.pathname, builder.directory, builder.files)) return;
       if (request.method === "GET" && url.pathname === "/") {
         return send(
           response,
@@ -178,18 +138,6 @@ try {
       if (request.method === "GET" && url.pathname === "/worker.js") {
         const transformed = await vite.transformRequest("/scripts/hosted-sae-capture.worker.ts");
         return send(response, transformed?.code ?? "worker transform failed", "text/javascript", transformed ? 200 : 500);
-      }
-      if (request.method === "GET" && url.pathname === "/webllm.js") {
-        return send(response, await readFile(webLlmPath), "text/javascript");
-      }
-      if (request.method === "GET" && url.pathname === "/model") {
-        const requested = url.searchParams.get("path");
-        const artifact = artifacts.find((candidate) => candidate.path === requested);
-        if (!artifact) return send(response, "not found", "text/plain", 404);
-        const path = artifact.role === "model_library"
-          ? modelLibraryPath
-          : resolve(modelDirectory, artifact.path);
-        return send(response, await readFile(path), contentType(path));
       }
       if (request.method === "POST" && url.pathname === "/capture") {
         const start = Number(url.searchParams.get("start"));
@@ -223,8 +171,11 @@ try {
   const page = browser.page;
   page.setDefaultTimeout(options.timeoutMs);
   page.on("console", (message) => process.stderr.write(`browser ${message.type()}: ${message.text()}\n`));
+  page.on("pageerror", (error) => process.stderr.write(`browser pageerror: ${error.message}\n`));
+  page.on("worker", (worker) => {
+    worker.on("console", (message) => process.stderr.write(`worker ${message.type()}: ${message.text()}\n`));
+  });
   await page.goto(origin, { waitUntil: "load" });
-  await grantReleaseToolStorageQuota(page, origin, artifacts);
   result = await page.evaluate(async ({ timeoutMs, payload }) => {
     const worker = new Worker("/worker.js", { type: "module" });
     return await new Promise((resolvePromise, reject) => {
@@ -238,6 +189,10 @@ try {
         reject(new Error(event.message || "SAE capture worker failed"));
       };
       worker.onmessage = (event) => {
+        if (event.data.type === "ready") {
+          worker.postMessage(payload);
+          return;
+        }
         if (event.data.type === "progress") {
           console.info(`SAE capture ${event.data.completed}/${event.data.total}`);
           return;
@@ -247,16 +202,13 @@ try {
         if (event.data.type === "error") reject(new Error(event.data.message));
         else resolvePromise(event.data.result);
       };
-      worker.postMessage(payload);
     });
   }, {
     timeoutMs: options.timeoutMs,
     payload: {
       type: "run",
-      modelId: options.modelId,
-      artifacts,
-      runtimeIdentity,
-      ...executionProfiles,
+      model: builder.model,
+      modelIdentitySha256: builder.modelIdentitySha256,
       documents,
       layer,
       tokenLimit: options.tokens,
@@ -287,12 +239,12 @@ try {
     schema_version: 1,
     model_id: lock.sourceRepository,
     model_source_fingerprint: lock.sourceRevision,
-    runtime_identity_sha256: result.runtimeIdentitySha256,
+    runtime_identity_sha256: result.modelIdentitySha256,
     layer,
     hidden_size: lock.hiddenSize,
     rows: options.tokens,
     seq_len: options.seqLen,
-    corpus_spec: `browser-q4-json-v1:${corpusPath.split("/").at(-1)}`,
+    corpus_spec: `browser-melatonin-json-v1:${corpusPath.split("/").at(-1)}`,
     corpus_sha256: sha256(corpusBytes),
     capture_plan_sha256: result.capturePlanSha256,
     activation_sha256: localCaptureSha256,
@@ -340,6 +292,8 @@ try {
     options.modelId,
     "sae",
     packDirectory,
+    "--runtime-lock", runtimeLockPath,
+    ...(builder.pending ? ["--weights-sha256", builder.weightsSha256] : []),
     ...(releaseCorpusClosure === null ? [] : ["--release"]),
   ]);
   await rename(packDirectory, outputDirectory);
@@ -351,7 +305,8 @@ try {
     hiddenSize: lock.hiddenSize,
     features: featureCount,
     releaseCandidate: releaseCorpusClosure !== null,
-    runtimeIdentitySha256: result.runtimeIdentitySha256,
+    modelIdentitySha256: result.modelIdentitySha256,
+    pendingModel: builder.pending,
     activationSha256: result.activationSha256,
     training: JSON.parse(trained.stdout),
   }, null, 2)}\n`);
@@ -371,7 +326,8 @@ function parseArguments(args) {
     batchSize: 256,
     device: "auto",
     python: "python3",
-    browserChannel: "chrome",
+    browserChannel: "chromium",
+    runtimeLock: null,
     timeoutMs: 3_600_000,
     featureMetadata: null,
     releaseCorpus: null,
@@ -388,6 +344,7 @@ function parseArguments(args) {
     "--device": "device",
     "--python": "python",
     "--browser-channel": "browserChannel",
+    "--runtime-lock": "runtimeLock",
     "--timeout-ms": "timeoutMs",
     "--feature-metadata": "featureMetadata",
     "--release-corpus": "releaseCorpus",
@@ -405,15 +362,15 @@ function parseArguments(args) {
     const value = args[++index];
     if (!value || value.startsWith("--")) throw new Error(`missing value for ${argument}`);
     result[field] = [
-      "device", "python", "browserChannel", "featureMetadata",
+      "device", "python", "browserChannel", "runtimeLock", "featureMetadata",
       "releaseCorpus", "releaseCorpusSource",
       "releaseLicenseEvidence",
     ].includes(field)
       ? value
       : Number(value);
   }
-  if (positional.length !== 6) {
-    throw new Error("expected MODEL_ID MODEL_DIR MODEL.wasm WEBLLM.js CORPUS.json OUTPUT_DIR");
+  if (positional.length !== 4) {
+    throw new Error("expected MODEL_ID MODEL_DIR CORPUS.json OUTPUT_DIR");
   }
   for (const field of ["tokens", "seqLen", "epochs", "batchSize", "timeoutMs"]) {
     if (!Number.isSafeInteger(result[field]) || result[field] <= 0) {
@@ -441,8 +398,6 @@ function parseArguments(args) {
   [
     result.modelId,
     result.modelDirectory,
-    result.modelLibrary,
-    result.webLlm,
     result.corpusPath,
     result.outputDirectory,
   ] = positional;
@@ -482,12 +437,6 @@ async function writeAll(handle, bytes, position) {
     if (result.bytesWritten <= 0) throw new Error("SAE capture file write made no progress");
     offset += result.bytesWritten;
   }
-}
-
-function contentType(path) {
-  if (extname(path) === ".json") return "application/json";
-  if (extname(path) === ".wasm") return "application/wasm";
-  return "application/octet-stream";
 }
 
 function send(response, body, type, status = 200) {

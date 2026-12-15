@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
+import { drowsePath } from "./drowse-package.mjs";
+
+const baselinePromptsJson = JSON.parse(
+  await readFile(drowsePath("drowse/data/baseline_prompts.json"), "utf8"),
+);
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const server = await createServer({
@@ -20,7 +26,6 @@ try {
   );
   const {
     compilerBackedFittingDependencies,
-    prepareBrowserInstrumentDictionaries,
     withInstalledManifoldArchives,
   } = await server.ssrLoadModule(
     "/src/hosted/runtime/browserModelBackend.ts",
@@ -63,74 +68,6 @@ try {
   await compilerDependencies.validateFittedPack(loadRequest(), fittedArchive);
   assert.deepEqual(validatedArchives, [fittedArchive]);
   assert.equal(compilerLookups, 3);
-  const dictionaryCalls = [];
-  const dictionaryProgress = [];
-  const dictionaryRequest = {
-    ...loadRequest(),
-    onProgress(event) { dictionaryProgress.push(event); },
-  };
-  const saeDictionary = { bindingId: "fixture-sae" };
-  const jlensDictionary = { bindingId: "fixture-jlens" };
-  await prepareBrowserInstrumentDictionaries(dictionaryRequest, {
-    saeGpuDictionary() { return saeDictionary; },
-    jlensGpuDictionary() { return jlensDictionary; },
-  }, {
-    async setSaeDictionary(dictionary) {
-      assert.equal(dictionary, saeDictionary);
-      dictionaryCalls.push("stage-sae");
-    },
-    async setJlensDictionary(dictionary) {
-      assert.equal(dictionary, jlensDictionary);
-      dictionaryCalls.push("stage-jlens");
-    },
-    async warmSaeDictionary() { dictionaryCalls.push("upload-sae"); },
-    async warmJlensDictionary() { dictionaryCalls.push("upload-jlens"); },
-  });
-  assert.deepEqual(dictionaryCalls, [
-    "stage-sae",
-    "stage-jlens",
-    "upload-sae",
-    "upload-jlens",
-  ]);
-  assert.deepEqual(dictionaryProgress.map((event) => event.data.phase), [
-    "instrument_dictionaries_staging",
-    "instrument_dictionaries_staged",
-    "sae_dictionary_uploading",
-    "sae_dictionary_ready",
-    "jlens_dictionary_uploading",
-    "jlens_dictionary_ready",
-  ]);
-  const mobileDictionaryCalls = [];
-  await prepareBrowserInstrumentDictionaries({
-    ...loadRequest(), runtimeClass: "apple-mobile-webkit",
-  }, {
-    saeGpuDictionary() { return saeDictionary; },
-    jlensGpuDictionary() { return jlensDictionary; },
-  }, {
-    async setSaeDictionary(dictionary) {
-      assert.equal(dictionary, saeDictionary);
-      mobileDictionaryCalls.push("stage-sae");
-    },
-    async setJlensDictionary(dictionary) {
-      assert.equal(dictionary, jlensDictionary);
-      mobileDictionaryCalls.push("stage-jlens");
-    },
-    async warmSaeDictionary() { assert.fail("Do not warm unused SAE data on iOS"); },
-    async warmJlensDictionary() { assert.fail("Do not warm unused J-lens data on iOS"); },
-  });
-  assert.deepEqual(mobileDictionaryCalls, ["stage-sae", "stage-jlens"]);
-  const mobileAbort = new AbortController();
-  await assert.rejects(prepareBrowserInstrumentDictionaries({
-    ...loadRequest(), runtimeClass: "apple-mobile-webkit", signal: mobileAbort.signal,
-  }, {
-    saeGpuDictionary() { return saeDictionary; },
-    jlensGpuDictionary() { return jlensDictionary; },
-  }, {
-    async setSaeDictionary() { mobileAbort.abort(); },
-    async setJlensDictionary() { assert.fail("Stop staging after cancellation"); },
-    async warmSaeDictionary() { assert.fail("Cancelled"); },
-    async warmJlensDictionary() { assert.fail("Cancelled"); },
-  }), { name: "AbortError" });
   const {
     defaultTuning,
     maxDimensionValidationMessage,
@@ -271,8 +208,28 @@ try {
     max_dim: 3,
     persistence_frac: 0.25,
   });
-  assert.match(packInputs[0].identity.captureSha256, /^[a-f0-9]{64}$/);
-  assert.match(packInputs[0].identity.captureRenderSha256, /^[a-f0-9]{64}$/);
+  // The capture identity is drowse-core's: the rows in node order bound to the model identity
+  // the sidecar records as model_fingerprint, the context binding beside it.
+  const fitRender = core.captureRenderSha256(
+    [2, 2],
+    [0, 1, 2, 3].map((index) => ({ inputIds: [1, 10 + index, 2], position: 2 })),
+  );
+  assert.deepEqual(
+    {
+      captureVersion: packInputs[0].identity.captureVersion,
+      captureRenderSha256: packInputs[0].identity.captureRenderSha256,
+      captureSha256: packInputs[0].identity.captureSha256,
+      baselinePromptsSha256: packInputs[0].identity.baselinePromptsSha256,
+    },
+    {
+      captureVersion: 4,
+      captureRenderSha256: fitRender,
+      captureSha256: core.captureSha256(fitRender, "a".repeat(64)),
+      baselinePromptsSha256: core.baselinePromptsSha256(baselinePromptsJson),
+    },
+  );
+  assert.equal(plans[0].descriptor.captureSha256, packInputs[0].identity.captureSha256);
+  assert.equal(packInputs[0].identity.runtimeIdentitySha256, "a".repeat(64));
   assert.equal(packInputs[0].identity.contextBindingSha256, "b".repeat(64));
   assert.equal(packInputs[0].identity.modelSourceFingerprint, "d".repeat(64));
   assert.deepEqual(packInputs[0].closure, {
@@ -379,6 +336,7 @@ try {
   );
   await monopolarExtractionCheck(BrowserManifoldFitting, coordinator, browserFittedPack);
   await saeExtractionCheck(BrowserManifoldFitting, coordinator, browserFittedPack);
+  await extractionCaptureCacheCheck(BrowserManifoldFitting, coordinator, browserFittedPack);
 
   console.log("Browser manifold fitting, generation, and extraction checks passed");
 } finally {
@@ -504,20 +462,22 @@ function loadRequest() {
   return {
     model: { id: "fixture-model" },
     variant: {
-      structuredHookProfile: "standard-v5",
-      runtimeIdentitySha256: "a".repeat(64),
+      runtimeIdentitySha256: "9".repeat(64),
+      modelIdentitySha256: "a".repeat(64),
       runtimeIdentity: {
-        sourceModel: "fixture/source",
-        sourceRevision: "c".repeat(40),
-        convertedManifestSha256: "d".repeat(64),
-        quantization: "fixture-fp32",
-        tokenizerSha256: "e".repeat(64),
-        chatTemplateSha256: "f".repeat(64),
-        modelLibrarySha256: "1".repeat(64),
-        runtimeAbi: "fixture-runtime-v1",
-        hookAbi: "post-block-residual-v4",
-        hiddenSize: 2,
-        layerMap: [0],
+        model: {
+          sourceModel: "fixture/source",
+          sourceRevision: "c".repeat(40),
+          weightFormat: "safetensors-f16",
+          weightsSha256: "d".repeat(64),
+          tokenizerSha256: "e".repeat(64),
+          tokenizerConfigSha256: "f".repeat(64),
+          chatTemplateSha256: null,
+          wireFormat: "melatonin-hook-program-v1",
+          hiddenSize: 2,
+          layerMap: [0],
+        },
+        engine: { engine: "melatonin" },
       },
       contextProfiles: [{ contextTokens: 2048, bindingSha256: "b".repeat(64) }],
     },
@@ -767,7 +727,8 @@ async function exactTemplateScoringCheck(BrowserManifoldFitting) {
     [41, -0.3],
     [42, -0.4],
   ]);
-  const plans = [];
+  const scorings = [];
+  const renders = [];
   const compiled = [];
   const runtime = {
     async tokenizeText(text) {
@@ -775,46 +736,16 @@ async function exactTemplateScoringCheck(BrowserManifoldFitting) {
       assert.ok(ids, `unexpected tokenizer input ${JSON.stringify(text)}`);
       return [...ids];
     },
-    async streamGeneration(plan) {
-      plans.push(plan);
-      const forced = plan.replay.forcedPrefixTokenIds;
-      for (let index = 0; index < forced.length; index += 1) {
-        const tokenId = forced[index];
-        await plan.onRawToken({
-          text: `#${tokenId}`,
-          tokenId,
-          logprob: logprobs.get(tokenId) ?? -1,
-          rawIndex: index,
-          topAlts: null,
-          replayScore: {
-            emittedTokenId: tokenId,
-            sampledTokenId: 999,
-            forcedTokenId: tokenId,
-            requestedLogprobs: plan.replay.scoreTokenIds.map((requested) => ({
-              tokenId: requested,
-              logprob: logprobs.get(requested) ?? -10,
-            })),
-            argmax: { tokenId: 999, logprob: -0.01 },
-            topLogprobs: [{ tokenId: 999, logprob: -0.01 }],
-          },
-        });
-      }
-      return {
-        text: "",
-        thinkingText: null,
-        tokens: forced.length,
-        finishReason: "length",
-        usage: {
-          promptTokens: 1,
-          completionTokens: forced.length,
-          totalTokens: forced.length + 1,
-        },
-        meanLogprob: null,
-        meanSurprise: null,
-        prefillTokensPerSecond: null,
-        decodeTokensPerSecond: null,
-      };
+    async renderScoringContext(input) {
+      renders.push(input);
+      return [1, 2];
     },
+    async scoreSequences(request) {
+      scorings.push(request);
+      return request.sequences.map((sequence, index) =>
+        sequence.slice(request.cuts[index]).map((tokenId) => logprobs.get(tokenId) ?? -10));
+    },
+    async streamGeneration() { throw new Error("template scoring is teacher-forced, not generated"); },
     async prepareCaptureRows() { throw new Error("unexpected capture preparation"); },
     async capturePreparedRow() { throw new Error("unexpected capture"); },
   };
@@ -845,22 +776,14 @@ async function exactTemplateScoringCheck(BrowserManifoldFitting) {
   });
 
   assert.deepEqual(compiled, ["0.5 calm"]);
-  assert.deepEqual(plans.map((plan) => plan.replay.forcedPrefixTokenIds), [
-    [10, 21, 31],
-    [10, 22, 41, 42],
-  ]);
-  assert.deepEqual(plans.map((plan) => plan.replay.scoreTokenIds), [
-    [21, 31],
-    [22, 41, 42],
-  ]);
-  assert.equal(plans.every((plan) =>
-    plan.generationSeat === "assistant" &&
-    plan.sampling.temperature === 1 &&
-    plan.sampling.top_p === 1 &&
-    plan.sampling.top_k === 0 &&
-    plan.thinking === undefined &&
-    plan.steeringExpression === "0.5 calm"
-  ), true);
+  // Native `choice_sequences`: the context's render, then `prefix + choice` tokenized after it,
+  // each candidate's span from where it parts from the prefix; one scoring call per context under
+  // the compiled steering.
+  assert.deepEqual(renders, [{ kind: "chat", messages: [{ role: "user", content: "Complete the sentence." }] }]);
+  assert.equal(scorings.length, 1);
+  assert.deepEqual(scorings[0].sequences, [[1, 2, 10, 21, 31], [1, 2, 10, 22, 41, 42]]);
+  assert.deepEqual(scorings[0].cuts, [3, 3]);
+  assert.deepEqual(scorings[0].hookProgram, { hookAbi: "post-block-residual-v4" });
   const [monday, tuesday] = result.contexts[0].choices;
   assert.deepEqual(
     [monday.n_tokens, monday.sum_logprob, monday.mean_logprob],
@@ -1020,7 +943,7 @@ async function authoredFittingCheck(
           plans,
           onPlan(plan) {
             assert.deepEqual(plan.request.node_coords, [[-1], [0], [1]]);
-            assert.deepEqual(plan.request.domain, { type: "custom", embed_dim: 1, bounds: null });
+            assert.deepEqual(plan.request.domain, { type: "custom", embed_dim: 1, bounds: [[-2, 2]] });
             assert.equal(plan.request.max_subspace_dim, 2);
             assert.equal(plan.request.feature_space, useSae ? "sae-local:test" : "raw");
             assert.equal(plan.fitSigma, !useSae);
@@ -1063,6 +986,12 @@ async function authoredFittingCheck(
       await readVerifiedDrowseArchiveFile(verified, artifact.sidecarPath),
     ));
     assert.equal(sidecar.fit_mode, "authored");
+    // The manifest spells its domain and coordinates as Python floats, so native reading it back
+    // hashes the nodes_sha256 the sidecar records.
+    const manifest = new TextDecoder().decode(await readVerifiedDrowseArchiveFile(verified, "manifolds/local/authored/manifold.json"));
+    assert.match(manifest, /"bounds":\[\[-2\.0,2\.0\]\]/u);
+    assert.match(manifest, /"coords":\[-1\.0\]/u);
+    assert.deepEqual(JSON.parse(manifest).domain, source.domain);
     assert.equal(sidecar.method, useSae ? "manifold_sae" : "manifold_pca");
     assert.deepEqual(sidecar.domain, source.domain);
     assert.equal(sidecar.feature_space, useSae ? "sae-local:test" : "raw");
@@ -1092,7 +1021,7 @@ function authoredManifold() {
     template_ref: null,
     fit_mode: "authored",
     is_discover: false,
-    domain: { type: "custom", embed_dim: 1, bounds: null },
+    domain: { type: "custom", embed_dim: 1, bounds: [[-2, 2]] },
     domain_label: "custom(1d)",
     intrinsic_dim: 1,
     min_nodes: 3,
@@ -1300,6 +1229,77 @@ async function saeExtractionCheck(BrowserManifoldFitting, coordinator, browserFi
     }),
     (error) => error.code === "INVALID_EXTRACT_REQUEST" && /mutually exclusive/.test(error.message),
   );
+}
+
+/** An extraction reuses its cached fit only while the fit's recorded capture is the one a fit
+ *  would make now: version 4 by drowse-core's digest; any other version, or other rows, refits. */
+async function extractionCaptureCacheCheck(BrowserManifoldFitting, coordinator, browserFittedPack) {
+  const harness = authoringHarness();
+  let fittedArchive = null;
+  const packInputs = [];
+  const fitting = new BrowserManifoldFitting(harness.artifacts, "browser-test", {
+    async validateFittedPack() {},
+    async loadWhiteners() {
+      return new Map([[0, { ...whitener(), mean: new Float64Array([1, 1]) }]]);
+    },
+    createCoordinator() {
+      return coordinator([[3, 4]]);
+    },
+    async buildDiscoverPack(input) {
+      harness.published.push(structuredClone(input));
+      harness.current = detailFromMerged(input);
+      return new Blob(["capture-cache-source"]);
+    },
+    async buildFittedPack(input) {
+      packInputs.push(input);
+      fittedArchive = await browserFittedPack(input);
+      return fittedArchive;
+    },
+  });
+  harness.onInstall = (archive) => {
+    if (archive === fittedArchive) harness.exported = archive;
+  };
+  const extract = () => fitting.request({
+    request: {
+      service: "profiles",
+      method: "extract",
+      args: [{ concept: "calm", namespace: "local", kind: "abstract" }, "default"],
+    },
+    loadRequest: loadRequest(),
+    runtime: harness.runtime,
+    onProgress() {},
+    signal: new AbortController().signal,
+  });
+  await extract();
+  assert.equal(packInputs.length, 1);
+  assert.equal(packInputs[0].identity.captureVersion, 4);
+  await extract();
+  assert.equal(packInputs.length, 1, "a current version-4 fit is reused");
+
+  const install = async (identity) => {
+    harness.exported = await browserFittedPack({
+      ...packInputs[0],
+      identity: { ...packInputs[0].identity, ...identity },
+    });
+  };
+  // The capture version the browser recorded before drowse-core held the identity refits.
+  await install({ captureVersion: 3 });
+  await extract();
+  assert.equal(packInputs.length, 2, "a version-3 fit refits");
+  assert.equal(packInputs[1].identity.captureVersion, 4);
+  await install({ captureVersion: 2 });
+  await extract();
+  assert.equal(packInputs.length, 3, "an unknown capture version refits");
+  await extract();
+  assert.equal(packInputs.length, 3);
+  // The loaded model now renders the corpus to other ids (a tokenizer or template the model
+  // identity does not name): the recorded capture no longer matches.
+  const prepare = harness.runtime.prepareCaptureRows;
+  harness.runtime.prepareCaptureRows = async (captureRows) =>
+    (await prepare(captureRows)).map((row) => ({ ...row, inputIds: [7, ...row.inputIds.slice(1)] }));
+  await extract();
+  assert.equal(packInputs.length, 4, "a fit of rows the model no longer renders refits");
+  harness.runtime.prepareCaptureRows = prepare;
 }
 
 function authoringHarness() {

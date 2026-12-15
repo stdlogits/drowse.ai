@@ -72,8 +72,8 @@
       license: { label: "ODC-By 1.0", href: "https://opendatacommons.org/licenses/by/1-0/" } },
   ];
   const software: Credit[] = [
-    { name: "WebLLM", by: "MLC", href: "https://github.com/mlc-ai/web-llm", note: "Runs models in the browser. Drowse uses its own fork, @drowse/web-llm.", license: { label: "Apache 2.0", href: thirdParty } },
-    { name: "Apache TVM", by: "Apache Software Foundation", href: "https://github.com/apache/tvm", note: "Compiles models for WebGPU.", license: { label: "Apache 2.0", href: thirdParty } },
+    { name: "melatonin", by: "Standard Logits", href: "https://github.com/stdlogits/melatonin", note: "Runs models in the browser on WebGPU, with the hook programs Drowse steers and reads through.", license: { label: "MIT", href: thirdParty } },
+    { name: "drowse-core", by: "Standard Logits", href: repositoryUrl, note: "Drowse's Rust core, compiled to WebAssembly: prompt rendering, steering composition and fitting.", license: { label: "AGPL-3.0", href: "/LICENSE" } },
     { name: "Svelte", by: "Svelte contributors", href: "https://svelte.dev", note: "The interface framework.", license: { label: "MIT", href: thirdParty } },
     { name: "Vite", by: "Vite contributors", href: "https://vite.dev", note: "Builds the site.", license: { label: "MIT", href: thirdParty } },
     { name: "fflate", by: "Arjun Barrett", href: "https://github.com/101arrowz/fflate", note: "Compression for archives and downloads.", license: { label: "MIT", href: thirdParty } },

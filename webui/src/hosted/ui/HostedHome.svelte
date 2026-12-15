@@ -153,6 +153,10 @@
     snapshot.models.filter(model => !model.setupComplete
       && missingChats.some(chat => modelForConversation(chat)?.id === model.id)),
   );
+  // The notice a model's license asks to travel with its weights (Gemma's), once per notice.
+  const recoveryNotices = $derived([...new Map(missingModels.flatMap(model =>
+    model.fit !== "blocked" && model.license?.notice ? [[model.license.notice, model.license] as const] : [],
+  )).values()]);
   const recoverySignature = $derived(missingChats.map(chat => chat.id).sort().join(","));
   const showRecovery = $derived(
     recoveryQueue.length > 0 || (missingChats.length > 0 && recoveryDismissedFor !== recoverySignature),
@@ -960,6 +964,9 @@
           <p>This model is no longer in the catalog. You can still back up these chats or delete them.</p>
           <button type="button" class="secondary" onclick={() => onChooseModels()}>View models</button>
         {/if}
+        {#each recoveryNotices as license (license.url)}
+          <p class="model-terms">{license.notice} <a href={license.url} target="_blank" rel="noreferrer">{license.name} terms</a></p>
+        {/each}
         {#if !snapshot.download.available}<p>{snapshot.download.reason}</p>{/if}
       </section>
     {/if}
@@ -1233,6 +1240,9 @@
   .recovery-choices input { width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--ink); }
   .recovery-choices span { display: grid; color: var(--ink); }
   .recovery-choices small { color: var(--ink3); font: var(--type-meta); }
+  .model-terms { color: var(--ink3); font: var(--type-small); }
+  .model-terms a { color: var(--ink2); text-decoration: underline; text-decoration-color: var(--wash2); text-decoration-thickness: 2px; text-underline-offset: 4px; transition: color var(--fast) var(--ease); }
+  @media (hover: hover) { .model-terms a:hover { color: var(--ink); } }
   .progress-track { position: relative; height: 4px; border-radius: 2px; background: var(--wash2); overflow: hidden; }
   .progress-track span { display: block; height: 100%; border-radius: 2px; background: var(--ink); transition: width var(--glide) var(--ease); }
   .progress-track span.indeterminate { opacity: 0.35; }

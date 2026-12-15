@@ -4,37 +4,47 @@ import type {
   DeviceLoadRecord,
   DownloadProgress,
   DownloadWorkerResult,
+  EngineIdentity,
   HostedController,
   ModelPreference,
   ModelRecommendation,
   PackDownloadWorkerResult,
   RuntimeCapabilities,
+  RuntimeIdentity,
   RuntimeSnapshot,
-  VerifiedCatalog,
 } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import { rankCatalogModels } from "../../lib/runtime/recommendation";
 import { initialRuntimeSnapshot } from "../../lib/runtime/state";
 import { DeterministicFakeRuntime } from "./fakeRuntime";
-import { sharedProfileId } from "./structuredHookProfile";
 import type { HostedRuntimeBundle } from "./hostedController";
 
 const SHA = "a".repeat(64);
 const REVISION = "b".repeat(40);
-const RUNTIME_ABI = "drowse-web-fixture-v1";
+const RUNTIME_VERSION = "melatonin fixture";
 const VARIANT_ID = "qwen3-1.7b-fixture";
 
-const runtimeIdentity = {
-  sourceModel: "fixture/Qwen3-1.7B",
-  sourceRevision: REVISION,
-  convertedManifestSha256: SHA,
-  quantization: "fixture-fp32",
-  tokenizerSha256: SHA,
-  chatTemplateSha256: SHA,
-  modelLibrarySha256: SHA,
-  runtimeAbi: RUNTIME_ABI,
-  hookAbi: "post-block-residual-v4",
-  hiddenSize: 64,
-  layerMap: [0, 1],
+const engine: EngineIdentity = {
+  engine: "melatonin",
+  melatoninVersion: "0.0.0-fixture",
+  melatoninWasmSha256: SHA,
+  drowseCoreVersion: "0.0.0-fixture",
+  drowseCoreWasmSha256: SHA,
+};
+
+const runtimeIdentity: RuntimeIdentity = {
+  model: {
+    sourceModel: "fixture/Qwen3-1.7B",
+    sourceRevision: REVISION,
+    weightFormat: "safetensors-f16",
+    weightsSha256: SHA,
+    tokenizerSha256: SHA,
+    tokenizerConfigSha256: SHA,
+    chatTemplateSha256: null,
+    wireFormat: "melatonin-hook-program-v1",
+    hiddenSize: 64,
+    layerMap: [0, 1],
+  },
+  engine,
 };
 
 const fixtureModel: CatalogModel = {
@@ -42,12 +52,15 @@ const fixtureModel: CatalogModel = {
   displayName: "Qwen3 1.7B fixture",
   description: "Deterministic development-only runtime",
   sourceUrl: "https://huggingface.co/Qwen/Qwen3-1.7B",
-  license: "Apache-2.0",
+  license: {
+    name: "Apache-2.0",
+    url: `https://huggingface.co/a9lim/drowse-web-fixture/blob/${REVISION}/LICENSE.model`,
+    notice: null,
+  },
   languages: ["en"],
   variants: [{
     id: VARIANT_ID,
     tier: "fastest",
-    structuredHookProfile: sharedProfileId("standard-v5"),
     thinkingProfile: null,
     contextProfiles: [{
       contextTokens: 2048,
@@ -65,14 +78,13 @@ const fixtureModel: CatalogModel = {
       limits: {
         maxBufferSize: 135_872,
         maxStorageBufferBindingSize: 135_872,
-        maxStorageBuffersPerShaderStage: 10,
-        maxComputeWorkgroupStorageSize: 32_768,
         maxComputeWorkgroupSizeX: 256,
         maxComputeInvocationsPerWorkgroup: 256,
       },
     },
     runtimeIdentity,
     runtimeIdentitySha256: SHA,
+    modelIdentitySha256: SHA,
     files: [],
     packs: [{
       id: "fixture-core",
@@ -83,34 +95,14 @@ const fixtureModel: CatalogModel = {
       sourceRevision: REVISION,
       bytes: 100_000,
       required: true,
-      runtimeIdentitySha256: SHA,
+      modelIdentitySha256: SHA,
       compatibleContextBindingSha256: [SHA],
       files: [],
     }],
   }],
 };
 
-const document: CatalogDocument = {
-  schemaVersion: 1,
-  sequence: 1,
-  issuedAt: "2026-01-01T00:00:00.000Z",
-  expiresAt: "2099-01-01T00:00:00.000Z",
-  runtimeAbi: RUNTIME_ABI,
-  models: [fixtureModel],
-};
-
-const catalog: VerifiedCatalog = {
-  document,
-  exactBytes: new TextEncoder().encode(JSON.stringify(document)),
-  signature: {
-    schemaVersion: 1,
-    algorithm: "Ed25519",
-    keyId: "development-fixture",
-    signature: "development-only",
-  },
-  allowDownloads: true,
-  stale: false,
-};
+const catalog: CatalogDocument = { models: [fixtureModel] };
 
 const capabilities: RuntimeCapabilities = {
   checkedAt: 0,
@@ -151,7 +143,7 @@ const capabilities: RuntimeCapabilities = {
     calibrationScore: 100,
   },
   deviceSignature: "development-fixture-device",
-  runtimeVersion: RUNTIME_ABI,
+  runtimeVersion: RUNTIME_VERSION,
   issues: [],
   operations: {
     download: { available: true, reasons: [] },
@@ -204,11 +196,11 @@ class FixtureHostedController implements HostedController {
     return { ...capabilities, checkedAt: Date.now() };
   }
 
-  async catalog(): Promise<VerifiedCatalog> {
+  async catalog(): Promise<CatalogDocument> {
     if (!this.withInstruments) return catalog;
     const result = structuredClone(catalog);
     // The optional packs a first run chooses among: the R lens, and 6.0's S lens and units (e2e).
-    result.document.models[0].variants[0].packs.push(...FIXTURE_OPTIONAL_PACKS.map((pack) => ({
+    result.models[0].variants[0].packs.push(...FIXTURE_OPTIONAL_PACKS.map((pack) => ({
       ...fixtureModel.variants[0].packs[0], ...pack, required: false,
       // One install file each (a units pack with no bytes would not fit the resident budget).
       files: [{
@@ -216,18 +208,17 @@ class FixtureHostedController implements HostedController {
         url: `https://fixture.invalid/${pack.id}.bin`, revision: REVISION, bytes: pack.bytes, sha256: SHA,
       }],
     })));
-    result.exactBytes = new TextEncoder().encode(JSON.stringify(result.document));
     return result;
   }
 
   recommend(
-    verified: VerifiedCatalog,
+    catalog: CatalogDocument,
     preference: ModelPreference,
     contextTokens = 2048,
     language = "en-US",
     options: { explicitOomRetry?: boolean } = {},
   ): ModelRecommendation[] {
-    return rankCatalogModels(verified.document.models, {
+    return rankCatalogModels(catalog.models, {
       capabilities,
       contextTokens,
       loadRecords: this.loadRecords,

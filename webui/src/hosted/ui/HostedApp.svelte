@@ -56,7 +56,7 @@
     download: {
       available: false,
       phase: "locked",
-      reason: "Checking the signed distribution configuration.",
+      reason: "Checking the model catalog.",
     },
     runtime: {
       available: false,
@@ -789,7 +789,7 @@
                       <td>{model.context}</td>
                       <td>{model.language}</td>
                       <td>{toolChips(model).join(", ") || "Response controls"}</td>
-                      <td>{model.license}</td>
+                      <td>{model.license?.name ?? ""}</td>
                       <td>{spaceNeeded(model) > 0 ? `Needs ${formatBytes(spaceNeeded(model))} more space` : fitLabel[model.fit]}<span class="compare-reason">{model.reason}</span></td>
                     </tr>
                   {/each}
@@ -814,9 +814,14 @@
             <a href={selectedOption.sourceUrl} target="_blank" rel="noreferrer">
               {selectedOption.name} source
             </a>
-            <span aria-hidden="true">·</span>
-            <span>{selectedOption.license}</span>
+            {#if selectedOption.license}
+              <span aria-hidden="true">·</span>
+              <a href={selectedOption.license.url} target="_blank" rel="noreferrer">{selectedOption.license.name} license</a>
+            {/if}
           </p>
+          {#if selectedOption.license?.notice}
+            <p class="model-notice">{selectedOption.license.notice}</p>
+          {/if}
 
           {#if selectedOption.fit !== "blocked"}
           <section class="tool-picker" aria-labelledby="tools-title">
@@ -1208,6 +1213,7 @@
   .model-provenance { display: flex; flex-wrap: wrap; gap: var(--s2); color: var(--ink3); font: var(--type-small); }
   .model-provenance a { color: var(--ink2); text-decoration: underline; text-decoration-color: var(--wash2); text-decoration-thickness: 2px; text-underline-offset: 4px; transition: color var(--fast) var(--ease); }
   @media (hover: hover) { .model-provenance a:hover { color: var(--ink); } }
+  .model-notice { color: var(--ink3); font: var(--type-small); }
 
   .tool-picker { display: grid; gap: var(--s2); }
   .tool-picker-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--s2) var(--s4); margin-bottom: var(--s2); }

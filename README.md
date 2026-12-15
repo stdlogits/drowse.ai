@@ -12,7 +12,7 @@ the browser.
 | Path | What it holds |
 | --- | --- |
 | `webui/` | The hosted shell (`hosted/`), site-only UI and runtime (`src/`), static assets (`public-hosted/`), build, release, and test scripts (`scripts/`), Playwright specs (`e2e/`), and the `/api/contact` Worker (`contact-worker/`). |
-| `browser-runtime/` | The WebGPU runtime: WebLLM/MLC forks and compiler, runtime and distribution locks, and release inputs. |
+| `browser-runtime/` | The WebGPU runtime's lock, the model catalog the app ships, the f16 converter, and release inputs. |
 | `tests/` | Python tests for the browser-runtime build and validation tools. |
 
 [stdlogits/drowse](https://github.com/stdlogits/drowse) comes in as the npm package
@@ -69,15 +69,15 @@ exist on drowse's `main`.
 ## Browser edition status
 
 This repository builds an isolated Svelte PWA for the on-device WebGPU
-edition. The runtime and distribution locks are `verified`, enabling installation
-from the signed catalog after the browser's device checks pass. These release
+edition. The runtime lock is `verified`, enabling installation from the catalog the
+app ships after the browser's device checks pass. These release
 checks do not guarantee that every GPU remains stable under model load.
-The [published model files](https://huggingface.co/stdlogits/drowse-web-catalog)
+The [published model files](https://huggingface.co/stdlogits)
 are available separately; their upload alone does not establish compatibility.
 Base-model file links appear on the home page without a beta badge.
 Gemma PT still has a matched-weight numerical discrepancy; Qwen 3.5 still needs
-matched-quantization validation. Matching core packs and a signed installation
-catalog also remain required. J-lens and SAE are optional for base-model setup.
+matched-quantization validation. Matching core packs and their catalog entries
+also remain required. J-lens and SAE are optional for base-model setup.
 The development fixture is deterministic test data, not real inference.
 
 The device check shows the selected GPU vendor and architecture when the browser

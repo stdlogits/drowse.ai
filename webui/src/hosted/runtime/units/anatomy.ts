@@ -10,10 +10,10 @@ import {
   type BlockSitesLensLayer,
   type BrowserBlockSitesBackend,
 } from "../modelBackend";
-import type { StructuredHookProgramBuffers } from "../structuredHookProgram";
-import type { BlockSpec } from "../structuredHookProfile";
+import type { BlockSpec } from "./blockSpec";
 import { readVectors, round6, type UnitsReadContext, type VectorReadRequest } from "./lensReads";
-import { driveReplay, type NodeReplayForward, type ReplayGateScores } from "./nodeReplay";
+import { driveReplay, type NodeReplayForward } from "./nodeReplay";
+import type { ReplayProgram } from "./replayProgram";
 import type { UnitScales } from "./scales";
 import { UnitRequestError, unitName } from "./unitReader";
 
@@ -63,10 +63,10 @@ export async function tokenAnatomy(
   context: UnitsReadContext,
   model: { readonly spec: BlockSpec; readonly scales: UnitScales | null; readonly backend: BrowserBlockSitesBackend },
   forward: AnatomyForward,
-  program: StructuredHookProgramBuffers | null,
+  program: ReplayProgram | null,
   options: TokenAnatomyOptions,
   binding: { readonly sources: Readonly<Record<"R" | "S", string | null>>; readonly steering: string | null },
-  replayOptions: { canThink?: boolean; gateScores?: ReplayGateScores; signal?: AbortSignal } = {},
+  replayOptions: { canThink?: boolean; signal?: AbortSignal } = {},
 ): Promise<{ anatomy: Record<string, unknown>; out: Float32Array }> {
   checkAnatomyOptions(options);
   const { spec, scales, backend } = model;
@@ -250,21 +250,21 @@ export async function tokenAnatomy(
 }
 
 /** The pattern pass: one replay capturing keys at the chosen heads' layers, then their attention
- *  rows. The profile's `maxPatternLayers` (16 under standard-v5, attested by the descriptor)
- *  holds native's bound of 16 patterns in one pass; a residual library captures none. */
+ *  rows. The surface's `maxPatternLayers` (16 on every engine) holds native's bound of 16
+ *  patterns in one pass. */
 async function patternRows(
   backend: BrowserBlockSitesBackend,
-  program: StructuredHookProgramBuffers | null,
+  program: ReplayProgram | null,
   forward: AnatomyForward,
   heads: readonly { layer: number; head: number }[],
-  replayOptions: { canThink?: boolean; gateScores?: ReplayGateScores; signal?: AbortSignal },
+  replayOptions: { canThink?: boolean; signal?: AbortSignal },
 ): Promise<Float32Array[]> {
-  const capacity = backend.capabilities()?.profile.maxPatternLayers ?? 0;
-  if (capacity < 1) throw new Error("this model library captures no attention patterns");
+  const capacity = backend.capabilities()?.limits.maxPatternLayers ?? 0;
+  if (capacity < 1) throw new Error("this model's engine captures no attention patterns");
   const position = forward.ids.length - 1;
   const layers = [...new Set(heads.map((entry) => entry.layer))].sort((a, b) => a - b);
   if (layers.length > capacity) {
-    throw new Error(`the chosen heads span ${layers.length} layers; this library's pattern pass holds ${capacity}`);
+    throw new Error(`the chosen heads span ${layers.length} layers; one pattern pass holds ${capacity}`);
   }
   const replay = await driveReplay(backend, { program, anatomyPosition: position, activity: null, patternLayers: layers }, forward, replayOptions);
   const capture = replay.patterns!;

@@ -36,10 +36,7 @@ import {
   BrowserHfManifoldClient,
   type BrowserHfManifoldClientPort,
 } from "./hfManifolds";
-import {
-  HOSTED_DISTRIBUTION_CONFIG,
-  type HostedDistributionConfig,
-} from "../runtime/distributionConfig";
+import { huggingFaceOrigin, huggingFaceRedirectOrigins } from "../../../scripts/hugging-face-origins.mjs";
 import { browserArtifactProducer } from "../runtime/buildProvenance";
 
 export const DROWSE_ARCHIVE_SERVICE_METHODS = new Set([
@@ -93,21 +90,9 @@ export interface DrowseArchiveRepositoryPort {
   close(): Promise<void>;
 }
 
-export function hostedHfManifoldDownloadOrigins(
-  config: Pick<
-    HostedDistributionConfig,
-    | "catalogUrl"
-    | "signatureUrl"
-    | "allowedCatalogRedirectOrigins"
-    | "allowedArtifactRedirectOrigins"
-  > = HOSTED_DISTRIBUTION_CONFIG,
-): ReadonlySet<string> {
-  return new Set([
-    new URL(config.catalogUrl).origin,
-    new URL(config.signatureUrl).origin,
-    ...config.allowedCatalogRedirectOrigins,
-    ...config.allowedArtifactRedirectOrigins,
-  ]);
+/** Where remote manifold downloads may come from: the Hub and the CDN it redirects to. */
+export function hostedHfManifoldDownloadOrigins(): ReadonlySet<string> {
+  return new Set([huggingFaceOrigin, ...huggingFaceRedirectOrigins]);
 }
 
 export class BrowserDrowseArchiveService {

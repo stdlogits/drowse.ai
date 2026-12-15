@@ -32,20 +32,24 @@ import type {
   WSServerMessage,
   WSSubmitRequest,
 } from "@stdlogits/drowse/webui/lib/types";
-import { STANDARD_STRUCTURED_HOOK_PROFILE_V5 } from "./structuredHookProfile";
 import {
-  compileStructuredHookProgram,
-  type StructuredHookProgramBuffers,
-} from "./structuredHookProgram";
-import { BrowserLoomRuntime, type BrowserGenerationPort } from "./browserLoom";
+  BrowserLoomRuntime,
+  type BrowserGenerationPort,
+  type LoomGenerationPlan,
+  type LoomSteeringProgram,
+} from "./browserLoom";
 import { createFixtureUnitsService } from "./units/fixtureUnits";
+import { EMPTY_REPLAY_PROGRAM, type ReplayProgram } from "./units/replayProgram";
 import { aggregateEnvelope, MEASUREMENTS_VERSION, roundReading } from "./measurementRows";
 import {
+  type GeneratedToken,
+  type GenerationResult,
   finishReasonFor,
-  type WebLlmGeneratedToken,
-  type WebLlmGenerationPlan,
-  type WebLlmGenerationResult,
-} from "./webLlmGeneration";
+} from "./generationPlan";
+
+/** The fixture loom's compiled steering: an empty program (the fake engine never steers). */
+type FixtureProgram = LoomSteeringProgram & ReplayProgram;
+type FixtureGenerationPlan = LoomGenerationPlan<FixtureProgram>;
 
 /** The families with sources and preparations here. `units` is in the contract and refused. */
 type SourcedFamily = "lens" | "sae";
@@ -79,7 +83,7 @@ export class DeterministicFakeRuntime implements RuntimeClient {
   private session: SessionInfo;
   private loom: LoomTreeJSON;
   private readonly generation: DeterministicGenerationPort;
-  private activeLoom: BrowserLoomRuntime | null = null;
+  private activeLoom: BrowserLoomRuntime<FixtureProgram> | null = null;
   private readonly sourcesByFamily: Record<SourcedFamily, InstrumentSourceJSON[]> = {
     lens: [],
     sae: [],
@@ -311,13 +315,13 @@ export class DeterministicFakeRuntime implements RuntimeClient {
     return this.activeLoom?.stop() ?? this.generation.stop();
   }
 
-  private createLoomRuntime(): BrowserLoomRuntime {
-    return new BrowserLoomRuntime({
+  private createLoomRuntime(): BrowserLoomRuntime<FixtureProgram> {
+    return new BrowserLoomRuntime<FixtureProgram>({
       session: this.session,
       initialTree: this.loom,
       generation: this.generation,
       createId: (kind) => `fake-${kind}-${++this.idCounter}`,
-      compileSteering: () => fixtureHookProgram(),
+      compileSteering: (): FixtureProgram => EMPTY_REPLAY_PROGRAM,
       steeringDelta: (parent, child) => parent === child
         ? "unchanged"
         : `${parent ?? "none"} → ${child ?? "none"}`,
@@ -936,7 +940,7 @@ export class DeterministicFakeRuntime implements RuntimeClient {
   }
 }
 
-class DeterministicGenerationPort implements BrowserGenerationPort {
+class DeterministicGenerationPort implements BrowserGenerationPort<FixtureProgram> {
   private readonly response: string;
   private readonly tokenDelayMs: number;
   private readonly measurements: (
@@ -967,9 +971,9 @@ class DeterministicGenerationPort implements BrowserGenerationPort {
   }
 
   async streamGeneration(
-    plan: WebLlmGenerationPlan,
-    onToken: (token: WebLlmGeneratedToken) => void | Promise<void>,
-  ): Promise<WebLlmGenerationResult> {
+    plan: FixtureGenerationPlan,
+    onToken: (token: GeneratedToken) => void | Promise<void>,
+  ): Promise<GenerationResult> {
     this.stopped = false;
     const stopStrings = (plan.sampling?.stop ?? []).filter((value) => value.length > 0);
     const stopAt = stopStrings.reduce((earliest, value) => {
@@ -1078,7 +1082,7 @@ class DeterministicGenerationPort implements BrowserGenerationPort {
     this.stopped = true;
   }
 
-  runtimeCapabilities(): import("./webLlmGeneration").WebLlmRuntimeCapabilities {
+  runtimeCapabilities(): import("./generationPlan").RuntimeCapabilities {
     return {
       topK: true,
       forcedReplay: true,
@@ -1324,12 +1328,7 @@ function idlePreparation(): PreparationStatusJSON {
   };
 }
 
-/** An empty one-layer drowse-structured-v5 program: the fake engine never runs it. */
-function fixtureHookProgram(): StructuredHookProgramBuffers {
-  return compileStructuredHookProgram(1, [{}], STANDARD_STRUCTURED_HOOK_PROFILE_V5);
-}
-
-function generationPromptTokens(plan: WebLlmGenerationPlan): number {
+function generationPromptTokens(plan: FixtureGenerationPlan): number {
   const text = plan.input.kind === "raw"
     ? plan.input.prompt
     : plan.input.messages.map((message) => message.content).join(" ");

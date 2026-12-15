@@ -11,6 +11,12 @@ const webuiRoot = fileURLToPath(new URL("../", import.meta.url));
 const nodeModules = resolve(webuiRoot, "..", "node_modules");
 const serviceWorkerPackages = ["workbox-core", "workbox-routing", "workbox-strategies", "workbox-precaching", "workbox-expiration", "workbox-cacheable-response"];
 const noticeFile = /^(?:licen[cs]e|copying|notice)(?:[.-].*)?$/i;
+// A package that ships a compiled binary (a wasm build) keeps the notices of what the binary links,
+// such as its Rust crates, beside it in dist/.
+const binaryNoticeDirectories = ["dist"];
+/** The drowse package is the site's own source, but its drowse-core wasm links third-party crates,
+ *  whose notice the package keeps beside the binary. */
+const drowseCoreWasmNotice = ["crates", "drowse-core-wasm", "dist", "NOTICE"];
 
 /** Maps each `node_modules` package that contributed a bundled module to its directory. */
 export function bundledPackageDirectories(moduleIds) {
@@ -56,8 +62,17 @@ export async function thirdPartyLicenseText(moduleIds = []) {
     if (!directories.has(name)) directories.set(name, resolve(nodeModules, ...name.split("/")));
   }
   // The drowse package is the site's own source, under the project license (/LICENSE).
+  const drowseDirectory = directories.get("@stdlogits/drowse") ?? resolve(nodeModules, "@stdlogits", "drowse");
   directories.delete("@stdlogits/drowse");
   const sections = [];
+  const coreNotice = await readFile(join(drowseDirectory, ...drowseCoreWasmNotice), "utf8").catch(() => null);
+  if (coreNotice === null) throw new Error(`drowse-core's wasm notice is missing: ${join(drowseDirectory, ...drowseCoreWasmNotice)}`);
+  sections.push([
+    "drowse-core wasm (in @stdlogits/drowse, as @stdlogits/drowse/core)",
+    "License: AGPL-3.0-or-later for drowse's own code; each linked crate as listed below",
+    "",
+    `--- ${drowseCoreWasmNotice.join("/")} ---\n${coreNotice.trim()}`,
+  ].join("\n"));
   for (const [name, directory] of [...directories].sort(([a], [b]) => a.localeCompare(b))) {
     let manifest;
     try {
@@ -69,6 +84,10 @@ export async function thirdPartyLicenseText(moduleIds = []) {
     const license = typeof manifest.license === "string" ? manifest.license : manifest.license?.type ?? "Not declared in package metadata";
     const repository = typeof manifest.repository === "string" ? manifest.repository : manifest.repository?.url;
     const files = (await readdir(directory)).filter(file => noticeFile.test(file)).sort();
+    for (const sub of binaryNoticeDirectories) {
+      const entries = await readdir(join(directory, sub)).catch(() => []);
+      files.push(...entries.filter(file => noticeFile.test(file)).sort().map(file => `${sub}/${file}`));
+    }
     const texts = await Promise.all(files.map(async file => `--- ${file} ---\n${(await readFile(join(directory, file), "utf8")).trim()}`));
     sections.push([
       `${name} ${manifest.version}`,
@@ -83,7 +102,8 @@ export async function thirdPartyLicenseText(moduleIds = []) {
     "",
     "Drowse itself is licensed under the GNU Affero General Public License v3 or later; see /LICENSE.",
     "Fonts and icons are listed in /LICENSE-*.txt. Downloaded models and instrument packs carry their own licenses.",
-    "This file lists the npm packages whose code ships in this build, with their license and notice files.",
+    "This file lists the npm packages whose code ships in this build, with their license and notice files,",
+    "and the third-party Rust crates compiled into the WebAssembly binaries it ships.",
     "",
     ...sections.flatMap(section => ["=".repeat(72), section, ""]),
   ].join("\n");

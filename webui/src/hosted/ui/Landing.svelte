@@ -105,18 +105,18 @@
     },
   ];
 
-  // Mirrors the verified runtime lock and the display names in the signed catalog.
+  // Mirrors the verified runtime lock and the display names in browser-runtime/catalog.json.
   // `id` is the catalog variant the app's `?model=` parameter selects;
   // scripts/landing-models.test.mjs checks this list against browser-runtime/runtime-lock.json.
-  // Download range (model plus required core pack) from signed catalog sequence 9.
-  const storageRange = "0.3 to 2.6 GB";
+  // Download range (model plus required core pack) across browser-runtime/catalog.json's models.
+  const storageRange = "0.1 to 2.6 GB";
   const modelGroups = [
     {
       id: "chat-models",
       title: "Chat models",
       description: ["Follow instructions.", "Explore a conversation."],
       models: [
-        { name: "Gemma 3 270M", id: "gemma3-270m-instruct-q0f32", provider: "Google" },
+        { name: "Gemma 3 270M", id: "gemma3-270m-instruct-f16", provider: "Google" },
         { name: "Gemma 3 1B", id: "gemma3-1b-instruct-q4f32_1", provider: "Google" },
         { name: "Gemma 3 4B", id: "gemma3-4b-instruct-q4f32_1", provider: "Google" },
         { name: "Qwen3 1.7B", id: "qwen3-1.7b-q4f32_1", provider: "Qwen" },
@@ -129,8 +129,8 @@
       description: ["Continue raw text.", "Study next-token predictions."],
       models: [
         { name: "Gemma 3 1B PT", id: "gemma3-1b-pt-q4f32_1", provider: "Google" },
-        { name: "GPT-2 Base (124M)", id: "gpt2-base-q0f32", provider: "OpenAI" },
-        { name: "Pythia 70M Deduped Base", id: "pythia-70m-base-q0f32", provider: "EleutherAI" },
+        { name: "GPT-2 Base (124M)", id: "gpt2-base-f16", provider: "OpenAI" },
+        { name: "Pythia 70M Deduped Base", id: "pythia-70m-base-f16", provider: "EleutherAI" },
         { name: "Qwen 3.5 2B Base", id: "qwen35-2b-base-q4f32_1", provider: "Qwen" },
       ],
     },
@@ -255,7 +255,7 @@
           </section>
         {/each}
       </div>
-      <p class="model-note">Gemma 3 270M runs at full precision, so its download is larger than Gemma 3 1B's.</p>
+      <p class="model-note">Gemma 3 270M keeps 16-bit weights where the larger models use 4-bit, so its download is nearly the size of Gemma 3 1B's.</p>
     </section>
 
     <section class="guide" id="requirements" aria-labelledby="requirements-title">

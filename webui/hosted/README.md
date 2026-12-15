@@ -21,8 +21,8 @@ carries the equivalent static Pages configuration.
 `public-hosted/_headers` deliberately sends `X-Robots-Tag: noindex, nofollow`
 while the hosted runtime remains an access-controlled feasibility preview.
 The production project must use `npm ci && npm run build:hosted:release -w webui`. That
-command fails unless the runtime, distribution, and model backend are verified,
-then removes the preview-only noindex policy from the generated output. Source
+command fails unless the runtime lock is verified, the bundled catalog lists
+models and parses against it, and the model backend is verified, then removes the preview-only noindex policy from the generated output. Source
 preview files remain fail-closed.
 
 The generated service worker precaches the shell only. Model weights and

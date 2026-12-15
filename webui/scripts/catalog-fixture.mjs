@@ -1,71 +1,63 @@
 import { createHash } from "node:crypto";
 
-export const FIXTURE_ABI = "drowse-web-test-v1";
+/** The engine build the fixture lock names (the deploy's engine the catalog's variants run on). */
+export const FIXTURE_ENGINE = Object.freeze({
+  engine: "melatonin",
+  melatoninVersion: "0.4.1",
+  melatoninWasmSha256: "1".repeat(64),
+  drowseCoreVersion: "6.1.4",
+  drowseCoreWasmSha256: "2".repeat(64),
+});
 export const FIXTURE_REVISION = "a".repeat(40);
-export const FIXTURE_SIGNATURE = {
-  schemaVersion: 1,
-  algorithm: "Ed25519",
-  keyId: "fixture-key",
-  signature: Buffer.alloc(64).toString("base64"),
-};
+const FIXTURE_REPOSITORY = "a9lim/drowse-web-fixture";
 
-export function catalogFixture(overrides = {}) {
-  const runtimeIdentity = {
-    sourceModel: "HuggingFaceTB/SmolLM2-360M-Instruct",
-    sourceRevision: FIXTURE_REVISION,
-    convertedManifestSha256: "5".repeat(64),
-    quantization: "q4f16_1",
-    tokenizerSha256: "6".repeat(64),
-    chatTemplateSha256: "7".repeat(64),
-    modelLibrarySha256: "8".repeat(64),
-    runtimeAbi: FIXTURE_ABI,
-    hookAbi: "post-block-residual-v4",
-    hiddenSize: 960,
-    layerMap: [0, 1],
-  };
-  const runtimeIdentitySha256 = digestCanonical(runtimeIdentity);
-  const bindingSha256 = digestCanonical({
-    contextTokens: 2048,
-    runtimeIdentitySha256,
-  });
+/** The fixture catalog as browser-runtime/catalog.json holds it: each variant names its model
+ *  identity. */
+function catalogJsonFixture() {
   const file = (path, role, bytes, sha256) => ({
     path,
     role,
-    url: `https://huggingface.co/a9lim/drowse-web-fixture/resolve/${FIXTURE_REVISION}/${path}`,
+    url: `https://huggingface.co/${FIXTURE_REPOSITORY}/resolve/${FIXTURE_REVISION}/${path}`,
     revision: FIXTURE_REVISION,
     bytes,
     sha256,
   });
   const files = [
-    file("weights/params.bin", "weight", 700, "3".repeat(64)),
-    file("tokenizer/tokenizer.json", "tokenizer", 100, "6".repeat(64)),
-    file("config/mlc-chat-config.json", "configuration", 100, "a".repeat(64)),
-    file("config/ndarray-cache.json", "converted_manifest", 100, "5".repeat(64)),
-    file("tokenizer/chat-template.json", "chat_template", 100, "7".repeat(64)),
-    file("lib/model.wasm", "model_library", 100, "8".repeat(64)),
-    file("LICENSE.model", "configuration", 100, "b1".repeat(32)),
-    file("MODEL-LICENSE.json", "configuration", 100, "c1".repeat(32)),
-    file("README.source.md", "configuration", 100, "d1".repeat(32)),
-    file("drowse-build.json", "configuration", 100, "e1".repeat(32)),
-    file("hosted-artifacts.json", "configuration", 100, "f1".repeat(32)),
+    file("mlc-chat-config.json", "configuration", 100, "a".repeat(64)),
+    file("tensor-cache.json", "weight_manifest", 100, "5".repeat(64)),
+    file("params_shard_0.bin", "weight", 700, "3".repeat(64)),
+    file("tokenizer.json", "tokenizer", 700, "6".repeat(64)),
+    file("tokenizer_config.json", "tokenizer_config", 100, "7".repeat(64)),
   ];
-  const document = {
-    schemaVersion: 1,
-    sequence: 7,
-    issuedAt: "2026-01-01T00:00:00.000Z",
-    expiresAt: "2027-01-01T00:00:00.000Z",
-    runtimeAbi: FIXTURE_ABI,
+  const model = {
+    sourceModel: "HuggingFaceTB/SmolLM2-360M-Instruct",
+    sourceRevision: FIXTURE_REVISION,
+    weightFormat: "mlc-q4f32_1",
+    weightsSha256: weightsSha256(files),
+    tokenizerSha256: "6".repeat(64),
+    tokenizerConfigSha256: "7".repeat(64),
+    chatTemplateSha256: null,
+    wireFormat: "melatonin-hook-program-v1",
+    hiddenSize: 960,
+    layerMap: [0, 1],
+  };
+  const modelIdentitySha256 = digestCanonical(model);
+  const bindingSha256 = digestCanonical({ contextTokens: 2048, modelIdentitySha256 });
+  return {
     models: [{
       id: "smollm2-360m",
       displayName: "SmolLM2 360M",
       description: "Deterministic catalog fixture",
       sourceUrl: "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct",
-      license: "Apache-2.0",
+      license: {
+        name: "Apache-2.0",
+        url: `https://huggingface.co/${FIXTURE_REPOSITORY}/blob/${FIXTURE_REVISION}/LICENSE.model`,
+        notice: null,
+      },
       languages: ["en"],
       variants: [{
-        id: "smollm2-360m-q4f16",
+        id: "smollm2-360m-q4f32",
         tier: "fastest",
-        structuredHookProfile: "standard-v5",
         thinkingProfile: null,
         contextProfiles: [{
           contextTokens: 2048,
@@ -79,18 +71,16 @@ export function catalogFixture(overrides = {}) {
         downloadBytes: files.reduce((sum, artifact) => sum + artifact.bytes, 0),
         requiredCorePackBytes: 250,
         requirements: {
-          features: ["shader-f16"],
+          features: [],
           limits: {
             maxBufferSize: 737_280,
             maxStorageBufferBindingSize: 737_280,
-            maxStorageBuffersPerShaderStage: 10,
-            maxComputeWorkgroupStorageSize: 32_768,
             maxComputeWorkgroupSizeX: 256,
             maxComputeInvocationsPerWorkgroup: 256,
           },
         },
-        runtimeIdentity,
-        runtimeIdentitySha256,
+        modelIdentity: model,
+        modelIdentitySha256,
         files,
         packs: [{
           id: "smollm2-core",
@@ -101,7 +91,7 @@ export function catalogFixture(overrides = {}) {
           sourceRevision: FIXTURE_REVISION,
           bytes: 250,
           required: true,
-          runtimeIdentitySha256,
+          modelIdentitySha256,
           compatibleContextBindingSha256: [bindingSha256],
           files: [file("packs/core.safetensors", "core_pack", 250, "4".repeat(64))],
         }, {
@@ -113,7 +103,7 @@ export function catalogFixture(overrides = {}) {
           sourceRevision: FIXTURE_REVISION,
           bytes: 40,
           required: false,
-          runtimeIdentitySha256,
+          modelIdentitySha256,
           compatibleContextBindingSha256: [bindingSha256],
           files: [{
             ...file("packs/jlens.safetensors", "instrument", 40, "9".repeat(64)),
@@ -123,48 +113,58 @@ export function catalogFixture(overrides = {}) {
       }],
     }],
   };
-  return Object.assign(document, overrides);
 }
 
-export function catalogBytes(overrides = {}) {
-  return new TextEncoder().encode(JSON.stringify(catalogFixture(overrides)));
+/** The fixture catalog as the app holds it once parsed (`parseCatalog`): each variant's runtime
+ *  identity is its model identity on the fixture engine. */
+export function catalogFixture(document = catalogJsonFixture()) {
+  return {
+    models: document.models.map((model) => ({
+      ...model,
+      variants: model.variants.map(({ modelIdentity, ...variant }) => {
+        const runtimeIdentity = { model: modelIdentity, engine: { ...FIXTURE_ENGINE } };
+        return {
+          ...variant,
+          runtimeIdentity,
+          runtimeIdentitySha256: digestCanonical(runtimeIdentity),
+        };
+      }),
+    })),
+  };
 }
 
-/** A Qwen3-shaped block spec the fixture's standard-v5 lock entries record. */
-export const FIXTURE_BLOCK_SPEC = Object.freeze({
-  dFF: 8, nHeads: 2, nKvHeads: 1, headDim: 2, sandwich: false, normOffset: 0, activation: "silu",
-  embedScale: 1, rmsEps: 1e-6, qkNorm: true, attnScaling: 0.5, attnLogitSoftcap: null,
-  finalLogitSoftcap: null, ropeTheta: 10000, ropeLocalTheta: null, ropeGlobalScale: 1,
-  ropeInGraph: true, slidingWindow: null, slidingPattern: null,
-});
-
-/** The lock entry's block sites for a fixture variant: a standard-v5 library's block spec, a
- *  residual one's unit refusal. */
-/** What the fixture lock records about a variant's library: its block spec (standard-v5) or
- *  unit refusal (residual), and its compiled prefill chunk (the variant's smallest context). */
-export function fixtureLibraryContract(variant) {
-  const prefillChunkSize = Math.min(...variant.contextProfiles.map((profile) => profile.contextTokens));
-  return variant.structuredHookProfile === "standard-v5"
-    ? { blockSpec: { ...FIXTURE_BLOCK_SPEC }, unitRefusal: null, prefillChunkSize }
-    : { blockSpec: null, unitRefusal: "fixture blocks are not described", prefillChunkSize };
+/** The prefill chunk the fixture lock records for a variant: its smallest context. */
+export function fixturePrefillChunkSize(variant) {
+  return Math.min(...variant.contextProfiles.map((profile) => profile.contextTokens));
 }
 
-export function catalogRuntimeLockModels(document = catalogFixture()) {
-  return document.models.flatMap((model) => model.variants.map((variant) => ({
-    runtimeIdentity: structuredClone(variant.runtimeIdentity),
-    structuredHookProfile: variant.structuredHookProfile,
-    thinkingProfile: structuredClone(variant.thinkingProfile),
-    convertedRepository: "a9lim/drowse-web-fixture",
-    convertedRevision: FIXTURE_REVISION,
-    contextProfiles: variant.contextProfiles.map((profile) => profile.contextTokens),
-    ...fixtureLibraryContract(variant),
-  })));
+/** The lock a parsed fixture catalog was checked against (`CatalogRuntimeLock`). */
+export function fixtureRuntimeLock(document = catalogFixture()) {
+  return {
+    engine: { ...FIXTURE_ENGINE },
+    models: document.models.flatMap((model) => model.variants.map((variant) => ({
+      modelType: model.modelType ?? "chat",
+      model: structuredClone(variant.runtimeIdentity.model),
+      thinkingProfile: structuredClone(variant.thinkingProfile),
+      convertedRepository: FIXTURE_REPOSITORY,
+      convertedRevision: FIXTURE_REVISION,
+      contextProfiles: variant.contextProfiles.map((profile) => profile.contextTokens),
+      prefillChunkSize: fixturePrefillChunkSize(variant),
+    }))),
+  };
 }
 
-function digestCanonical(value) {
+/** `weightsSha256` of catalog files (the configuration, weight manifest and weights). */
+export function weightsSha256(files) {
+  return digestCanonical(files
+    .filter((file) => ["configuration", "weight_manifest", "weight"].includes(file.role))
+    .map((file) => ({ path: file.path, sha256: file.sha256 }))
+    .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0)));
+}
+
+export function digestCanonical(value) {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
-
 function canonicalJson(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;

@@ -4,22 +4,28 @@ import type {
   CatalogDocument,
   CatalogInstrumentPack,
   RuntimeCapabilities,
-  VerifiedCatalog,
 } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import { DeterministicBrowserModelBackend } from "./fakeModelBackend";
 import { BrowserContentStore } from "./contentStore";
 import { VerifiedArtifactDownloader } from "./downloader";
 import { HostedRuntimeWorker } from "./worker";
-import { sharedProfileId } from "./structuredHookProfile";
 
 const revision = "b".repeat(40);
 const runtimeIdentitySha256 = "a".repeat(64);
+const modelIdentitySha256 = "d".repeat(64);
 const contextBindingSha256 = "c".repeat(64);
 const modelSha256 = "f85e180e7e8d61d1e225062424360dcc7b1997ce4c28233188af886d8511156f";
 const coreSha256 = "89ff00a0903817d42e9fddb23babfbc8d2956d5e9b044729074062d1dc41bb93";
 const jlensSha256 = "fb79e067d57e7def0b65653f5f6329db5db98144c88d61c59ff84c77f1696770";
 const saeSha256 = "e6386fbf77c663ac05ac0b296e441476ad8aa8f2cdc0c905b75f84a41e0bdb0c";
-const runtimeAbi = "drowse-web-fixture-v1";
+const runtimeVersion = "melatonin fixture";
+const engine = {
+  engine: "melatonin",
+  melatoninVersion: "0.0.0-fixture",
+  melatoninWasmSha256: runtimeIdentitySha256,
+  drowseCoreVersion: "0.0.0-fixture",
+  drowseCoreWasmSha256: runtimeIdentitySha256,
+} as const;
 const fixtureModelUrl = new URL("./fixtures/model.fixture.bin", import.meta.url).href;
 const fixtureCoreUrl = new URL("./fixtures/core.fixture.bin", import.meta.url).href;
 const fixtureJlensUrl = new URL("./fixtures/jlens.fixture.bin", import.meta.url).href;
@@ -39,7 +45,7 @@ const fixtureSaePack: CatalogInstrumentPack = {
   sourceRevision: revision,
   bytes: 54,
   required: false,
-  runtimeIdentitySha256,
+  modelIdentitySha256,
   compatibleContextBindingSha256: [contextBindingSha256],
   files: [{
     path: "fixture/sae.bin",
@@ -51,23 +57,21 @@ const fixtureSaePack: CatalogInstrumentPack = {
   }],
 };
 
-const document: CatalogDocument = {
-  schemaVersion: 1,
-  sequence: 1,
-  issuedAt: "2026-01-01T00:00:00.000Z",
-  expiresAt: "2099-01-01T00:00:00.000Z",
-  runtimeAbi,
+const catalog: CatalogDocument = {
   models: [{
     id: "qwen3-1.7b",
     displayName: "Qwen3 1.7B fixture",
     description: "Deterministic worker-backed development runtime",
     sourceUrl: "https://huggingface.co/Qwen/Qwen3-1.7B",
-    license: "Apache-2.0",
+    license: {
+      name: "Apache-2.0",
+      url: `https://huggingface.co/a9lim/drowse-web-fixture/blob/${revision}/LICENSE.model`,
+      notice: null,
+    },
     languages: ["en"],
     variants: [{
       id: "qwen3-1.7b-fixture",
       tier: "fastest",
-      structuredHookProfile: sharedProfileId("standard-v5"),
       thinkingProfile: null,
       contextProfiles: [{
         contextTokens: 2048,
@@ -85,26 +89,27 @@ const document: CatalogDocument = {
         limits: {
           maxBufferSize: 135_872,
           maxStorageBufferBindingSize: 135_872,
-          maxStorageBuffersPerShaderStage: 10,
-          maxComputeWorkgroupStorageSize: 32_768,
           maxComputeWorkgroupSizeX: 256,
           maxComputeInvocationsPerWorkgroup: 256,
         },
       },
       runtimeIdentity: {
-        sourceModel: "fixture/Qwen3-1.7B",
-        sourceRevision: revision,
-        convertedManifestSha256: runtimeIdentitySha256,
-        quantization: "fixture-fp32",
-        tokenizerSha256: runtimeIdentitySha256,
-        chatTemplateSha256: runtimeIdentitySha256,
-        modelLibrarySha256: runtimeIdentitySha256,
-        runtimeAbi,
-        hookAbi: "post-block-residual-v4",
-        hiddenSize: 64,
-        layerMap: [0, 1],
+        model: {
+          sourceModel: "fixture/Qwen3-1.7B",
+          sourceRevision: revision,
+          weightFormat: "safetensors-f16",
+          weightsSha256: runtimeIdentitySha256,
+          tokenizerSha256: runtimeIdentitySha256,
+          tokenizerConfigSha256: runtimeIdentitySha256,
+          chatTemplateSha256: null,
+          wireFormat: "melatonin-hook-program-v1",
+          hiddenSize: 64,
+          layerMap: [0, 1],
+        },
+        engine,
       },
       runtimeIdentitySha256,
+      modelIdentitySha256,
       files: [{
         path: "fixture/model.bin",
         role: "weight",
@@ -122,7 +127,7 @@ const document: CatalogDocument = {
         sourceRevision: revision,
         bytes: 53,
         required: true,
-        runtimeIdentitySha256,
+        modelIdentitySha256,
         compatibleContextBindingSha256: [contextBindingSha256],
         files: [{
           path: "fixture/core.bin",
@@ -141,7 +146,7 @@ const document: CatalogDocument = {
         sourceRevision: revision,
         bytes: 57,
         required: false,
-        runtimeIdentitySha256,
+        modelIdentitySha256,
         compatibleContextBindingSha256: [contextBindingSha256],
         files: [{
           path: "fixture/jlens.bin",
@@ -160,7 +165,7 @@ const document: CatalogDocument = {
         sourceRevision: revision,
         bytes: 57,
         required: false,
-        runtimeIdentitySha256,
+        modelIdentitySha256,
         compatibleContextBindingSha256: [contextBindingSha256],
         files: [{
           path: "fixture/rlens.bin",
@@ -173,19 +178,6 @@ const document: CatalogDocument = {
       }],
     }],
   }],
-};
-
-const catalog: VerifiedCatalog = {
-  document,
-  exactBytes: new TextEncoder().encode(JSON.stringify(document)),
-  signature: {
-    schemaVersion: 1,
-    algorithm: "Ed25519",
-    keyId: "development-fixture",
-    signature: "development-only",
-  },
-  allowDownloads: true,
-  stale: false,
 };
 
 const capabilities: RuntimeCapabilities = {
@@ -227,7 +219,7 @@ const capabilities: RuntimeCapabilities = {
     calibrationScore: 100,
   },
   deviceSignature: "development-fixture-device",
-  runtimeVersion: runtimeAbi,
+  runtimeVersion,
   issues: [],
   operations: {
     download: { available: true, reasons: [] },
@@ -277,15 +269,7 @@ new HostedRuntimeWorker(
       },
       clearAdapter() {},
     },
-    catalogRepository: {
-      async get() {
-        return catalog;
-      },
-      async withDownloadAuthorization(_catalog, operation) {
-        return operation();
-      },
-      async clear() {},
-    },
+    catalog,
     contentStore,
     downloader: new VerifiedArtifactDownloader(contentStore, { fetch: fixtureFetch }),
     modelBackend: new DeterministicBrowserModelBackend(generationDelayMs, {

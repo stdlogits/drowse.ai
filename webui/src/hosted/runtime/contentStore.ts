@@ -27,7 +27,6 @@ export interface ContentObjectDescriptor {
 export interface PartialContentOwner {
   id: string;
   kind: "model" | "pack";
-  catalogSequence: number;
 }
 
 export interface StoredObjectRecord extends ContentObjectDescriptor {
@@ -377,7 +376,7 @@ export class BrowserContentStore implements ContentAddressedStore {
         throw new Error(`No partial object exists for ${sha256}`);
       }
       if (computedSha256 !== record.sha256 || computedBytes !== record.expectedBytes) {
-        throw new Error("The downloaded object does not match its signed digest and size");
+        throw new Error("The downloaded object does not match its catalog digest and size");
       }
       const file = await this.readFile(sha256, record.expectedBytes);
       if (!file || file.size !== record.expectedBytes) {
@@ -942,7 +941,7 @@ class BrowserContentWriteSession implements ContentWriteSession {
   async write(chunk: Uint8Array): Promise<number> {
     if (this.checkpointPromise) throw new Error("Content write session is closed");
     if (this.currentOffset + chunk.byteLength > this.record.expectedBytes) {
-      throw new Error("The chunk exceeds the signed object size");
+      throw new Error("The chunk exceeds the object's catalog size");
     }
     if (chunk.byteLength === 0) return this.currentOffset;
     // WebKit writes the entire backing buffer of a typed-array view.
@@ -1183,7 +1182,7 @@ function validateDescriptor(descriptor: ContentObjectDescriptor): void {
   if (!descriptor.url.startsWith("https://")) throw new Error("Object URL must use HTTPS");
   if (!descriptor.revision) throw new Error("Object revision must be immutable");
   if (!Array.isArray(descriptor.partialOwners) || descriptor.partialOwners.length === 0) {
-    throw new Error("A partial object must identify its signed manifest owner");
+    throw new Error("A partial object must identify its catalog manifest owner");
   }
   for (const owner of descriptor.partialOwners) validatePartialOwner(owner);
 }
@@ -1244,9 +1243,6 @@ function validatePartialOwner(value: PartialContentOwner): void {
   if (value.kind !== "model" && value.kind !== "pack") {
     throw new Error("Partial-object owner kind is invalid");
   }
-  if (!Number.isSafeInteger(value.catalogSequence) || value.catalogSequence <= 0) {
-    throw new Error("Partial-object catalog sequence is invalid");
-  }
 }
 
 function normalizePartialOwners(value: unknown): PartialContentOwner[] {
@@ -1259,11 +1255,7 @@ function normalizePartialOwners(value: unknown): PartialContentOwner[] {
       continue;
     }
     const owner = candidate as PartialContentOwner;
-    const key = partialOwnerKey(owner);
-    const previous = owners.get(key);
-    if (!previous || owner.catalogSequence > previous.catalogSequence) {
-      owners.set(key, { ...owner });
-    }
+    owners.set(partialOwnerKey(owner), { id: owner.id, kind: owner.kind });
   }
   return [...owners.values()].sort((left, right) =>
     partialOwnerKey(left).localeCompare(partialOwnerKey(right))
@@ -1289,8 +1281,7 @@ function samePartialOwners(left: unknown, right: unknown): boolean {
     normalizedLeft.length === normalizedRight.length &&
     normalizedLeft.every((owner, index) =>
       owner.id === normalizedRight[index]?.id &&
-      owner.kind === normalizedRight[index]?.kind &&
-      owner.catalogSequence === normalizedRight[index]?.catalogSequence
+      owner.kind === normalizedRight[index]?.kind
     );
 }
 

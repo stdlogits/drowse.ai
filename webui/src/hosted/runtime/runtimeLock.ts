@@ -1,43 +1,77 @@
 import runtimeLock from "../../../../browser-runtime/runtime-lock.json";
 import type {
+  EngineIdentity,
+  HookWireFormat,
+  ModelIdentity,
   ModelThinkingProfile,
-  StructuredHookProfileId,
+  WeightFormat,
 } from "@stdlogits/drowse/webui/lib/runtime/contracts";
-import { validateBlockSpec, type BlockSpec } from "./structuredHookProfile";
+import type { CatalogRuntimeLock, CatalogRuntimeLockModel } from "../../lib/runtime/catalog";
 
 export type BrowserRuntimeReleaseStatus = "feasibility-required" | "verified";
 
+/** The engine build this deployment ships and the models it may load (lock schema 3). A model
+ *  whose `convertedRevision` or `weightsSha256` is null is pending: `model` is null and it is not
+ *  offered. */
 export const BROWSER_RUNTIME_LOCK = Object.freeze({
   status: runtimeLock.status as BrowserRuntimeReleaseStatus,
-  runtimeAbi: runtimeLock.runtimeAbi,
-  hookAbi: runtimeLock.hookAbi,
-  models: runtimeLock.models.map((model) => Object.freeze({
-    id: model.id,
-    modelType: "modelType" in model && model.modelType === "base" ? "base" as const : "chat" as const,
-    sourceRepository: model.sourceRepository,
-    sourceRevision: model.sourceRevision,
-    convertedRepository: model.convertedRepository,
-    convertedRevision: model.convertedRevision,
-    manifestSha256: model.manifestSha256,
-    librarySha256: model.librarySha256,
-    tokenizerSha256: model.tokenizerSha256,
-    chatTemplateSha256: model.chatTemplateSha256,
-    hiddenSize: model.hiddenSize,
-    layerMap: model.layerMap,
-    quantization: model.quantization,
-    contextProfiles: model.contextProfiles,
-    // The library's compiled prefill chunk, which its descriptor attests (HOOK_ABI.md §6).
-    prefillChunkSize: model.prefillChunkSize,
-    structuredHookProfile: model.structuredHookProfile as StructuredHookProfileId,
-    thinkingProfile: model.thinkingProfile as ModelThinkingProfile | null,
-    // Hook ABI v6 (lock schema 2): the block constants a `standard-v5` library's descriptor
-    // attests, or the refusal a `standard-v5-residual` library's unit calls answer (B1 §8.2).
-    blockSpec: "blockSpec" in model && model.blockSpec != null
-      ? validateBlockSpec(model.blockSpec) as BlockSpec
-      : null,
-    unitRefusal: "unitRefusal" in model && typeof model.unitRefusal === "string" ? model.unitRefusal : null,
+  engine: Object.freeze({ ...runtimeLock.engine, engine: "melatonin" }) as Readonly<EngineIdentity>,
+  wireFormat: runtimeLock.wireFormat as HookWireFormat,
+  models: runtimeLock.models.map((entry) => Object.freeze({
+    id: entry.id,
+    modelType: "modelType" in entry && entry.modelType === "base" ? "base" as const : "chat" as const,
+    architecture: entry.architecture,
+    weightFormat: entry.weightFormat as WeightFormat,
+    sourceRepository: entry.sourceRepository,
+    sourceRevision: entry.sourceRevision,
+    convertedRepository: entry.convertedRepository,
+    convertedRevision: entry.convertedRevision as string | null,
+    hiddenSize: entry.hiddenSize,
+    layerMap: entry.layerMap,
+    contextProfiles: entry.contextProfiles,
+    // The most rows one melatonin forward carries.
+    prefillChunkSize: entry.prefillChunkSize,
+    thinkingProfile: entry.thinkingProfile as ModelThinkingProfile | null,
+    model: lockedModelIdentity(entry, runtimeLock.wireFormat as HookWireFormat),
   })),
 });
 
 export const BROWSER_RUNTIME_RELEASE_VERIFIED =
   BROWSER_RUNTIME_LOCK.status === "verified";
+
+/** The lock as the bundled catalog is checked against it: the engine, and the published models
+ *  (a pending model is not offered). */
+export const CATALOG_RUNTIME_LOCK: CatalogRuntimeLock = Object.freeze({
+  engine: BROWSER_RUNTIME_LOCK.engine,
+  models: BROWSER_RUNTIME_LOCK.models.flatMap((model) => {
+    if (model.model === null || model.convertedRevision === null) return [];
+    return [{
+      modelType: model.modelType,
+      model: { ...model.model, layerMap: [...model.model.layerMap] },
+      thinkingProfile: model.thinkingProfile,
+      convertedRepository: model.convertedRepository,
+      convertedRevision: model.convertedRevision,
+      contextProfiles: [...model.contextProfiles],
+      prefillChunkSize: model.prefillChunkSize,
+    } satisfies CatalogRuntimeLockModel];
+  }),
+});
+
+function lockedModelIdentity(
+  entry: (typeof runtimeLock.models)[number],
+  wireFormat: HookWireFormat,
+): Readonly<ModelIdentity> | null {
+  if (entry.convertedRevision === null || entry.weightsSha256 === null) return null;
+  return Object.freeze({
+    sourceModel: entry.sourceRepository,
+    sourceRevision: entry.sourceRevision,
+    weightFormat: entry.weightFormat as WeightFormat,
+    weightsSha256: entry.weightsSha256 as string,
+    tokenizerSha256: entry.tokenizerSha256,
+    tokenizerConfigSha256: entry.tokenizerConfigSha256,
+    chatTemplateSha256: entry.chatTemplateSha256 as string | null,
+    wireFormat,
+    hiddenSize: entry.hiddenSize,
+    layerMap: [...entry.layerMap],
+  });
+}

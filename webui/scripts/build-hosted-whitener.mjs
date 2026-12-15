@@ -10,34 +10,41 @@ import {
   readFile,
   rename,
   rm,
-  stat,
   writeFile,
 } from "node:fs/promises";
-import { dirname, extname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createServer as createViteServer } from "vite";
 import { readCoreManifoldSource } from "./hosted-core-manifold-source.mjs";
 import { nativeFitModel } from "./hosted-native-models.mjs";
 import { fitNativeNeutralWhitener, neutralWhitenerSidecar } from "./neutral-whitener-node.mjs";
-import { lockedModelExecutionProfiles } from "./hosted-model-profiles.mjs";
+import { contextBindingSha256 } from "./hosted-runtime-identity.mjs";
 import {
-  grantReleaseToolStorageQuota,
-  launchReleaseToolContext,
-  releaseToolGpuArgs,
-} from "./release-tool-storage-quota.mjs";
+  builderOptimizeDeps,
+  isolateResponse,
+  prepareBuilderModel,
+  serveBuilderModelFile,
+} from "./melatonin-builder.mjs";
+import { launchReleaseToolContext, releaseToolGpuArgs } from "./release-tool-storage-quota.mjs";
 import { readRuntimeLock } from "./runtime-lock-document.mjs";
-import { verifyArtifactFile } from "./verify-artifact-file.mjs";
-import { validatePublishDirectory } from "./publish-hosted-model.mjs";
 import { drowsePath, drowseVersion } from "./drowse-package.mjs";
 
 const options = parseArguments(process.argv.slice(2));
 if (options.help) {
   process.stdout.write(
-    "Usage: npm run build:hosted:whitener -- MODEL_ID MODEL_DIR MODEL.wasm WEBLLM.js OUTPUT_DIR\n" +
-    "       --manifold-source DIR [--manifold-source DIR]... [--neutral-statistics DIR]\n" +
-    "       [--browser-channel chrome] [--timeout-ms 1800000] [--runtime-lock PATH] [--manual-browser]\n" +
+    "Usage: npm run build:hosted:whitener -- MODEL_ID MODEL_DIR OUTPUT_DIR\n" +
+    "       --manifold-source DIR [--manifold-source DIR]...\n" +
+    "       [--neutral-statistics DIR | --published-core DIR | --browser-neutral-rows]\n" +
+    "       [--browser-channel chromium] [--timeout-ms 1800000] [--runtime-lock PATH] [--manual-browser]\n" +
+    "  MODEL_DIR          the converted model's files (a publish directory or a snapshot of the published\n" +
+    "                     repository), checked against the runtime lock and loaded on melatonin\n" +
     "  --manifold-source  one core concept source each (browser-runtime/release-inputs/core-manifolds/*)\n" +
-    "  --neutral-statistics  the core/ directory build_hosted_packs.py wrote for this runtime (required for\n" +
-    "                        Gemma 3 and Qwen 3; the whitener is fitted from its native neutral rows)\n",
+    "  --neutral-statistics  the core/ directory build_hosted_packs.py wrote for this model (required for\n" +
+    "                        Gemma 3 and Qwen 3; the whitener is fitted from its native neutral rows)\n" +
+    "  --published-core  a published core pack of this model (a snapshot of its files): its native\n" +
+    "                        whitener and neutral statistics are kept byte for byte and rebound to the\n" +
+    "                        model identity, and only the manifolds are captured and fitted here\n" +
+    "  --browser-neutral-rows  fit a natively fitted model's whitener from rows captured on melatonin instead:\n" +
+    "                        an engine comparison, not a releasable core pack (it has no neutral statistics)\n",
   );
   process.exit(0);
 }
@@ -61,8 +68,8 @@ const artifactProvenance = {
   schemaVersion: 1,
   drowseVersion,
   sourceRevision,
-  runtimeAbi: runtimeLock.runtimeAbi,
-  hookAbi: runtimeLock.hookAbi,
+  engine: runtimeLock.engine,
+  wireFormat: runtimeLock.wireFormat,
   channel: "candidate",
   verified: false,
 };
@@ -70,36 +77,10 @@ const artifactProducer = {
   drowseVersion,
   producerVersion: JSON.stringify(artifactProvenance),
 };
-const lock = runtimeLock.models.find((entry) => entry.id === options.modelId);
-if (!lock) throw new Error(`unknown runtime-lock model ${options.modelId}`);
-
-const modelDirectory = resolve(options.modelDirectory);
-const modelLibraryPath = resolve(options.modelLibrary);
-const webLlmPath = resolve(options.webLlm);
 const outputDirectory = resolve(options.outputDirectory);
-await requireFile(modelLibraryPath, "model library");
-await requireFile(webLlmPath, "WebLLM bundle");
 await requireMissing(outputDirectory, "output directory");
-
-const artifactsManifest = await validatePublishDirectory(modelDirectory, lock, runtimeLock);
-const executionProfiles = lockedModelExecutionProfiles(lock, artifactsManifest);
-if (
-  artifactsManifest.runtimeAbi !== runtimeLock.runtimeAbi ||
-  artifactsManifest.hookAbi !== runtimeLock.hookAbi ||
-  artifactsManifest.quantization !== lock.quantization ||
-  artifactsManifest.hiddenSize !== lock.hiddenSize ||
-  JSON.stringify(artifactsManifest.layerMap) !== JSON.stringify(lock.layerMap)
-) {
-  throw new Error("hosted model artifacts do not match runtime-lock identity");
-}
-const artifacts = artifactsManifest.files.map((file) => ({ ...file }));
-for (const artifact of artifacts) {
-  const path = artifact.role === "model_library"
-    ? modelLibraryPath
-    : resolve(modelDirectory, artifact.path);
-  await verifyArtifactFile(path, artifact, `model ${artifact.path}`);
-}
-
+const builder = await prepareBuilderModel(runtimeLock, options.modelId, options.modelDirectory);
+const { lock } = builder;
 const [baselinePrompts, neutralStatements] = await Promise.all([
   readJson(drowsePath("drowse/data/baseline_prompts.json")),
   readJson(drowsePath("drowse/data/neutral_statements.json")),
@@ -119,19 +100,6 @@ const rows = neutralStatements.map((response, index) => ({
     { role: "assistant", content: response },
   ],
 }));
-const runtimeIdentity = {
-  sourceModel: lock.sourceRepository,
-  sourceRevision: lock.sourceRevision,
-  convertedManifestSha256: lock.manifestSha256,
-  quantization: lock.quantization,
-  tokenizerSha256: lock.tokenizerSha256,
-  chatTemplateSha256: lock.chatTemplateSha256,
-  modelLibrarySha256: lock.librarySha256,
-  runtimeAbi: runtimeLock.runtimeAbi,
-  hookAbi: runtimeLock.hookAbi,
-  hiddenSize: lock.hiddenSize,
-  layerMap: [...lock.layerMap],
-};
 const manifolds = [];
 for (const source of options.manifoldSources) {
   manifolds.push(await readCoreManifoldSource(resolve(source)));
@@ -141,27 +109,37 @@ if (new Set(manifolds.map((manifold) => `${manifold.namespace}/${manifold.name}`
 }
 // A model drowse fits natively carries its neutral statistics, and its whitener is fitted from
 // the same native neutral rows the units pack's write norms were measured with.
-if (nativeFitModel(lock) !== (options.neutralStatistics !== null)) {
-  throw new Error(nativeFitModel(lock)
-    ? `${options.modelId} is fitted natively: --neutral-statistics (build_hosted_packs.py core/) is required`
-    : `${options.modelId} has no native neutral pass: --neutral-statistics does not apply`);
+if (options.browserNeutralRows && !nativeFitModel(lock)) {
+  throw new Error(`${options.modelId} has no native neutral pass: its rows are always captured in the browser`);
 }
-const neutralStatistics = options.neutralStatistics === null
+if (
+  nativeFitModel(lock) && !options.browserNeutralRows &&
+  options.neutralStatistics === null && options.publishedCore === null
+) {
+  throw new Error(
+    `${options.modelId} is fitted natively: --neutral-statistics (build_hosted_packs.py core/) ` +
+    "or --published-core (its published core pack) is required",
+  );
+}
+if (!nativeFitModel(lock) && (options.neutralStatistics !== null || options.publishedCore !== null)) {
+  throw new Error(`${options.modelId} has no native neutral pass: --neutral-statistics and --published-core do not apply`);
+}
+const publishedCore = options.publishedCore === null
   ? null
-  : await readNeutralStatistics(resolve(options.neutralStatistics));
+  : await readPublishedCore(resolve(options.publishedCore), lock);
+const neutralStatistics = options.neutralStatistics !== null
+  ? await readNeutralStatistics(resolve(options.neutralStatistics))
+  : publishedCore?.statistics ?? null;
 const captureRequest = {
   type: "run",
-  modelId: options.modelId,
-  modelType: lock.modelType ?? "chat",
-  artifacts,
+  model: builder.model,
+  sourceModel: builder.modelIdentity.sourceModel,
+  modelIdentitySha256: builder.modelIdentitySha256,
   contexts: lock.contextProfiles,
   baselinePrompts,
   rows,
-  nativeNeutralRows: neutralStatistics !== null,
-  runtimeIdentity,
-  quantization: lock.quantization,
-  requiredFeatures: lock.quantization === "q4f16_1" ? ["shader-f16"] : [],
-  ...executionProfiles,
+  nativeNeutralRows: options.neutralStatistics !== null,
+  publishedWhitener: publishedCore === null ? null : { ridgePerLayer: publishedCore.whitener.ridgePerLayer },
   manifolds,
   artifactProducer,
 };
@@ -178,26 +156,27 @@ const vite = await createViteServer({
   appType: "custom",
   logLevel: "silent",
   publicDir: resolve(webuiRoot, "public-hosted"),
-  server: { middlewareMode: true, watch: null },
+  server: { middlewareMode: true, hmr: false, watch: null },
+  optimizeDeps: builderOptimizeDeps(),
 });
 // The whitener the native rows give, refitted here with the same kernel: the browser's must be
 // it, tensors and ridge, in every context.
-const nativeRefit = neutralStatistics === null
+const nativeRefit = options.neutralStatistics === null
   ? null
   : await fitNativeNeutralWhitener(vite, neutralStatistics.rowsBytes, lock);
 const server = createHttpServer(async (request, response) => {
-  for (const [name, value] of Object.entries({
-    "Cross-Origin-Opener-Policy": "same-origin",
-    "Cross-Origin-Embedder-Policy": "require-corp",
-    "Cross-Origin-Resource-Policy": "same-origin",
-  })) response.setHeader(name, value);
+  isolateResponse(response);
   try {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    if (await serveBuilderModelFile(request, response, url.pathname, builder.directory, builder.files)) return;
     if (request.method === "GET" && url.pathname === "/") {
       return send(response, pageHtml(), "text/html; charset=utf-8");
     }
-    if (request.method === "GET" && url.pathname === "/neutral-rows" && neutralStatistics !== null) {
+    if (request.method === "GET" && url.pathname === "/neutral-rows" && options.neutralStatistics !== null) {
       return send(response, neutralStatistics.rowsBytes, "application/octet-stream");
+    }
+    if (request.method === "GET" && url.pathname === "/published-whitener" && publishedCore !== null) {
+      return send(response, publishedCore.whitener.tensorBytes, "application/octet-stream");
     }
     if (options.manualBrowser && request.method === "GET" && url.pathname === "/request") {
       return send(response, JSON.stringify(captureRequest), "application/json");
@@ -212,18 +191,6 @@ const server = createHttpServer(async (request, response) => {
       const transformed = await vite.transformRequest("/scripts/hosted-whitener.worker.ts");
       if (!transformed) return send(response, "worker transform failed", "text/plain", 500);
       return send(response, transformed.code, "text/javascript; charset=utf-8");
-    }
-    if (request.method === "GET" && url.pathname === "/webllm.js") {
-      return send(response, await readFile(webLlmPath), "text/javascript; charset=utf-8");
-    }
-    if (request.method === "GET" && url.pathname === "/model") {
-      const requested = url.searchParams.get("path");
-      const artifact = artifacts.find((candidate) => candidate.path === requested);
-      if (!artifact) return send(response, "not found", "text/plain", 404);
-      const path = artifact.role === "model_library"
-        ? modelLibraryPath
-        : resolve(modelDirectory, artifact.path);
-      return send(response, await readFile(path), contentType(path));
     }
     if (request.method === "POST" && url.pathname === "/output") {
       const context = Number(url.searchParams.get("context"));
@@ -289,6 +256,10 @@ try {
   page.on("console", (message) => {
     process.stderr.write(`browser ${message.type()}: ${message.text()}\n`);
   });
+  page.on("pageerror", (error) => process.stderr.write(`browser pageerror: ${error.message}\n`));
+  page.on("worker", (worker) => {
+    worker.on("console", (message) => process.stderr.write(`worker ${message.type()}: ${message.text()}\n`));
+  });
   page.on("requestfailed", (request) => {
     process.stderr.write(`browser request failed: ${request.url()} ${request.failure()?.errorText ?? ""}\n`);
   });
@@ -300,7 +271,6 @@ try {
     }
   });
   await page.goto(origin, { waitUntil: "load" });
-  await grantReleaseToolStorageQuota(page, origin, artifacts);
   result = await page.evaluate(async ({ timeoutMs, payload }) => {
     const worker = new Worker("/worker.js", { type: "module" });
     return await new Promise((resolvePromise, reject) => {
@@ -326,6 +296,10 @@ try {
       };
       worker.onmessage = (event) => {
         const message = event.data;
+        if (message.type === "ready") {
+          worker.postMessage(payload);
+          return;
+        }
         if (message.type === "progress" || message.type === "manifold-progress") {
           console.info(message.type === "progress"
             ? `neutral capture ${message.completed}/${message.total}`
@@ -337,7 +311,6 @@ try {
         if (message.type === "error") reject(new Error(message.message));
         else resolvePromise(message.result);
       };
-      worker.postMessage(payload);
     });
   }, {
     timeoutMs: options.timeoutMs,
@@ -351,7 +324,7 @@ try {
 }
 
 if (
-  result.runtimeIdentitySha256 !== runtimeIdentityDigest(runtimeIdentity) ||
+  result.modelIdentitySha256 !== builder.modelIdentitySha256 ||
   !Array.isArray(result.contexts) || result.contexts.length !== lock.contextProfiles.length
 ) {
   throw new Error("browser whitener metadata does not match the runtime lock");
@@ -368,9 +341,7 @@ try {
     if (!tensorBytes || sha256(tensorBytes) !== context.tensorsSha256 ||
         !Array.isArray(context.manifoldSha256) || context.manifoldSha256.length !== manifolds.length ||
         manifoldBytes.some((bytes, index) => !bytes || sha256(bytes) !== context.manifoldSha256[index]) ||
-        context.bindingSha256 !== sha256(canonicalJson({
-          runtimeIdentitySha256: result.runtimeIdentitySha256, contextTokens,
-        })) ||
+        context.bindingSha256 !== contextBindingSha256(result.modelIdentitySha256, contextTokens) ||
         JSON.stringify(Object.keys(context.ridgePerLayer).map(Number)) !== JSON.stringify(lock.layerMap)) {
       throw new Error(`browser core pack identity or payload differs for context ${contextTokens}`);
     }
@@ -378,11 +349,15 @@ try {
       sha256(tensorBytes) !== sha256(nativeRefit.tensorBytes) ||
       JSON.stringify(context.ridgePerLayer) !== JSON.stringify(nativeRefit.ridgePerLayer)
     )) throw new Error(`the ${contextTokens}-token whitener is not the one the native neutral rows give`);
+    if (publishedCore !== null && (
+      sha256(tensorBytes) !== sha256(publishedCore.whitener.tensorBytes) ||
+      JSON.stringify(context.ridgePerLayer) !== JSON.stringify(publishedCore.whitener.ridgePerLayer)
+    )) throw new Error(`the ${contextTokens}-token whitener is not the published one`);
     const directory = resolve(stage, String(contextTokens));
     await mkdir(directory, { recursive: true });
     await writeFile(resolve(directory, "neutral-whitener.safetensors"), tensorBytes);
     const sidecarBytes = neutralWhitenerSidecar({
-      runtimeIdentitySha256: result.runtimeIdentitySha256,
+      runtimeIdentitySha256: result.modelIdentitySha256,
       contextBindingSha256: context.bindingSha256,
       modelLock: lock,
       tensorsSha256: context.tensorsSha256,
@@ -397,13 +372,19 @@ try {
     }
   }
   if (neutralStatistics !== null) {
-    if (neutralStatistics.record.runtime_identity_sha256 !== result.runtimeIdentitySha256) {
-      throw new Error("the neutral statistics were built for another runtime identity");
+    if (
+      options.neutralStatistics !== null &&
+      neutralStatistics.record.runtime_identity_sha256 !== result.modelIdentitySha256
+    ) {
+      throw new Error("the neutral statistics were built for another model identity");
     }
     // The shipped record names the whitener the rows gave in each context, which the units
     // pack's binding reaches through it (browserInstrumentPacks.ts; validate-hosted-core-pack.mjs).
     const shipped = {
       ...neutralStatistics.record,
+      // A published core pack's statistics are rebound: the same native tensors, now named by
+      // the model identity.
+      runtime_identity_sha256: result.modelIdentitySha256,
       whitener: {
         rows_sha256: neutralStatistics.record.neutral.rows_sha256,
         tensors_sha256: Object.fromEntries(result.contexts.map((context) =>
@@ -427,12 +408,19 @@ process.stdout.write(`${JSON.stringify({
   modelId: options.modelId,
   runtimeLockSource,
   outputDirectory,
+  modelDirectory: builder.directory,
+  pendingModel: builder.pending,
+  weightsSha256: builder.weightsSha256,
   neutralRows: neutralStatistics === null
-    ? { source: "browser capture", rows: rows.length }
-    : { source: "native", rows: neutralStatistics.record.neutral_rows.rows, sha256: neutralStatistics.record.neutral.rows_sha256 },
+    ? { source: "browser capture (melatonin)", rows: rows.length }
+    : {
+        source: publishedCore === null ? "native" : "native, through the published core pack's whitener",
+        rows: neutralStatistics.record.neutral_rows.rows,
+        sha256: neutralStatistics.record.neutral.rows_sha256,
+      },
   hiddenSize: lock.hiddenSize,
   layers: lock.layerMap.length,
-  runtimeIdentitySha256: result.runtimeIdentitySha256,
+  modelIdentitySha256: result.modelIdentitySha256,
   contexts: result.contexts,
   manifolds: manifolds.map((manifold, index) => ({
     identity: `${manifold.namespace}/${manifold.name}`,
@@ -445,9 +433,11 @@ function parseArguments(args) {
   if (args.includes("--help")) return { help: true };
   const positional = [];
   const result = {
-    browserChannel: "chrome",
+    browserChannel: "chromium",
+    browserNeutralRows: false,
     manifoldSources: [],
     neutralStatistics: null,
+    publishedCore: null,
     runtimeLock: null,
     manualBrowser: false,
     timeoutMs: 1_800_000,
@@ -458,6 +448,10 @@ function parseArguments(args) {
       result.manualBrowser = true;
       continue;
     }
+    if (argument === "--browser-neutral-rows") {
+      result.browserNeutralRows = true;
+      continue;
+    }
     if (!argument.startsWith("--")) {
       positional.push(argument);
       continue;
@@ -465,7 +459,7 @@ function parseArguments(args) {
     if (
       argument !== "--browser-channel" && argument !== "--manifold-source" &&
       argument !== "--timeout-ms" && argument !== "--runtime-lock" &&
-      argument !== "--neutral-statistics"
+      argument !== "--neutral-statistics" && argument !== "--published-core"
     ) {
       throw new Error(`unexpected argument ${argument}`);
     }
@@ -474,20 +468,24 @@ function parseArguments(args) {
     if (argument === "--browser-channel") result.browserChannel = value;
     else if (argument === "--manifold-source") result.manifoldSources.push(value);
     else if (argument === "--neutral-statistics") result.neutralStatistics = value;
+    else if (argument === "--published-core") result.publishedCore = value;
     else if (argument === "--runtime-lock") result.runtimeLock = value;
     else result.timeoutMs = Number(value);
     index += 1;
   }
-  if (positional.length !== 5) {
-    throw new Error("expected MODEL_ID MODEL_DIR MODEL.wasm WEBLLM.js OUTPUT_DIR");
+  if (positional.length !== 3) {
+    throw new Error("expected MODEL_ID MODEL_DIR OUTPUT_DIR");
   }
   if (result.manifoldSources.length === 0) {
     throw new Error("--manifold-source is required for a releasable core pack");
   }
+  if ([result.browserNeutralRows, result.neutralStatistics !== null, result.publishedCore !== null].filter(Boolean).length > 1) {
+    throw new Error("--browser-neutral-rows, --neutral-statistics and --published-core are exclusive");
+  }
   if (!Number.isSafeInteger(result.timeoutMs) || result.timeoutMs < 1_000) {
     throw new Error("timeout must be an integer of at least 1000 ms");
   }
-  [result.modelId, result.modelDirectory, result.modelLibrary, result.webLlm, result.outputDirectory] = positional;
+  [result.modelId, result.modelDirectory, result.outputDirectory] = positional;
   return result;
 }
 
@@ -521,9 +519,43 @@ async function readNeutralStatistics(directory) {
   return { record, tensorBytes, rowsBytes };
 }
 
-async function requireFile(path, label) {
-  const info = await stat(path);
-  if (!info.isFile()) throw new Error(`${label} is not a regular file: ${path}`);
+/** A published core pack's native half: its whitener (one tensor file, the same in every
+ *  context, with its ridge per layer) and its neutral statistics, checked against the records
+ *  that name them. The rows the whitener was fitted from are not published; the whitener is
+ *  kept as it is. */
+async function readPublishedCore(directory, lock) {
+  let whitener = null;
+  for (const contextTokens of lock.contextProfiles) {
+    const tensorBytes = await readFile(resolve(directory, String(contextTokens), "neutral-whitener.safetensors"));
+    const sidecar = await readJson(resolve(directory, String(contextTokens), "neutral-whitener.json"));
+    if (sidecar?.tensors_sha256 !== sha256(tensorBytes) || typeof sidecar.ridge_per_layer !== "object") {
+      throw new Error(`the published ${contextTokens}-token whitener does not match its sidecar`);
+    }
+    if (JSON.stringify(Object.keys(sidecar.ridge_per_layer).map(Number)) !== JSON.stringify(lock.layerMap)) {
+      throw new Error(`the published ${contextTokens}-token whitener does not cover the model's layers`);
+    }
+    const current = { tensorBytes, ridgePerLayer: sidecar.ridge_per_layer };
+    if (whitener !== null && (
+      sha256(whitener.tensorBytes) !== sha256(tensorBytes) ||
+      JSON.stringify(whitener.ridgePerLayer) !== JSON.stringify(current.ridgePerLayer)
+    )) throw new Error("the published whitener differs between contexts");
+    whitener = current;
+  }
+  const record = await readJson(resolve(directory, "neutral-statistics.json"));
+  if (
+    record?.format !== "drowse-neutral-statistics-v1" || record.tensor_file !== "neutral-statistics.safetensors" ||
+    !/^[0-9a-f]{64}$/u.test(record.neutral?.rows_sha256 ?? "") ||
+    record.whitener?.rows_sha256 !== record.neutral.rows_sha256 ||
+    Object.values(record.whitener?.tensors_sha256 ?? {}).some((digest) => digest !== sha256(whitener.tensorBytes))
+  ) {
+    throw new Error("the published neutral statistics do not name the published whitener");
+  }
+  const tensorBytes = await readFile(resolve(directory, record.tensor_file));
+  if (sha256(tensorBytes) !== record.tensor_sha256) {
+    throw new Error("the published neutral statistics tensor does not match its record");
+  }
+  const { whitener: _published, ...statistics } = record;
+  return { whitener, statistics: { record: statistics, tensorBytes } };
 }
 
 async function requireMissing(path, label) {
@@ -545,17 +577,6 @@ async function readBoundedBody(request, limit) {
     chunks.push(chunk);
   }
   return Buffer.concat(chunks, bytes);
-}
-
-function runtimeIdentityDigest(identity) {
-  return sha256(Buffer.from(canonicalJson(identity)));
-}
-
-function canonicalJson(value) {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  return `{${Object.entries(value).sort(([left], [right]) => left.localeCompare(right))
-    .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(",")}}`;
 }
 
 function sha256(bytes) {
@@ -584,22 +605,16 @@ button.onclick = async () => {
     worker.onmessageerror = () => finish({type: 'error', message: 'Unreadable worker result'});
     worker.onmessage = event => {
       const message = event.data;
-      if (message.type === 'progress' || message.type === 'manifold-progress') {
+      if (message.type === 'ready') worker.postMessage(payload);
+      else if (message.type === 'progress' || message.type === 'manifold-progress') {
         status.textContent = (message.stage ?? 'Neutral capture') + ' ' + message.completed + '/' + message.total;
       } else if (message.type === 'done' || message.type === 'error') finish(message);
       else status.textContent = 'Initializing worker: ' + JSON.stringify(message);
     };
     status.textContent = 'Loading verified model files';
-    worker.postMessage(payload);
   } catch (error) { await finish({type: 'error', message: error.message}); }
 };
 </script>`;
-}
-
-function contentType(path) {
-  if (extname(path) === ".json") return "application/json";
-  if (extname(path) === ".wasm") return "application/wasm";
-  return "application/octet-stream";
 }
 
 function send(response, body, type, status = 200) {

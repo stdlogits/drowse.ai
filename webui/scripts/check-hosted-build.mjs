@@ -8,6 +8,7 @@ import { guidePages, htmlGuidePaths, sitePages } from "./site-content.mjs";
 import { themeInitScript } from "./site-publication.mjs";
 import { agentCatalogPaths, agentResources, releaseRobots } from "./agent-discovery.mjs";
 import { drowseVersion } from "./drowse-package.mjs";
+import { hostedConnectOrigins } from "./hugging-face-origins.mjs";
 
 const root = resolve("dist-hosted");
 const release = process.argv.includes("--release");
@@ -40,7 +41,7 @@ const serviceWorker = await readFile(resolve(root, "sw.js"), "utf8");
 assert.match(serviceWorker, /\.clientsClaim\(\)/u, "first-visit model code must be controlled and cached without a reload");
 const offlineRuntimeManifest = JSON.parse(await readFile(resolve(root, "runtime-assets.json"), "utf8"));
 const offlineRuntimeFiles = (await readdir(resolve(root, "assets"))).filter(name =>
-  /^(?:(?:App|browser\.worker|fitting\.worker|registry|drowse-web-llm)-[^/]+\.(?:css|js)|drowse_core_wasm_bg-[^/]+\.wasm)$/u.test(name)
+  /^(?:(?:App|browser\.worker|fitting\.worker|registry|runtime-shared|drowse-melatonin|melatoninBackend)-[^/]+\.(?:css|js)|(?:drowse_core_wasm_bg|melatonin_wasm_bg)-[^/]+\.wasm)$/u.test(name)
 ).map(name => `/assets/${name}`).sort();
 assert.deepEqual(offlineRuntimeManifest.assets, offlineRuntimeFiles, "offline model setup must include its exact app-code closure");
 const headers = await readFile(resolve(root, "_headers"), "utf8");
@@ -49,10 +50,6 @@ const [builtLicense, sourceLicense] = await Promise.all([
   readFile(resolve(root, "LICENSE"), "utf8"),
   readFile(resolve("..", "LICENSE"), "utf8"),
 ]);
-const distributionLock = JSON.parse(await readFile(
-  resolve("..", "browser-runtime", "distribution-lock.json"),
-  "utf8",
-));
 const runtimeLock = JSON.parse(await readFile(
   resolve("..", "browser-runtime", "runtime-lock.json"),
   "utf8",
@@ -120,8 +117,9 @@ assert.equal(
         encoding: "utf8",
       }).trim(),
 );
-assert.equal(metadata("drowse-runtime-abi"), runtimeLock.runtimeAbi);
-assert.equal(metadata("drowse-hook-abi"), runtimeLock.hookAbi);
+const runtimeEngine = `melatonin@${runtimeLock.engine.melatoninVersion}+drowse-core@${runtimeLock.engine.drowseCoreVersion}`;
+assert.equal(metadata("drowse-runtime-engine"), runtimeEngine);
+assert.equal(metadata("drowse-wire-format"), runtimeLock.wireFormat);
 assert.equal(metadata("drowse-artifact-verification"), release ? "verified" : "unverified");
 assert.ok(
   index.includes(`content="${pageDescription}"`),
@@ -209,17 +207,10 @@ for (const required of [
   assert.ok(headers.includes(required), `hosted headers are missing ${required}`);
 }
 
-const connectOrigins = [...new Set([
-  "https://www.neuronpedia.org",
-  new URL(distributionLock.catalogUrl).origin,
-  new URL(distributionLock.signatureUrl).origin,
-  ...distributionLock.allowedCatalogRedirectOrigins,
-  ...distributionLock.allowedArtifactRedirectOrigins,
-])].sort();
-const expectedConnectSrc = `connect-src 'self' ${connectOrigins.join(" ")};`;
+const expectedConnectSrc = `connect-src 'self' ${hostedConnectOrigins().join(" ")};`;
 assert.ok(
   headers.includes(expectedConnectSrc),
-  `hosted connect-src must match the distribution lock: ${expectedConnectSrc}`,
+  `hosted connect-src must name exactly the download and description origins: ${expectedConnectSrc}`,
 );
 assert.doesNotMatch(headers, /connect-src[^;]*https:\/\/\*/);
 assert.match(headers, /\/assets\/\*[\s\S]*Cache-Control: public, max-age=31536000, immutable/);
@@ -227,10 +218,13 @@ assert.ok(headers.includes("/icons/*\n  Cache-Control: public, max-age=86400, st
 assert.doesNotMatch(headers, /^\/(?:video|images)\/\*/m, "no rules for the landing's retired video and artwork");
 assert.ok(headers.includes("/social/*\n  ! Cross-Origin-Resource-Policy\n  Cross-Origin-Resource-Policy: cross-origin"), "share images must be embeddable by other sites");
 const thirdPartyLicenses = await readFile(resolve(root, "third-party-licenses.txt"), "utf8");
-for (const name of ["@drowse/web-llm", "svelte", "workbox-core"]) {
+for (const name of ["@stdlogits/melatonin", "svelte", "workbox-core"]) {
   assert.ok(thirdPartyLicenses.includes(`\n${name} `), `third-party notices must cover ${name}`);
 }
-assert.match(thirdPartyLicenses, /@drowse\/web-llm [^\n]+\nLicense: Apache-2\.0/);
+assert.match(thirdPartyLicenses, /@stdlogits\/melatonin [^\n]+\nLicense: MIT/);
+assert.match(thirdPartyLicenses, /--- dist\/NOTICE ---\nTHIRD-PARTY SOFTWARE NOTICES[\s\S]*Rust Crates Bundled in dist\/wasm\/melatonin_wasm_bg\.wasm/, "third-party notices must carry melatonin's bundled crates");
+assert.match(thirdPartyLicenses, /drowse-core wasm \(in @stdlogits\/drowse[\s\S]*Third-party notices for drowse-core's wasm build/, "third-party notices must carry drowse-core's wasm crates");
+assert.doesNotMatch(thirdPartyLicenses, /web-llm|mlc-ai|Apache TVM/i, "third-party notices still name the retired WebLLM engine");
 for (const path of ["/sw.js", "/manifest.webmanifest"]) {
   assert.ok(
     headers.includes(`${path}\n  Cache-Control: no-cache`),
@@ -247,21 +241,31 @@ const assets = await readdir(resolve(root, "assets"));
 assert.ok(assets.some((name) => name.endsWith(".woff2")), "hosted build is missing its local font");
 assert.ok(assets.some((name) => name.endsWith(".css")), "hosted build is missing extracted CSS");
 const runtimeWorkers = assets.filter((name) => /^browser\.worker-[A-Za-z0-9_-]+\.js$/u.test(name));
-const webLlmChunks = assets.filter((name) => /^drowse-web-llm-[A-Za-z0-9_-]+\.js$/u.test(name));
+const engineChunks = assets.filter((name) => /^drowse-melatonin-[A-Za-z0-9_-]+\.js$/u.test(name));
+const engineWasm = assets.filter((name) => /^melatonin_wasm_bg-[A-Za-z0-9_-]+\.wasm$/u.test(name));
+assert.ok(!assets.some((name) => /web-?llm|mlc|tvm/iu.test(name)), "hosted build still emits a WebLLM/MLC asset");
 const landingChunks = assets.filter((name) => /^LandingRoot-[A-Za-z0-9_-]+\.js$/u.test(name));
 assert.ok(!assets.some((name) => /^(?:heroShaderRuntime|typescript)-/u.test(name)), "the landing ships no shader renderer");
 assert.equal(runtimeWorkers.length, 1, "hosted build must contain one browser runtime worker");
-assert.equal(webLlmChunks.length, 1, "hosted build must split the WebLLM engine from onboarding");
+assert.equal(engineChunks.length, 1, "hosted build must split the melatonin engine from onboarding");
+assert.equal(engineWasm.length, 1, "hosted build must emit melatonin's wasm once");
+assert.ok(
+  (await readFile(resolve(root, "assets", engineChunks[0]), "utf8")).includes(engineWasm[0]),
+  "the melatonin chunk must load the emitted melatonin wasm",
+);
 assert.equal(landingChunks.length, 1, "hosted build must split the landing route from the app");
 assert.ok(
-  !serviceWorker.includes(`url:"assets/${webLlmChunks[0]}"`),
-  "hosted service worker must not download WebLLM before the user loads a model",
+  ![...engineChunks, ...engineWasm].some((name) => serviceWorker.includes(`url:"assets/${name}"`)),
+  "hosted service worker must not download the melatonin engine before the user loads a model",
 );
 assert.ok(
   !serviceWorker.includes(`url:"assets/${runtimeWorkers[0]}"`),
   "hosted service worker must not download the browser worker on the landing page",
 );
-for (const pattern of [/^App-.*\.(?:css|js)$/u, /^fitting\.worker-.*\.js$/u, /^drowse_core_wasm_bg-.*\.wasm$/u]) {
+for (const pattern of [
+  /^App-.*\.(?:css|js)$/u, /^fitting\.worker-.*\.js$/u, /^drowse_core_wasm_bg-.*\.wasm$/u, /^melatonin_wasm_bg-.*\.wasm$/u,
+  /^(?:runtime-shared|melatoninBackend|drowse-melatonin)-.*\.js$/u,
+]) {
   for (const name of assets.filter((asset) => pattern.test(asset))) {
     assert.ok(
       !serviceWorker.includes(`url:"assets/${name}"`),
@@ -278,32 +282,38 @@ assert.ok(
   "the landing route eagerly bundles hosted application code",
 );
 assert.ok(
-  (await stat(resolve(root, "assets", webLlmChunks[0]))).size <= 8 * 1024 * 1024,
-  "the WebLLM engine exceeds the hosted service worker precache limit",
+  (await stat(resolve(root, "assets", engineChunks[0]))).size <= 8 * 1024 * 1024,
+  "the melatonin engine chunk exceeds the hosted service worker precache limit",
 );
 assert.ok(
   (await stat(resolve(root, "assets", runtimeWorkers[0]))).size < 2 * 1024 * 1024,
-  "browser onboarding worker eagerly bundled the WebLLM engine",
+  "browser onboarding worker eagerly bundled the melatonin engine",
 );
-// The worker imports the engine on demand, either directly or through the re-export facade the
-// bundler emits for a dynamic entry when the worker's graph holds a top-level await (drowse-core's
-// wasm init); the facade must hold nothing but that re-export.
-const runtimeWorkerSource = await readFile(resolve(root, "assets", runtimeWorkers[0]), "utf8");
+// The worker imports the engine on demand: its lazy backend chunk (melatoninBackend-*, the
+// backend's own modules) imports melatonin's package chunk, and nothing the worker loads at start
+// (its entry and the code it shares with the backend, runtime-shared-*) imports either. Code the
+// two share stays out of the lazy chunks.
+const backendChunks = assets.filter((name) => /^melatoninBackend-[A-Za-z0-9_-]+\.js$/u.test(name));
+const sharedChunks = assets.filter((name) => /^runtime-shared-[A-Za-z0-9_-]+\.js$/u.test(name));
+assert.equal(backendChunks.length, 1, "hosted build must split the melatonin backend into one lazy chunk");
+assert.ok(sharedChunks.length <= 1, "the runtime worker shares one chunk with its lazy backend");
 const quoted = (name) => [`\"`, "'", "`"].map((quote) => `${quote}./${name}${quote}`);
-assert.ok(
-  !quoted(webLlmChunks[0]).some((specifier) => new RegExp(`(?:^|[;}\\s])import[^(]*?from\\s*${escapeRegExp(specifier)}`).test(runtimeWorkerSource)),
-  "browser worker statically imports the WebLLM engine",
+const staticallyImports = (source, name) => quoted(name).some((specifier) =>
+  new RegExp(`(?:^|[;}\\s])import[^(]*?from\\s*${escapeRegExp(specifier)}`).test(source)
 );
-const lazyTargets = [...runtimeWorkerSource.matchAll(/import\(\s*(["'`])\.\/([^"'`]+)\1\s*\)/gu)].map((match) => match[2]);
-const lazyEngine = [];
-for (const target of lazyTargets) {
-  if (target === webLlmChunks[0]) { lazyEngine.push(target); continue; }
-  const facade = await readFile(resolve(root, "assets", target), "utf8");
-  if (/^export\s*\{[^}]*\}\s*from\s*(["'`])\.\/([^"'`]+)\1;?\s*$/u.exec(facade)?.[2] === webLlmChunks[0]) {
-    lazyEngine.push(target);
+const runtimeWorkerSource = await readFile(resolve(root, "assets", runtimeWorkers[0]), "utf8");
+for (const startup of [runtimeWorkers[0], ...sharedChunks]) {
+  const source = await readFile(resolve(root, "assets", startup), "utf8");
+  for (const lazy of [...engineChunks, ...backendChunks]) {
+    assert.ok(!staticallyImports(source, lazy), `${startup} statically imports the melatonin engine (${lazy})`);
   }
 }
-assert.ok(lazyEngine.length > 0, "browser worker does not lazy-load the pinned WebLLM chunk");
+const lazyTargets = [...runtimeWorkerSource.matchAll(/import\(\s*(["'`])\.\/([^"'`]+)\1\s*\)/gu)].map((match) => match[2]);
+assert.deepEqual(lazyTargets, backendChunks, "browser worker does not lazy-load the melatonin backend chunk");
+assert.ok(
+  staticallyImports(await readFile(resolve(root, "assets", backendChunks[0]), "utf8"), engineChunks[0]),
+  "the melatonin backend chunk must import melatonin's package chunk",
+);
 let hasUpdatePrompt = false;
 let bundledSource = "";
 for (const name of assets.filter((asset) => asset.endsWith(".js"))) {
@@ -312,13 +322,15 @@ for (const name of assets.filter((asset) => asset.endsWith(".js"))) {
   if (source.includes("A Drowse update is ready.")) hasUpdatePrompt = true;
   assert.doesNotMatch(source, /\/drowse\/v1|DROWSE_API_KEY/);
   assert.doesNotMatch(source, /@huggingface\/transformers/);
+  // The retired engine's cache names stay (legacy storage cleanup); its code must not.
+  assert.doesNotMatch(source, /MLCEngine|@mlc-ai\/web-llm|tvmjs\.instantiate/u, `${name} still carries the retired WebLLM engine`);
 }
 assert.doesNotMatch(bundledSource, /browser-preview|["']browser-v1["']/);
 for (const identity of [
   drowseVersion,
   metadata("drowse-artifact-source-revision"),
-  runtimeLock.runtimeAbi,
-  runtimeLock.hookAbi,
+  runtimeEngine,
+  runtimeLock.wireFormat,
 ]) {
   assert.ok(bundledSource.includes(identity), `hosted artifact provenance is missing ${identity}`);
 }

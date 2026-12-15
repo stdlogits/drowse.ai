@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 
@@ -44,22 +45,14 @@ try {
     assert.equal(domainLabel({}), "?(0d)");
   });
 
-  test("hosted imports use the same explicit origin union as the CSP", () => {
-    assert.deepEqual([...hostedHfManifoldDownloadOrigins({
-      catalogUrl: "https://huggingface.co/catalog.json",
-      signatureUrl: "https://signatures.example.test/catalog.sig.json",
-      allowedCatalogRedirectOrigins: new Set([
-        "https://catalog-cdn.example.test",
-      ]),
-      allowedArtifactRedirectOrigins: new Set([
-        "https://artifact-cdn.example.test",
-      ]),
-    })].sort(), [
-      "https://artifact-cdn.example.test",
-      "https://catalog-cdn.example.test",
+  test("hosted imports come from the Hub and its CDN, which the CSP allows", () => {
+    assert.deepEqual([...hostedHfManifoldDownloadOrigins()].sort(), [
       "https://huggingface.co",
-      "https://signatures.example.test",
+      "https://us.aws.cdn.hf.co",
     ]);
+    const headers = readFileSync(new URL("../public-hosted/_headers", import.meta.url), "utf8");
+    const connect = headers.match(/connect-src ([^;]+);/u)[1].split(" ");
+    for (const origin of hostedHfManifoldDownloadOrigins()) assert.ok(connect.includes(origin), origin);
   });
 
   test("search returns only immutable browser-compatible Drowse repositories", async () => {

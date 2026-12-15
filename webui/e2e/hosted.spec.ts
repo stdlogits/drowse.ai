@@ -207,7 +207,10 @@ async function openFixtureWorkbench(page: Page, extraQuery = ""): Promise<void> 
     "href",
     "https://huggingface.co/Qwen/Qwen3-1.7B",
   );
-  await expect(page.getByText("Apache-2.0", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Apache-2.0 license" })).toHaveAttribute(
+    "href",
+    /^https:\/\/huggingface\.co\/a9lim\/drowse-web-fixture\/blob\/[0-9a-f]{40}\/LICENSE\.model$/,
+  );
 
   const toolPicker = page.locator(".tool-picker");
   await expect(toolPicker.getByText("Response controls", { exact: true })).toBeVisible();
@@ -2420,10 +2423,10 @@ test("production build excludes the deterministic fixture", async () => {
 
 test("installed PWA shell remains available offline without preloading the model engine", async ({ context, page }) => {
   const assetNames = await readdir(resolve("dist-hosted", "assets"));
-  const webLlmChunks = assetNames
-    .filter((name) => /^drowse-web-llm-[A-Za-z0-9_-]+\.js$/u.test(name));
-  expect(webLlmChunks).toHaveLength(1);
-  const webLlmUrl = `/assets/${webLlmChunks[0]}`;
+  // The melatonin engine (its backend chunk, package chunk and wasm) loads with the first model.
+  const engineAssets = assetNames
+    .filter((name) => /^(?:drowse-melatonin-[A-Za-z0-9_-]+\.js|melatoninBackend-[A-Za-z0-9_-]+\.js|melatonin_wasm_bg-[A-Za-z0-9_-]+\.wasm)$/u.test(name));
+  expect(engineAssets).toHaveLength(3);
   const shellRegistries = assetNames.filter((name) => /^registry-[A-Za-z0-9_-]+\.js$/u.test(name));
   expect(shellRegistries.length).toBeGreaterThan(0);
 
@@ -2437,7 +2440,9 @@ test("installed PWA shell remains available offline without preloading the model
     .poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller)))
     .toBe(true);
 
-  expect(await page.evaluate(async (url) => Boolean(await caches.match(url)), webLlmUrl)).toBe(false);
+  for (const name of engineAssets) {
+    expect(await page.evaluate(async (url) => Boolean(await caches.match(url)), `/assets/${name}`)).toBe(false);
+  }
   for (const name of shellRegistries) {
     expect(await page.evaluate(async (url) => Boolean(await caches.match(url)), `/assets/${name}`)).toBe(true);
   }

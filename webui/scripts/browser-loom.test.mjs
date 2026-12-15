@@ -15,9 +15,6 @@ try {
   const { BrowserLoomRuntime, deriveSeedSchedule } = await server.ssrLoadModule(
     "/src/hosted/runtime/browserLoom.ts",
   );
-  const { streamWebLlmGeneration } = await server.ssrLoadModule(
-    "/src/hosted/runtime/webLlmGeneration.ts",
-  );
   const { BrowserInstrumentRuntime } = await server.ssrLoadModule(
     "/src/hosted/runtime/browserInstrumentRuntime.ts",
   );
@@ -962,8 +959,9 @@ try {
         features: 2,
       },
     }),
-    instrumentLiveState: () => ({ ...replayLive }),
-    setInstrumentLive(family, enabled) { replayLive[family] = enabled; },
+    geometryLiveEnabled: () => replayLive.geometry,
+    unitsReadable: () => false,
+    setGeometryLive(enabled) { replayLive.geometry = enabled; },
     listProbes: () => [],
   };
   const replayInstruments = new BrowserInstrumentRuntime(replayCompiler);
@@ -1005,7 +1003,7 @@ try {
         provenance: "captured",
         instruments: {
           ...(replayLive.geometry ? { geometry: { readings: {} } } : {}),
-          ...(replayLive.lens ? {
+          ...(replayLive.lens || plan.readoutFamily === "lens" ? {
             lens: {
               binding: { sources: { R: "fixture-jlens" }, steering: plan.steeringExpression ?? null },
               readings: {
@@ -1031,7 +1029,7 @@ try {
               },
             },
           } : {}),
-          ...(replayLive.sae ? {
+          ...(replayLive.sae || plan.readoutFamily === "sae" ? {
             sae: {
               binding: { source: "fixture-sae", steering: plan.steeringExpression ?? null, layer: 1 },
               readings: {
@@ -1050,8 +1048,8 @@ try {
           } : {}),
         },
         scores: {
-          ...(replayLive.lens ? { "jlens/yes": 0.8 } : {}),
-          ...(replayLive.sae ? { "sae/1": 2 } : {}),
+          ...(replayLive.lens || plan.readoutFamily === "lens" ? { "jlens/yes": 0.8 } : {}),
+          ...(replayLive.sae || plan.readoutFamily === "sae" ? { "sae/1": 2 } : {}),
         },
       });
       for (const [rawIndex, tokenId] of emitted.entries()) {
@@ -1110,82 +1108,67 @@ try {
   const replaySession = await exactReplayRuntime.request({
     service: "sessions", method: "get", args: [],
   });
-  assert.equal(replaySession.instruments.every((row) => row.capabilities.token_readout), true);
-  assert.deepEqual(await exactReplayRuntime.request({
-    service: "tree", method: "replayCapabilities", args: [],
-  }), {
-    jointLogprobs: { available: true, reason: null },
-  });
-  replayCompiler.setInstrumentLive("sae", true);
-  const lensReplayProgress = [];
-  const lensReplay = await exactReplayRuntime.request({
-    service: "instruments",
-    method: "tokenReadout",
-    args: ["lens", branchA.id, 0, { topK: 1, steered: false, raw: false, layers: "all" }],
-  }, (event) => lensReplayProgress.push(event));
-  assert.equal(lensReplay.measurements.scope, "replay");
-  assert.equal(lensReplay.measurements.provenance, "replayed");
-  assert.equal(lensReplay.measurements.instruments.lens.binding.steering, null);
-  assert.deepEqual(Object.keys(lensReplay.measurements.instruments), ["lens"]);
-  assert.deepEqual(lensReplay.measurements.scores, { "jlens/yes": 0.8 });
-  assert.equal("per_layer_scores" in lensReplay.measurements, false);
-  const unsteeredReplayPlan = exactReplayEngine.plans[0];
-  assert.deepEqual(unsteeredReplayPlan.input, {
-    kind: "chat",
-    messages: [{ role: "user", content: "Question" }],
-  });
-  assert.deepEqual(unsteeredReplayPlan.replay.forcedPrefixTokenIds, [10]);
-  assert.equal(unsteeredReplayPlan.sampling.seed, 7);
-  assert.equal(unsteeredReplayPlan.sampling.max_tokens, 1);
-  assert.equal(unsteeredReplayPlan.sampling.user_role, "reader");
-  assert.equal(unsteeredReplayPlan.sampling.assistant_role, "pirate");
-  assert.equal(unsteeredReplayPlan.sampling.persist_per_layer_scores, true);
-  assert.equal(unsteeredReplayPlan.sampling.persist_subspace_coords, false);
-  assert.equal(unsteeredReplayPlan.sampling.return_top_k, 5);
-  assert.equal(unsteeredReplayPlan.readoutTopK, 1);
-  assert.equal(unsteeredReplayPlan.measurementTargetRawIndex, 0);
-  assert.equal(unsteeredReplayPlan.thinking, false);
-  assert.equal(unsteeredReplayPlan.steeringExpression, null);
-  assert.equal(unsteeredReplayPlan.position_spans, undefined);
-  assert.equal(unsteeredReplayPlan.generationSeat, "assistant");
-  assert.equal(unsteeredReplayPlan.generationRoleName, "pirate");
+  // Lens and SAE token readouts replay the node with the family's readout on, which an engine
+  // without resident lens and SAE readouts cannot: their rows say so, and a readout refuses
+  // before any replay runs.
   assert.deepEqual(
-    lensReplayProgress.map((event) => event.data.phase),
-    ["context", "readout", "complete"],
+    replaySession.instruments.filter((row) => row.capabilities.token_readout).map((row) => row.family),
+    replaySession.instruments.map((row) => row.family).filter((family) => family !== "lens" && family !== "sae"),
   );
-  assert.deepEqual(
-    lensReplayProgress.map((event) => event.data.progress),
-    [0, 0.9, 1],
-  );
-  assert.deepEqual(
-    lensReplay.measurements.instruments.lens.readout.layers.map((row) => row.tokens.length),
-    [1, 1],
-  );
-  assert.equal(lensReplay.measurements.instruments.lens.readout.aggregate.length, 1);
-  assert.equal(
-    lensReplay.measurements.instruments.lens.readout.aggregate[0].token,
-    "aggregate-only",
-  );
-  assert.equal(replayLive.lens, false);
-  assert.equal(replayLive.sae, true);
-  replayCompiler.setInstrumentLive("sae", false);
-  assert.equal((await exactReplayRuntime.request({
-    service: "sessions", method: "get", args: [],
-  })).instruments.find((row) => row.family === "lens").live.enabled, false);
-
-  const rawReplay = await exactReplayRuntime.request({
-    service: "instruments",
-    method: "tokenReadout",
-    args: ["lens", branchA.id, 1, { topK: 1, steered: true, raw: true, layers: "all" }],
-  });
-  assert.equal(rawReplay.measurements.instruments.lens.binding.steering, "left:role-pirate");
-  const rawReplayPlan = exactReplayEngine.plans[1];
-  assert.deepEqual(rawReplayPlan.position_spans, [[1, 3], [5, 7]]);
-  assert.deepEqual(rawReplayPlan.input, { kind: "raw", prompt: "Question" });
-  assert.deepEqual(rawReplayPlan.replay.forcedPrefixTokenIds, [10, 11]);
-  assert.equal(rawReplayPlan.readoutTopK, 1);
-  assert.equal(rawReplayPlan.generationSeat, null);
-  assert.equal(rawReplayPlan.generationRoleName, null);
+  for (const family of ["lens", "sae"]) {
+    await assert.rejects(exactReplayRuntime.request({
+      service: "instruments",
+      method: "tokenReadout",
+      args: [family, branchA.id, 0, { topK: 1, steered: false, raw: false, ...(family === "lens" ? { layers: "all" } : {}) }],
+    }, () => undefined), (error) => error.code === "LIVE_READOUT_UNAVAILABLE" && error.status === 422);
+  }
+  assert.equal(exactReplayEngine.plans.length, 0);
+  assert.deepEqual(replayLive, { geometry: false, lens: false, sae: false });
+  // An engine that reads them (melatonin's resident readouts): the readout replays the node and
+  // asks the target token for the family's readout, over the resolved layers and width.
+  replayInstruments.configureReadouts({ lens: true, sae: true, release() {} });
+  {
+    assert.ok(replayInstruments.blocks().every((row) => row.capabilities.token_readout));
+    for (const family of ["lens", "sae"]) {
+      const readout = await exactReplayRuntime.request({
+        service: "instruments",
+        method: "tokenReadout",
+        args: [family, branchA.id, 0, { topK: 1, steered: false, raw: false, ...(family === "lens" ? { layers: "1" } : {}) }],
+      }, () => undefined);
+      assert.equal(readout.measurements.scope, "replay");
+      assert.equal(readout.measurements.provenance, "replayed");
+      assert.deepEqual(Object.keys(readout.measurements.instruments), [family]);
+      assert.deepEqual(Object.keys(readout.measurements.scores), [family === "lens" ? "jlens/yes" : "sae/1"]);
+      const plan = exactReplayEngine.plans.at(-1);
+      assert.equal(plan.readoutFamily, family);
+      assert.equal(plan.readoutTopK, 1);
+      assert.equal(plan.measurementTargetRawIndex, 0);
+      assert.deepEqual(plan.readoutLayers, family === "lens" ? [1] : undefined);
+    }
+  }
+  replayInstruments.configureReadouts(null);
+  exactReplayEngine.plans.length = 0;
+  // Without the family's pack a readout answers native's not-installed refusal (404) before it
+  // looks at layers: no R lens is `LensNotFittedError`, no SAE `SaeNotLoadedError`.
+  {
+    const bare = new BrowserInstrumentRuntime({
+      ...replayCompiler,
+      instrumentDescriptor: () => ({ jlens: null, sae: null }),
+      sessionModelId: () => "qwen35-2b-base",
+    });
+    for (const [family, options, code, text] of [
+      ["lens", { topK: 1, layers: "all" }, "LensNotFittedError", "no R-family lens is selected for qwen35-2b-base"],
+      ["lens", {}, "LensNotFittedError", "install the model's R lens pack"],
+      ["sae", { topK: 1 }, "SaeNotLoadedError", "no SAE is installed for qwen35-2b-base"],
+    ]) {
+      await assert.rejects(Promise.resolve().then(() => bare.request({
+        service: "instruments", method: "tokenReadout", args: [family, branchA.id, 0, options],
+      }, () => null)), (error) => error.code === code && error.status === 404 && error.message.includes(text));
+    }
+    await assert.rejects(Promise.resolve().then(() => bare.request({
+      service: "instruments", method: "tokenReadout", args: ["sae", branchA.id, 0, { layers: "1" }],
+    }, () => null)), (error) => error.code === "INVALID_INSTRUMENT_REQUEST");
+  }
 
   const joint = await exactReplayRuntime.request({
     service: "tree", method: "jointLogprobs", args: [branchA.id, branchB.id],
@@ -1211,7 +1194,7 @@ try {
   assert.equal(joint.rows[1].approx_kl, null);
   assert.equal(joint.rows[2].aligned, false);
   assert.equal(joint.n_rank1_changed, 1);
-  const jointPlans = exactReplayEngine.plans.slice(2);
+  const jointPlans = exactReplayEngine.plans.slice(0);
   assert.equal(jointPlans.length, 4);
   assert.deepEqual(jointPlans[0].replay.scoreTokenIds, [10, 11, 12]);
   assert.deepEqual(jointPlans[2].replay.scoreTokenIds, [10, 11, 12, 20, 40]);
@@ -2230,7 +2213,8 @@ try {
     assert.equal(nextEvents.find(event => event.type === "done").result.text, "Local answer");
   }
 
-  const usageAwareCancellation = webLlmCancellableGeneration(streamWebLlmGeneration);
+  // An engine that answers a stop with its partial result keeps the usage it counted.
+  const usageAwareCancellation = cancellableGeneration("resolve");
   const usageAwareRuntime = new BrowserLoomRuntime({
     session: session(),
     generation: usageAwareCancellation,
@@ -2825,8 +2809,6 @@ try {
   // plus its raw record under its recorded steering and steering positions; an authored turn is
   // refused in drowse's words (the browser measures no prompts, so it holds no prompt capture).
   {
-    const { compileStructuredHookProgram } = await server.ssrLoadModule("/src/hosted/runtime/structuredHookProgram.ts");
-    const { STANDARD_STRUCTURED_HOOK_PROFILE_V5 } = await server.ssrLoadModule("/src/hosted/runtime/structuredHookProfile.ts");
     const rendered = [];
     const unitsEngine = {
       async streamGeneration(plan, onToken) {
@@ -2852,7 +2834,7 @@ try {
       createId: ids("units-replay"),
       compileSteering: (expression) => {
         compiled.push(expression);
-        return compileStructuredHookProgram(2, [{}, {}], STANDARD_STRUCTURED_HOOK_PROFILE_V5);
+        return { controls: [], frame: () => new Uint8Array(0), steeringExpression: expression };
       },
     });
     await unitsRuntime.generate(
@@ -2922,86 +2904,3 @@ function session(config = {}) {
   };
 }
 
-function webLlmCancellableGeneration(streamWebLlmGeneration) {
-  let rejectStream;
-  let markStarted;
-  const started = new Promise((resolve) => { markStarted = resolve; });
-  const engine = {
-    chat: {
-      completions: {
-        async create() {
-          return {
-            async *[Symbol.asyncIterator]() {
-              yield {
-                choices: [{
-                  index: 0,
-                  delta: { content: "Partial" },
-                  finish_reason: null,
-                  logprobs: {
-                    content: [{
-                      token: "Partial",
-                      token_id: 7,
-                      logprob: -0.4,
-                      drowse_sampler: {
-                        entropy_nats: 0.3,
-                        perplexity: Math.exp(0.3),
-                      },
-                    }],
-                  },
-                }],
-              };
-              yield {
-                choices: [],
-                usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
-              };
-              const interrupted = new Promise((_resolve, reject) => {
-                rejectStream = reject;
-              });
-              markStarted();
-              await interrupted;
-            },
-          };
-        },
-      },
-    },
-    completions: { async create() { throw new Error("unexpected raw generation"); } },
-    async getDrowseRuntimeCapabilities() {
-      return {
-        topK: true,
-        forcedReplay: true,
-        replayScoring: true,
-        tokenizer: true,
-        namedRoles: true,
-        userSeatGeneration: true,
-        sceneStitching: true,
-      };
-    },
-  };
-  const hooks = {
-    async clear() {},
-    async interrupt() {},
-    async install() {},
-    async read() { return undefined; },
-    assertSteeringSupported() {},
-  };
-  return {
-    started,
-    runtimeCapabilities() {
-      return {
-        topK: true,
-        forcedReplay: true,
-        replayScoring: true,
-        tokenizer: true,
-        namedRoles: true,
-        userSeatGeneration: true,
-        sceneStitching: true,
-      };
-    },
-    streamGeneration(plan, onToken) {
-      return streamWebLlmGeneration(engine, hooks, plan, onToken);
-    },
-    async stop() {
-      rejectStream?.(new DOMException("interrupted", "AbortError"));
-    },
-  };
-}

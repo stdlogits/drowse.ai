@@ -111,6 +111,7 @@ export function compilerUnitsPackSource(
         meanE: stats.meanE,
         sigmaE: stats.sigmaE,
         mask: stats.mask,
+        embeddingScale: stats.embeddingScale,
         source: stats.maskDescription.source,
         detail: stats.maskDescription.detail,
         maskDigest: stats.maskDigest,

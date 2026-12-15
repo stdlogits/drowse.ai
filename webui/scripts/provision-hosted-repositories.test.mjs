@@ -11,18 +11,13 @@ const runtimeLock = {
     { convertedRepository: "stdlogits/model-b" },
   ],
 };
-const distributionLock = {
-  catalogUrl: "https://huggingface.co/stdlogits/catalog/resolve/main/v2/catalog.json",
-  signatureUrl: "https://huggingface.co/stdlogits/catalog/resolve/main/v2/catalog.sig.json",
-};
 
 assert.deepEqual(parseArguments([]), { create: false });
 assert.deepEqual(parseArguments(["--create"]), { create: true });
 assert.throws(() => parseArguments(["--unknown"]), /usage/);
-assert.deepEqual(repositoryPlan(runtimeLock, distributionLock), {
+assert.deepEqual(repositoryPlan(runtimeLock), {
   owner: "stdlogits",
   repositories: [
-    "stdlogits/catalog",
     "stdlogits/model-a",
     "stdlogits/model-b",
     "stdlogits/model-a-instruments",
@@ -31,7 +26,7 @@ assert.deepEqual(repositoryPlan(runtimeLock, distributionLock), {
 });
 
 const calls = [];
-const existing = new Set(["stdlogits/catalog", "stdlogits/model-a"]);
+const existing = new Set(["stdlogits/model-a"]);
 const run = async (command, args) => {
   calls.push([command, args]);
   if (args[0] === "auth") return { stdout: '{"user":"stdlogits","orgs":[]}\n' };
@@ -45,9 +40,8 @@ const run = async (command, args) => {
 };
 
 assert.deepEqual(
-  await provisionRepositories({ create: true, runtimeLock, distributionLock, run }),
+  await provisionRepositories({ create: true, runtimeLock, run }),
   [
-    { repository: "stdlogits/catalog", private: false, gated: false },
     { repository: "stdlogits/model-a", private: false, gated: false },
     { repository: "stdlogits/model-b", private: false, gated: false },
     { repository: "stdlogits/model-a-instruments", private: false, gated: false },
@@ -60,7 +54,6 @@ await assert.rejects(
   provisionRepositories({
     create: true,
     runtimeLock,
-    distributionLock,
     run: async (command, args) => args[0] === "auth"
       ? { stdout: '{"user":"someone-else","orgs":[]}\n' }
       : { stdout: '{"private":false,"gated":false}\n' },

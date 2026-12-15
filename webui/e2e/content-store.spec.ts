@@ -20,7 +20,7 @@ test("browser content storage resumes, commits, and recovers an evicted object",
       url: "https://huggingface.co/a9lim/fixture/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model.bin",
       revision: "a".repeat(40),
       etag: null,
-      partialOwners: [{ id: variantId, kind: "model" as const, catalogSequence: 1 }],
+      partialOwners: [{ id: variantId, kind: "model" as const }],
     };
 
     const store = new content.BrowserContentStore();
@@ -135,7 +135,7 @@ test("verified content retains a newly pending install owner", async ({ page }) 
       url: `https://huggingface.co/a9lim/fixture/resolve/${"a".repeat(40)}/shared.bin`,
       revision: "a".repeat(40),
       etag: null,
-      partialOwners: [{ id: "first-model", kind: "model" as const, catalogSequence: 1 }],
+      partialOwners: [{ id: "first-model", kind: "model" as const }],
     };
     const store = new content.BrowserContentStore();
     await store.initialize();
@@ -153,14 +153,14 @@ test("verified content retains a newly pending install owner", async ({ page }) 
     });
     await store.beginPartial({
       ...descriptor,
-      partialOwners: [{ id: "second-model", kind: "model", catalogSequence: 2 }],
+      partialOwners: [{ id: "second-model", kind: "model" }],
     });
     const record = await store.inspectObject(digest);
     await store.clear();
     return record?.partialOwners ?? [];
   }, { moduleUrl });
 
-  expect(owners).toEqual([{ id: "second-model", kind: "model", catalogSequence: 2 }]);
+  expect(owners).toEqual([{ id: "second-model", kind: "model" }]);
 });
 
 test("startup reconciliation does not truncate an actively reserved checkpoint", async ({ page }) => {
@@ -178,7 +178,7 @@ test("startup reconciliation does not truncate an actively reserved checkpoint",
       url: `https://huggingface.co/a9lim/fixture/resolve/${"a".repeat(40)}/active.bin`,
       revision: "a".repeat(40),
       etag: null,
-      partialOwners: [{ id: "active-model", kind: "model" as const, catalogSequence: 1 }],
+      partialOwners: [{ id: "active-model", kind: "model" as const }],
     };
     const owner = new content.BrowserContentStore();
     await owner.initialize();
@@ -269,7 +269,7 @@ test("completed shards retain pending owners across garbage collection", async (
       url: `https://huggingface.co/a9lim/fixture/resolve/${"a".repeat(40)}/shard.bin`,
       revision: "a".repeat(40),
       etag: null,
-      partialOwners: [{ ...owner, catalogSequence: 1 }],
+      partialOwners: [owner],
     };
     const validPartialOwners = [{ ...owner, objectHashes: [digest] }];
 
@@ -320,7 +320,7 @@ test("completed shards retain pending owners across garbage collection", async (
       ...descriptor,
       sha256: cancelledDigest,
       expectedBytes: cancelledBytes.byteLength,
-      partialOwners: [{ ...cancelledOwner, catalogSequence: 1 }],
+      partialOwners: [cancelledOwner],
     });
     const cancelledWriter = await reopened.openWrite(cancelledDigest, 0);
     await cancelledWriter.write(cancelledBytes);
@@ -377,7 +377,7 @@ test("startup scrubs malformed content metadata and owned orphan entries", async
       url: `https://huggingface.co/a9lim/fixture/resolve/${"a".repeat(40)}/valid.bin`,
       revision: "a".repeat(40),
       etag: null,
-      partialOwners: [{ id: "valid-model", kind: "model", catalogSequence: 1 }],
+      partialOwners: [{ id: "valid-model", kind: "model" }],
     });
     const validWriter = await store.openWrite(validDigest, 0);
     await validWriter.write(validBytes);

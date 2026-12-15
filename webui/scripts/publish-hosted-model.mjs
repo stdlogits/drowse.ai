@@ -1,248 +1,132 @@
 #!/usr/bin/env node
+// Publishes one converted model (an f16 directory from `browser-runtime/convert_f16_artifacts.py`)
+// to its converted repository at a new revision. The directory holds exactly the model's files as
+// melatonin reads them (`MODEL_FILE_LAYOUT`) and the converter's `lock-entry.json`, which is not
+// uploaded; its tokenizer side and shape must be the lock's. Without `--upload` it checks the
+// directory and the repository and prints the digest the lock will carry.
+//
+//   node publish-hosted-model.mjs MODEL_ID DIRECTORY [--runtime-lock LOCK.json] [--upload]
+//   node publish-hosted-model.mjs MODEL_ID SNAPSHOT --record REVISION [--runtime-lock LOCK.json]
+//
+// With `--upload` it writes the revision it published and the directory's weights digest into the
+// lock it read (browser-runtime/runtime-lock.json unless `--runtime-lock` names another).
+// `--record` does the same for a model published some other way: SNAPSHOT is the converted
+// repository at REVISION (it may hold licenses and packs beside the model files), and the
+// repository must serve every model file at that commit.
 
-import { readRuntimeLock } from "./runtime-lock-document.mjs";
-import { createHash } from "node:crypto";
+import { publishedRuntimeLock, readRuntimeLock, writeRuntimeLock } from "./runtime-lock-document.mjs";
 import { execFile } from "node:child_process";
-import { createReadStream } from "node:fs";
-import { lstat, opendir, readFile } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDeepStrictEqual, promisify } from "node:util";
-import {
-  sameThinkingProfile,
-  structuredHookProfile,
-  thinkingProfile,
-} from "./hosted-model-profiles.mjs";
+import { promisify } from "node:util";
 import { uploadCommitRevision } from "./hugging-face-upload.mjs";
-import { loadExpectedBuildToolchain } from "./hosted-model-closure.mjs";
+import { loadModelFileLayout, readModelDirectory } from "./hosted-model-directory.mjs";
 
 const exec = promisify(execFile);
 const runtimeLockUrl = new URL("../../browser-runtime/runtime-lock.json", import.meta.url);
-const allowedSidecars = new Set([
-  "hosted-artifacts.json",
-]);
+/** The converter's record of what it wrote; kept beside the model files, not published. */
+export const PUBLISH_SIDECARS = Object.freeze(["lock-entry.json"]);
 
-const USAGE = "usage: node publish-hosted-model.mjs MODEL_ID DIRECTORY [--runtime-lock CANDIDATE.json] [--upload]";
+const USAGE = "usage: node publish-hosted-model.mjs MODEL_ID DIRECTORY [--runtime-lock LOCK.json] [--upload | --record REVISION]";
+const COMMIT = /^[0-9a-f]{40}$/u;
 
-/** `--runtime-lock` names a candidate lock (prepare-hosted-candidate-lock.mjs): a v5 library is
- *  published before its revision is in the repository lock. */
+/** `--runtime-lock` names the lock to read and, after an upload or a record, write. */
 export function parseArguments(args) {
   const values = [];
   let upload = false;
   let runtimeLock = null;
+  let record = null;
   for (let index = 0; index < args.length; index += 1) {
     if (args[index] === "--upload") upload = true;
-    else if (args[index] === "--runtime-lock") {
+    else if (args[index] === "--runtime-lock" || args[index] === "--record") {
+      const flag = args[index];
       const value = args[++index];
-      if (!value || value.startsWith("--") || runtimeLock !== null) throw new Error(USAGE);
-      runtimeLock = resolve(value);
+      if (!value || value.startsWith("--")) throw new Error(USAGE);
+      if (flag === "--runtime-lock") {
+        if (runtimeLock !== null) throw new Error(USAGE);
+        runtimeLock = resolve(value);
+      } else {
+        if (record !== null || !COMMIT.test(value)) throw new Error(USAGE);
+        record = value;
+      }
     } else if (args[index].startsWith("--")) throw new Error(USAGE);
     else values.push(args[index]);
   }
-  if (values.length !== 2) throw new Error(USAGE);
-  return { modelId: values[0], directory: resolve(values[1]), upload, runtimeLock };
+  if (values.length !== 2 || (upload && record !== null)) throw new Error(USAGE);
+  return { modelId: values[0], directory: resolve(values[1]), upload, record, runtimeLock };
 }
 
-export async function validatePublishDirectory(directory, model, runtime, {
-  allowStaleToolchain = false,
-} = {}) {
-  await requireDirectory(directory);
-  const manifest = JSON.parse(await readFile(resolve(directory, "hosted-artifacts.json"), "utf8"));
-  if (
-    manifest.schemaVersion !== 1 || !Array.isArray(manifest.files) || manifest.files.length === 0 ||
-    !runtime || typeof runtime.runtimeAbi !== "string" || typeof runtime.hookAbi !== "string"
-  ) {
-    throw new Error("hosted-artifacts.json is invalid");
-  }
-  const manifestKeys = [
-    "architecture", "contextWindowSize", "files", "hiddenSize", "hookAbi", "layerMap",
-    "prefillChunkSize", "quantization", "runtimeAbi", "schemaVersion", "source",
-    "structuredHookProfile", "thinkingProfile",
-    ...("modelType" in manifest ? ["modelType"] : []),
-  ];
-  const hookProfile = structuredHookProfile(manifest.structuredHookProfile);
-  thinkingProfile(manifest.thinkingProfile);
-  if (
-    Object.keys(manifest).sort().join("\0") !== manifestKeys.sort().join("\0") ||
-    manifest.runtimeAbi !== runtime.runtimeAbi || manifest.hookAbi !== runtime.hookAbi ||
-    hookProfile !== model.structuredHookProfile ||
-    (manifest.modelType ?? "chat") !== (model.modelType ?? "chat") ||
-    !sameThinkingProfile(manifest.thinkingProfile, model.thinkingProfile)
-  ) {
-    throw new Error("hosted model ABI differs from the runtime lock");
-  }
-  const contextProfiles = model.contextProfiles;
-  if (
-    !Array.isArray(contextProfiles) || contextProfiles.length === 0 ||
-    contextProfiles.some((value) => !Number.isSafeInteger(value) || value < 1) ||
-    manifest.contextWindowSize !== Math.max(...contextProfiles) ||
-    // The library's compiled prefill chunk is the lock's (its descriptor attests it).
-    manifest.prefillChunkSize !== model.prefillChunkSize
-  ) {
-    throw new Error("hosted model context configuration differs from the runtime lock");
-  }
-  if (
-    new Set(manifest.files.map((file) => file.path)).size !== manifest.files.length ||
-    new Set(manifest.files.map((file) => `${file.role}:${file.path}`)).size !== manifest.files.length
-  ) {
-    throw new Error("hosted-artifacts.json repeats an artifact identity");
-  }
-  const identities = new Map(manifest.files.map((file) => [`${file.role}:${file.path}`, file]));
-  const expected = [
-    ["converted_manifest:tensor-cache.json", model.manifestSha256],
-    ["model_library:model.wasm", model.librarySha256],
-    ["tokenizer:tokenizer.json", model.tokenizerSha256],
-    ["chat_template:tokenizer_config.json", model.chatTemplateSha256],
-  ];
-  for (const [key, digest] of expected) {
-    if (!digest || identities.get(key)?.sha256 !== digest) {
-      throw new Error(`runtime lock identity differs for ${key}`);
-    }
-  }
-  if (
-    manifest.architecture !== model.architecture ||
-    manifest.quantization !== model.quantization ||
-    manifest.hiddenSize !== model.hiddenSize ||
-    JSON.stringify(manifest.layerMap) !== JSON.stringify(model.layerMap) ||
-    manifest.source?.repository !== model.sourceRepository ||
-    manifest.source?.revision !== model.sourceRevision
-  ) {
-    throw new Error("hosted model metadata differs from the runtime lock");
-  }
-  await validateRuntimeMetadata(directory, manifest, model, runtime, allowStaleToolchain);
-  const declared = new Set(manifest.files.map((file) => file.path));
-  const entries = [];
-  for await (const entry of await opendir(directory)) entries.push(entry);
-  for (const entry of entries) {
-    const path = resolve(directory, entry.name);
-    const info = await lstat(path);
-    if (!info.isFile() || info.isSymbolicLink()) {
-      throw new Error(`publish directory contains a non-regular entry: ${entry.name}`);
-    }
-    if (!declared.has(entry.name) && !allowedSidecars.has(entry.name)) {
-      throw new Error(`publish directory contains an undeclared file: ${entry.name}`);
-    }
-  }
-  for (const file of manifest.files) {
-    if (basename(file.path) !== file.path || !/^[0-9a-f]{64}$/.test(file.sha256)) {
-      throw new Error(`invalid artifact manifest entry: ${file.path}`);
-    }
-    const path = resolve(directory, file.path);
-    const info = await lstat(path);
-    if (!info.isFile() || info.isSymbolicLink() || info.size !== file.bytes) {
-      throw new Error(`artifact size differs for ${file.path}`);
-    }
-    if (await sha256(path) !== file.sha256) throw new Error(`artifact digest differs for ${file.path}`);
-  }
-  return manifest;
+/** The checked model files of a directory about to be published (`readModelDirectory`, strict):
+ *  a pending lock entry takes whatever weights the directory holds, a published one only its own. */
+export async function validatePublishDirectory(directory, model, layout) {
+  return readModelDirectory(directory, model, layout ?? await loadModelFileLayout(), {
+    strict: true,
+    sidecars: PUBLISH_SIDECARS,
+  });
 }
 
-async function validateRuntimeMetadata(directory, manifest, model, runtime, allowStaleToolchain) {
-  const [config, tensorCache, build] = await Promise.all([
-    readFile(resolve(directory, "mlc-chat-config.json"), "utf8").then(JSON.parse),
-    readFile(resolve(directory, "tensor-cache.json"), "utf8").then(JSON.parse),
-    readFile(resolve(directory, "drowse-build.json"), "utf8").then(JSON.parse),
-  ]);
-  const configModel = config.model_config;
-  const configModelShape = configModel?.text_config ?? configModel;
-  if (
-    config.model_type !== model.architecture || config.quantization !== model.quantization ||
-    config.context_window_size !== manifest.contextWindowSize ||
-    config.prefill_chunk_size !== manifest.prefillChunkSize ||
-    configModel?.context_window_size !== manifest.contextWindowSize ||
-    configModel?.prefill_chunk_size !== manifest.prefillChunkSize ||
-    configModelShape?.hidden_size !== model.hiddenSize ||
-    configModelShape?.num_hidden_layers !== model.layerMap.length
-  ) {
-    throw new Error("MLC runtime configuration differs from the hosted manifest");
+/**
+ * Records `modelId` as published at `revision` in the lock at `lockPath`: its converted revision,
+ * and the weights digest of `snapshot`, the converted repository at that revision (read as a
+ * snapshot: licenses, packs and links to blobs are fine). The tokenizer side and shape must be the
+ * lock's; the weights may be new. When `servedPaths` is given (the repository's files at that
+ * revision), every model file must be among them. Nothing is written if a check fails. Returns the
+ * snapshot's model files and weights digest.
+ */
+export async function recordPublishedModel(lockPath, modelId, snapshot, revision, { servedPaths = null, layout } = {}) {
+  if (!COMMIT.test(revision)) throw new Error(`${modelId} revision ${String(revision)} is not a commit`);
+  const { value: runtimeLock } = await readRuntimeLock(lockPath);
+  const model = runtimeLock.models?.find((candidate) => candidate.id === modelId);
+  if (!model) throw new Error(`unknown runtime model: ${modelId}`);
+  const read = await readModelDirectory(snapshot, model, layout ?? await loadModelFileLayout(), { fill: true });
+  const unserved = servedPaths === null ? [] : read.files.filter((file) => !servedPaths.has(file.path));
+  if (unserved.length > 0) {
+    throw new Error(`${model.convertedRepository} at ${revision} does not serve ${unserved.map((file) => file.path).join(", ")}`);
   }
-  if (
-    build.schemaVersion !== 1 || build.runtimeAbi !== runtime.runtimeAbi ||
-    build.hookAbi !== runtime.hookAbi || build.architecture !== model.architecture ||
-    build.structuredHookProfile !== manifest.structuredHookProfile ||
-    !sameThinkingProfile(build.thinkingProfile, manifest.thinkingProfile) ||
-    build.quantization !== model.quantization ||
-    (build.modelType ?? "chat") !== (model.modelType ?? "chat") ||
-    build.contextWindowSize !== manifest.contextWindowSize ||
-    build.prefillChunkSize !== manifest.prefillChunkSize ||
-    build.source?.repository !== model.sourceRepository ||
-    build.source?.revision !== model.sourceRevision
-  ) {
-    throw new Error("Drowse build metadata differs from the runtime lock");
-  }
-  if (!allowStaleToolchain) {
-    const expected = await loadExpectedBuildToolchain(runtime.toolchain?.forkManifestSha256, model.architecture);
-    if (!isDeepStrictEqual(build.toolchain, expected)) {
-      throw new Error("Drowse build toolchain is stale or differs from the runtime lock");
-    }
-  }
-  if (model.modelType === "base") {
-    const prefix = config.drowse_completion_prefix_token_ids;
-    if (
-      build.promptPolicy?.mode !== "raw" || !Array.isArray(prefix) ||
-      prefix.some((token) => !Number.isSafeInteger(token) || token < 0) ||
-      JSON.stringify(prefix) !== JSON.stringify(build.promptPolicy?.prefixTokenIds) ||
-      JSON.stringify(config.conv_template?.stop_token_ids) !== JSON.stringify(build.promptPolicy?.stopTokenIds) ||
-      config.conv_template?.name !== "drowse-base" ||
-      (model.architecture === "qwen3_5" && build.stateAbi !== "kv-rnn-v1")
-    ) throw new Error("base model completion or hybrid-state policy differs from its build");
-  }
-  if (!Array.isArray(tensorCache.records) || tensorCache.records.length === 0) {
-    throw new Error("tensor-cache.json has no weight records");
-  }
-  const weights = new Map(
-    manifest.files.filter((file) => file.role === "weight").map((file) => [file.path, file]),
-  );
-  const weightRecords = tensorCache.records.map((record) => record?.dataPath);
-  if (
-    weights.size !== tensorCache.records.length ||
-    new Set(weightRecords).size !== weightRecords.length ||
-    model.layerMap.some((layer, index) => layer !== index) ||
-    tensorCache.records.some((record) =>
-      typeof record?.dataPath !== "string" || basename(record.dataPath) !== record.dataPath ||
-      !weights.has(record.dataPath) ||
-      weights.get(record.dataPath).bytes !== record.nbytes
-    )
-  ) {
-    throw new Error("tensor-cache.json does not close the published weight shards");
-  }
-  if (tensorCache.metadata?.ParamBytes !== undefined) {
-    const dtypeBytes = { float16: 2, float32: 4, int32: 4, uint32: 4 };
-    const parameterBytes = tensorCache.records.reduce((sum, shard) => sum +
-      (shard.records ?? []).reduce((subtotal, tensor) => subtotal +
-        (dtypeBytes[tensor.dtype] ?? NaN) *
-          (tensor.shape ?? []).reduce((size, dimension) => size * dimension, 1), 0), 0);
-    if (tensorCache.metadata.ParamBytes !== parameterBytes) {
-      throw new Error("tensor-cache.json parameter byte count is stale");
-    }
-  }
-  for (const record of tensorCache.records) {
-    if (record.md5sum !== undefined && (
-      !/^[0-9a-f]{32}$/.test(record.md5sum) ||
-      await fileDigest(resolve(directory, record.dataPath), "md5") !== record.md5sum
-    )) throw new Error(`tensor-cache.json shard checksum differs for ${record.dataPath}`);
-  }
+  await writeRuntimeLock(lockPath, publishedRuntimeLock(runtimeLock, modelId, {
+    convertedRevision: revision,
+    weightsSha256: read.weightsSha256,
+  }));
+  return { files: read.files, weightsSha256: read.weightsSha256 };
 }
 
 async function main() {
   const options = parseArguments(process.argv.slice(2));
-  const { value: runtimeLock } = await readRuntimeLock(options.runtimeLock ?? fileURLToPath(runtimeLockUrl));
+  const lockPath = options.runtimeLock ?? fileURLToPath(runtimeLockUrl);
+  const { value: runtimeLock } = await readRuntimeLock(lockPath);
   const model = runtimeLock.models?.find((candidate) => candidate.id === options.modelId);
   if (!model) throw new Error(`unknown runtime model: ${options.modelId}`);
-  const manifest = await validatePublishDirectory(options.directory, model, runtimeLock);
-  const info = await modelInfo(model.convertedRepository);
-  if (info.private === true || info.gated === true || info.gated === "auto" || info.gated === "manual") {
-    throw new Error(`hosted repository must be public and ungated: ${model.convertedRepository}`);
-  }
-  if (!options.upload) {
+  if (options.record !== null) {
+    const info = publicRepository(await modelInfo(model.convertedRepository, options.record), model);
+    if (info.sha !== options.record) {
+      throw new Error(`${model.convertedRepository} has no commit ${options.record}`);
+    }
+    const servedPaths = new Set((info.siblings ?? []).map((sibling) => sibling.rfilename));
+    const recorded = await recordPublishedModel(lockPath, options.modelId, options.directory, options.record, { servedPaths });
     console.log(JSON.stringify({
-      checked: model.convertedRepository,
-      files: manifest.files.length,
-      bytes: manifest.files.reduce((sum, file) => sum + file.bytes, 0),
-      currentRevision: info.sha,
+      repository: model.convertedRepository,
+      revision: options.record,
+      files: recorded.files.length,
+      weightsSha256: recorded.weightsSha256,
+      runtimeLock: lockPath,
     }));
     return;
   }
+  const checked = await validatePublishDirectory(options.directory, model);
+  const info = publicRepository(await modelInfo(model.convertedRepository), model);
+  const summary = {
+    repository: model.convertedRepository,
+    weightFormat: model.weightFormat,
+    files: checked.files.length,
+    bytes: checked.files.reduce((sum, file) => sum + file.bytes, 0),
+    weightsSha256: checked.weightsSha256,
+  };
+  if (!options.upload) {
+    console.log(JSON.stringify({ ...summary, checked: true, currentRevision: info.sha }));
+    return;
+  }
+  // The upload adds this format's files; earlier revisions keep serving what they published to the
+  // builds that read them there. The catalog lists only this format's files.
   const uploaded = await exec("hf", [
     "upload",
     model.convertedRepository,
@@ -250,36 +134,34 @@ async function main() {
     ".",
     "--type",
     "model",
+    ...PUBLISH_SIDECARS.flatMap((name) => ["--exclude", name]),
     "--commit-message",
-    `publish ${options.modelId} browser runtime`,
+    `publish ${options.modelId} ${model.weightFormat} weights`,
     "--format",
     "json",
   ], { encoding: "utf8" });
   const revision = uploadCommitRevision(uploaded.stdout, model.convertedRepository);
-  console.log(JSON.stringify({ repository: model.convertedRepository, revision }));
+  await writeRuntimeLock(lockPath, publishedRuntimeLock(runtimeLock, options.modelId, {
+    convertedRevision: revision,
+    weightsSha256: checked.weightsSha256,
+  }));
+  console.log(JSON.stringify({ ...summary, revision, runtimeLock: lockPath }));
 }
 
-async function modelInfo(repository) {
+async function modelInfo(repository, revision = null) {
   const response = await exec("hf", [
     "models", "info", repository,
-    "--expand", "sha,private,gated", "--format", "json",
+    ...(revision === null ? [] : ["--revision", revision]),
+    "--expand", "sha,private,gated,siblings", "--format", "json",
   ], { encoding: "utf8" });
   return JSON.parse(response.stdout);
 }
 
-async function sha256(path) {
-  return fileDigest(path, "sha256");
-}
-
-async function fileDigest(path, algorithm) {
-  const digest = createHash(algorithm);
-  for await (const chunk of createReadStream(path)) digest.update(chunk);
-  return digest.digest("hex");
-}
-
-async function requireDirectory(path) {
-  const info = await lstat(path);
-  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("publish source is not a regular directory");
+function publicRepository(info, model) {
+  if (info.private === true || info.gated === true || info.gated === "auto" || info.gated === "manual") {
+    throw new Error(`hosted repository must be public and ungated: ${model.convertedRepository}`);
+  }
+  return info;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

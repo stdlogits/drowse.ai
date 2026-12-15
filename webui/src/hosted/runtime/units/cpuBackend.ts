@@ -1,7 +1,8 @@
-// The CPU fp32 reference of hook ABI v6's device surface (`BrowserBlockSitesBackend`, B1 §2-§6)
-// over dense weights: plain loops, B1 §4.1's formulas. Test-only. It lets the host ports run
-// end to end without a GPU (the fixture runtime), and is the reference B4's kernels answer to.
-// Nothing in the hosted app imports it.
+// The CPU fp32 reference of the block-sites device surface (`BrowserBlockSitesBackend`, B1 §2-§6)
+// over dense weights: plain loops, B1 §4.1's formulas. Test and fixture only. It lets the host
+// ports run end to end without a GPU (the fixture runtime), and is the reference an engine's
+// block-sites kernels answer to. It reads; it does not steer (a replay's frames are checked and
+// otherwise ignored, and no gate is scored).
 import {
   activityStateLayout,
   anatomyTapLayout,
@@ -9,12 +10,15 @@ import {
   i32Tensor,
   initialActivityState,
   requireTensorShape,
+  STANDARD_BLOCK_SITES_LIMITS,
   UnsupportedBlockError,
   validateBlockSitesCapabilities,
+  validateReplayRequest,
   type BlockSitesActivityRequest,
   type BlockSitesCapabilities,
   type BlockSitesEmbeddingStatistics,
   type BlockSitesForwardReadback,
+  type BlockSitesLimits,
   type BlockSitesLensLayer,
   type BlockSitesReplayRequest,
   type BlockSitesReplayResult,
@@ -30,32 +34,17 @@ import {
   type LensSite,
   type UnitWeightRowsKind,
 } from "../modelBackend";
-import {
-  hasStructuredUnitSection,
-  initialStructuredHookState,
-  runStructuredHookLayer,
-  runStructuredUnitSite,
-  structuredUnitSectionLayout,
-  type StructuredHookControlState,
-  type StructuredHookProgramBuffers,
-  type StructuredHookState,
-} from "../structuredHookProgram";
-import {
-  BLOCK_SITES_EXACT_READOUT_ABI,
-  BLOCK_SITES_HOOK_ABI,
-  BLOCK_SITES_RUNTIME_ABI,
-  isLocalAttentionLayer,
-  UNIT_POSITIONS_FROM,
-  type StructuredHookCapacityProfile,
-} from "../structuredHookProfile";
+import { isLocalAttentionLayer, UNIT_POSITIONS_FROM } from "./blockSpec";
 import { DenseSequence, finalLogits, rmsNorm, rmsScale, type DenseModelWeights } from "./denseModel";
 
 export interface CpuBlockSitesOptions {
-  readonly profile: StructuredHookCapacityProfile;
   readonly contextTokens: number;
   readonly prefillChunkSize?: number;
-  /** The refusal a residual profile answers with (a lock's `unitRefusal`). */
-  readonly unitRefusal?: string;
+  /** The surface's bounds; the standard ones when absent. */
+  readonly limits?: BlockSitesLimits;
+  /** Serve the model as one without unit sites, answering this refusal (native
+   *  `UnsupportedBlockError`'s text) from every unit member. */
+  readonly unitRefusal?: string | null;
 }
 
 interface StoredResident {
@@ -91,7 +80,7 @@ const sum = (n: number, f: (i: number) => number): number => {
   return s;
 };
 
-/** The CPU reference backend over `model` under a `standard-v5` (or residual) profile. */
+/** The CPU reference backend over `model` (without unit sites when `options.unitRefusal`). */
 export function cpuBlockSitesBackend(
   model: DenseModelWeights,
   options: CpuBlockSitesOptions,
@@ -104,19 +93,17 @@ export function cpuBlockSitesBackend(
   const KV = spec.nKvHeads;
   const hd = spec.headDim;
   const F = spec.dFF;
-  const units = options.profile.unitSites === 1;
+  const units = (options.unitRefusal ?? null) === null;
+  const limits = options.limits ?? STANDARD_BLOCK_SITES_LIMITS;
   const capabilities = validateBlockSitesCapabilities({
-    hookAbi: BLOCK_SITES_HOOK_ABI,
-    runtimeAbi: BLOCK_SITES_RUNTIME_ABI,
-    exactReadoutAbi: BLOCK_SITES_EXACT_READOUT_ABI,
-    profile: options.profile,
+    limits,
     layerCount: L,
     hiddenSize: d,
     vocabSize: V,
     contextTokens: options.contextTokens,
     prefillChunkSize: options.prefillChunkSize ?? 2048,
     blockSpec: units ? spec : null,
-    unitRefusal: units ? null : options.unitRefusal ?? "the reference model's blocks are not dense",
+    unitRefusal: units ? null : options.unitRefusal!,
   });
   const residents = new Map<string, StoredResident>();
   let serial = 0;
@@ -221,17 +208,18 @@ export function cpuBlockSitesBackend(
     return order.slice(0, k);
   };
   const checkK = (k: number) => {
-    if (!Number.isSafeInteger(k) || k < 1 || k > options.profile.maxLensReadTopK) {
-      throw new RangeError(`k must be in [1, ${options.profile.maxLensReadTopK}]`);
+    if (!Number.isSafeInteger(k) || k < 1 || k > limits.maxLensReadTopK) {
+      throw new RangeError(`k must be in [1, ${limits.maxLensReadTopK}]`);
     }
   };
 
   // ------------------------------------------------------------------ replay ---
   const openReplay = async (request: BlockSitesReplayRequest): Promise<BrowserBlockSitesReplay> => {
     requireUnits();
-    const program = request.program;
+    validateReplayRequest(capabilities, request);
+    const controls = request.program?.controls.length ?? 0;
+    const tokenCount = request.tokenCount ?? options.contextTokens;
     const sequence = new DenseSequence(model, options.contextTokens);
-    const hookState: StructuredHookState | null = program ? initialStructuredHookState(program) : null;
     const anatomy = request.anatomyPosition === null ? null : new Float32Array(L * anatomyTapLayout(d, spec).stride);
     const layout = anatomyTapLayout(d, spec);
     const activity = request.activity;
@@ -254,40 +242,13 @@ export function cpuBlockSitesBackend(
     };
     const forward = async (segment: BlockSitesReplaySegment): Promise<BlockSitesForwardReadback> => {
       if (!open) throw new Error("The replay is closed");
-      const controls: StructuredHookControlState | null = program ? segment.controls : null;
-      const active = program && controls
-        ? { ...program, affineActive: controls.affineActive, curveActive: controls.curveActive, ...(controls.unitActive ? { unitActive: controls.unitActive } : {}) }
-        : null;
+      if (segment.frame.length !== controls) {
+        throw new TypeError(`A replay frame has one byte per control (${controls}), got ${segment.frame.length}`);
+      }
       const first = sequence.length;
       const T = segment.tokenIds.length;
-      const probes = new Float32Array(L * (program?.profile.maxProbes ?? 1));
-      const taps = program && hasStructuredUnitSection(program) ? new Float32Array(options.profile.maxUnitTaps) : null;
-      const geometryWidth = program ? program.profile.maxGeometryProbes * program.profile.geometryOutputStride : 0;
-      const geometry = program?.geometryActive !== undefined ? new Float32Array(L * geometryWidth) : null;
-      const hidden = program?.hiddenCapture === true ? new Float32Array(L * d) : null;
-      const prefill = first === 0 || T > 1;
+      if (first + T > tokenCount) throw new RangeError(`The replay was sized to ${tokenCount} positions`);
       sequence.forward(segment.tokenIds, {
-        head: active && hasStructuredUnitSection(active)
-          ? (layer, z, positions) => runStructuredUnitSite(active, layer, "z", z, positions)
-          : undefined,
-        neuron: active && hasStructuredUnitSection(active)
-          ? (layer, act, positions) => runStructuredUnitSite(active, layer, "act", act, positions)
-          : undefined,
-        postBlock: active
-          ? (layer, outPre) => {
-              const out = new Float32Array(outPre.length);
-              for (let t = 0; t < T; t += 1) {
-                const result = runStructuredHookLayer(active, hookState!, layer, outPre.subarray(t * d, (t + 1) * d), { decode: !prefill });
-                out.set(result.residual, t * d);
-                if (t === T - 1) {
-                  probes.set(result.probes, layer * active.profile.maxProbes);
-                  if (geometry !== null && result.geometry !== undefined) geometry.set(result.geometry, layer * geometryWidth);
-                  hidden?.set(result.residual, layer * d);
-                }
-              }
-              return out;
-            }
-          : undefined,
         capture(layer, site) {
           for (let t = 0; t < T; t += 1) {
             const position = first + t;
@@ -345,38 +306,15 @@ export function cpuBlockSitesBackend(
               });
             }
           }
-          if (taps && active && T > 0) {
-            const { meta } = structuredUnitSectionLayout(options.profile, L, hd);
-            const m = active.unitMeta!;
-            const t = T - 1;
-            for (let e = m[meta.tapNeuronOffsets.offset + layer]; e < m[meta.tapNeuronOffsets.offset + layer + 1]; e += 1) {
-              taps[m[meta.tapNeuronSlot.offset + e]] = site.act[t * F + m[meta.tapNeuronIndex.offset + e]];
-            }
-            for (let e = m[meta.tapHeadOffsets.offset + layer]; e < m[meta.tapHeadOffsets.offset + layer + 1]; e += 1) {
-              taps[m[meta.tapHeadSlot.offset + e]] = headNorm(layer, m[meta.tapHeadIndex.offset + e], site.z, t * H * hd, site.attnO, t * d);
-            }
-          }
         },
       });
-      // The oracle has no J-lens dictionary: a kind-3 slot reads NaN, so a gate on it refuses.
-      if (program) {
-        for (let slot = 0; slot < probes.length; slot += 1) {
-          if (program.probeKind[slot] === 3) probes[slot] = Number.NaN;
-        }
-      }
-      return {
-        measurements: f32Tensor(probes, [L, program?.profile.maxProbes ?? 1]),
-        unitTaps: taps ? f32Tensor(taps, [taps.length]) : null,
-        geometry: geometry === null ? null : f32Tensor(geometry, [L, program!.profile.maxGeometryProbes, program!.profile.geometryOutputStride]),
-        hidden: hidden === null ? null : f32Tensor(hidden, [L, d]),
-      };
+      return { gateScores: null };
     };
     return {
       forward,
       async finish(): Promise<BlockSitesReplayResult> {
         open = false;
-        // The bridge's rule: a replay finishes having fed every position it was sized to.
-        const tokenCount = request.tokenCount ?? options.contextTokens;
+        // A replay finishes having fed every position it was sized to.
         if (sequence.length !== tokenCount) {
           throw new Error(`REPLAY_INCOMPLETE: ${sequence.length} of ${tokenCount} positions were fed`);
         }
@@ -410,22 +348,6 @@ export function cpuBlockSitesBackend(
   // ------------------------------------------------------------------ surface ---
   const backend: BrowserBlockSitesBackend = {
     capabilities: () => capabilities,
-
-    async bindStructuredProgram(program: StructuredHookProgramBuffers) {
-      if (!hasStructuredUnitSection(program)) return program;
-      requireUnits();
-      const { meta } = structuredUnitSectionLayout(options.profile, L, hd);
-      const m = program.unitMeta!;
-      const tapGrams = new Float32Array(program.tapGrams!.length);
-      let slot = 0;
-      for (let layer = 0; layer < L; layer += 1) {
-        for (let e = m[meta.tapHeadOffsets.offset + layer]; e < m[meta.tapHeadOffsets.offset + layer + 1]; e += 1) {
-          tapGrams.set(gramOf(headWrite(layer, m[meta.tapHeadIndex.offset + e])), slot * hd * hd);
-          slot += 1;
-        }
-      }
-      return { ...program, tapGrams };
-    },
 
     async residentHeadGrams() {
       requireUnits();

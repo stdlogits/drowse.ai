@@ -2,16 +2,13 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
+import { catalogRuntimeLock } from "./hosted-runtime-identity.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const runtimeLock = JSON.parse(
   await readFile(new URL("../../browser-runtime/runtime-lock.json", import.meta.url), "utf8"),
 );
-const distributionLock = JSON.parse(
-  await readFile(new URL("../../browser-runtime/distribution-lock.json", import.meta.url), "utf8"),
-);
 runtimeLock.status = "verified";
-distributionLock.status = "verified";
 const server = await createServer({
   root,
   configFile: false,
@@ -21,8 +18,8 @@ const server = await createServer({
     name: "verified-release-fixtures",
     enforce: "pre",
     transform(source, id) {
-      if (id.endsWith("/runtimeLock.ts") || id.endsWith("/distributionConfig.ts")) {
-        return source.replace(/\b(?:runtimeLock|distributionLock)\.status\b/gu, '"verified"');
+      if (id.endsWith("/runtimeLock.ts")) {
+        return source.replace(/\bruntimeLock\.status\b/gu, '"verified"');
       }
     },
   }],
@@ -62,7 +59,7 @@ function capabilities(overrides = {}) {
       calibrationScore: 10,
     },
     deviceSignature: "fixture-device",
-    runtimeVersion: runtimeLock.runtimeAbi,
+    runtimeVersion: `melatonin ${runtimeLock.engine.melatoninVersion} · drowse-core ${runtimeLock.engine.drowseCoreVersion}`,
     issues: [],
     operations: {
       download: { available: true, reasons: [] },
@@ -86,12 +83,11 @@ function model(id, language = "en") {
     displayName: id,
     description: "policy fixture",
     sourceUrl: "https://huggingface.co/fixture/model",
-    license: "Apache-2.0",
+    license: { name: "Apache-2.0", url: "https://huggingface.co/a9lim/drowse-web-fixture/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/LICENSE.model", notice: null },
     languages: [language],
     variants: [{
       id: `variant-${id}`,
       tier: "balanced",
-      structuredHookProfile: "standard-v5",
       contextProfiles: [{
         contextTokens: 2048,
         bindingSha256: "b".repeat(64),
@@ -106,6 +102,7 @@ function model(id, language = "en") {
       requirements: { features: [], limits: {} },
       runtimeIdentity: {},
       runtimeIdentitySha256,
+      modelIdentitySha256: runtimeIdentitySha256,
       files: [],
       packs: [],
     }],
@@ -294,11 +291,11 @@ try {
 
   assert.equal(
     capabilityModule.generationReleaseIssue(false, false).code,
-    "CUSTOM_MLC_BACKEND_UNAVAILABLE",
+    "BROWSER_BACKEND_UNAVAILABLE",
   );
   assert.equal(
     capabilityModule.generationReleaseIssue(true, false).code,
-    "CUSTOM_MLC_BACKEND_UNINTEGRATED",
+    "BROWSER_BACKEND_UNINTEGRATED",
   );
   assert.equal(capabilityModule.generationReleaseIssue(true, true), null);
   assert.equal(authoringModule.BROWSER_AUTHORING_IMPLEMENTATION_INTEGRATED, true);
@@ -324,20 +321,9 @@ try {
     ...authoringReady,
     modelBackendIntegrated: false,
   }), false);
-  assert.equal(
-    capabilityModule.structuredHookProfilesSupportSubspaceTrails(["standard-v5", "standard-v5-residual"]),
-    true,
-  );
-  assert.equal(
-    capabilityModule.structuredHookProfilesSupportSubspaceTrails(["unknown-profile"]),
-    false,
-  );
-  assert.equal(
-    capabilityModule.structuredHookProfilesSupportSubspaceTrails(
-      runtimeLock.models.map((entry) => entry.structuredHookProfile),
-    ),
-    true,
-  );
+  // melatonin's curved kernel fits and reads up to four intrinsic dimensions on every model.
+  assert.equal(capabilityModule.MELATONIN_MAX_INTRINSIC_DIM, 4);
+  assert.match(capabilityModule.browserRuntimeVersion(), /^melatonin \d+\.\d+\.\d+ · drowse-core \d+\.\d+\.\d+$/);
   console.log("ok - generation readiness reports the exact missing runtime requirement");
 
   const installed = model("installed");
@@ -383,7 +369,13 @@ try {
   assert.equal(ranked[0].variant.id, faster.variants[0].id);
   console.log("ok - local decode speed ranks before browser language");
 
-  assert.equal(runtimeLockModule.BROWSER_RUNTIME_LOCK.runtimeAbi, runtimeLock.runtimeAbi);
+  assert.deepEqual(runtimeLockModule.BROWSER_RUNTIME_LOCK.engine, runtimeLock.engine);
+  // The lock the app checks its catalog against is the tools' (hosted-runtime-identity.mjs): the
+  // engine and the published models.
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(runtimeLockModule.CATALOG_RUNTIME_LOCK)),
+    catalogRuntimeLock(runtimeLock),
+  );
 
   const restoreCryptoWithoutRandomUuid = replaceGlobal("crypto", {
     getRandomValues(bytes) {
@@ -438,7 +430,7 @@ try {
   try {
     const result = await new capabilityModule.BrowserCapabilityChecker().check();
     assert.equal(opfs.files.size, 0);
-    assert.equal(result.runtimeVersion, runtimeLock.runtimeAbi);
+    assert.equal(result.runtimeVersion, capabilityModule.browserRuntimeVersion());
     assert.equal(result.limits.manifoldFitMaxIntrinsicDim, 4);
     assert.equal(result.crossOriginIsolated, true);
     assert.equal(result.broadcastChannel, true);
@@ -456,9 +448,9 @@ try {
     ));
     assert.equal(
       result.operations.download.reasons.some(
-        ({ code }) => code === "SIGNED_DISTRIBUTION_UNAVAILABLE",
+        ({ code }) => code === "BROWSER_RUNTIME_UNPUBLISHED",
       ),
-      distributionLock.status !== "verified" || runtimeLock.status !== "verified",
+      runtimeLock.status !== "verified",
     );
     assert.ok(
       result.issues.some(

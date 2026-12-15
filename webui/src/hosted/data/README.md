@@ -4,15 +4,12 @@
 
 The probabilities are the runtime's sampling probabilities after temperature, with top-p 1 and no top-k cutoff. They are not raw logits, trait scores, or probabilities of whole sentences. Alternative lists can omit special tokens; the UI groups all unlisted probability mass together and includes the generated token when it is outside the leading alternatives.
 
-To record again, supply a verified closure containing `runtime-lock.json`, `model/hosted-artifacts.json`, and `core/hosted-pack-artifacts.json`, with all referenced payload files present:
+The recorder ran on the MLC runtime and was retired with it; a new recording needs a recorder on melatonin. Do not hand-edit generated wording, token identities, or log probabilities. The identity describes the actual local recording closure (the MLC runtime it ran on), not an attestation that it is the currently published hosted model.
 
 ```sh
 cd webui
-node scripts/record-landing-demo.mjs <closure-directory> <recording-output.json>
 node scripts/recorded-demo.test.mjs
 ```
-
-The recorder requires Chrome with hardware WebGPU and verifies local payload sizes and hashes before loading. Review new outputs before replacing the preset. Do not hand-edit generated wording, token identities, or log probabilities. The identity describes the actual local recording closure, not an attestation that it is the currently published hosted model.
 
 # Recorded 404 messages
 
@@ -24,11 +21,9 @@ Deduplication uses the exact reply after trimming outside whitespace. Each uniqu
 
 Highlights use the same monotonic surprise ramp as the chat UI. The detail card reports surprisal as `-log2(p)` in bits, from the recorded **post-temperature, post-top-k/top-p sampling probability**. It is not a raw model probability or a whole-sentence probability.
 
+The recording was made on the MLC runtime; its recorder and preparation step (which required 50 distinct seeds, natural EOS completion, exact text/token reconstruction, and valid probabilities) were retired with it. The UI recording download preserves all 50 original outputs.
+
 ```sh
 cd webui
-node scripts/record-not-found.mjs <model-directory> <recording-output.json>
-node scripts/prepare-not-found.mjs <recording-output.json>
 node scripts/not-found-recording.test.mjs
 ```
-
-The model directory must include `hosted-artifacts.json` and every referenced file. The recorder verifies all file sizes and SHA-256 values before generation. The preparation step requires 50 distinct seeds, natural EOS completion, exact text/token reconstruction, and valid probabilities. The UI recording download preserves all 50 original outputs.

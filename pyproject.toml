@@ -22,4 +22,3 @@ ignore = ["E501", "E741", "E402", "E731"]
 [tool.ruff.lint.per-file-ignores]
 # Build, validation, and catalog tools report progress on stdout.
 "browser-runtime/*.py" = ["T20"]
-"browser-runtime/forks/*.py" = ["T20"]

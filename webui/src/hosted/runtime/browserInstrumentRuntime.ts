@@ -14,12 +14,15 @@ import type {
 } from "@stdlogits/drowse/webui/lib/types";
 import type { BrowserFeasibilityCorePackCompiler } from "./browserCorePack";
 import type { BrowserJlensRuntimeResolver } from "./browserInstrumentPacks";
-import { BROWSER_EXACT_READOUT_TOP_K_CAPACITY, type WebLlmLiveInstruments } from "./webLlmGeneration";
+import {
+  BROWSER_EXACT_READOUT_TOP_K_CAPACITY,
+} from "./generationPlan";
 import { loadSaeDescription } from "@stdlogits/drowse/webui/lib/saeDescriptions";
 import { UnsupportedBlockError } from "./modelBackend";
 import { isUnitsServiceMethod, type BrowserUnitsService, type UnitsPackSource } from "./units/unitsService";
 import { compilerUnitsPackSource } from "./units/packSource";
-import { DEFAULT_LENS_BAND, type LensBand } from "./units/lensReads";
+import { DEFAULT_LENS_BAND, LensNotFittedError, type LensBand } from "./units/lensReads";
+import { noLensText } from "./units/referenceContext";
 
 type TokenLookup = (
   nodeId: string,
@@ -31,6 +34,16 @@ export interface BrowserTokenReplayRequest {
   nodeId: string;
   rawIndex: number;
   options: TokenReadoutOptions;
+  /** An R-lens readout's layers, resolved against the fitted lens. */
+  layers?: number[];
+}
+
+/** What the engine reads live beyond geometry (the melatonin backend's resident readouts): which
+ *  families it can serve, and how to free a family's device state. */
+export interface BrowserLiveReadouts {
+  readonly lens: boolean;
+  readonly sae: boolean;
+  release(family: "lens" | "sae"): void;
 }
 
 type TokenReplay = (
@@ -44,32 +57,23 @@ export class BrowserInstrumentRuntime {
   private units: BrowserUnitsService | null = null;
   /** Per-token unit readings (native `UnitsInstrument` live, on by default). */
   private unitsLive = true;
+  private readouts: BrowserLiveReadouts | null = null;
+  /** The R-lens live readout's layers (null: every fitted layer), or null when it is off. */
+  private lensLive: { layers: number[] | null } | null = null;
+  private saeLive = false;
 
   constructor(
     private compiler: BrowserFeasibilityCorePackCompiler,
     private readonly jlensResolver: BrowserJlensRuntimeResolver | null = null,
     private readonly contextBindingSha256: string | null = null,
-    enableLiveReadout = true,
     /** The S→R crossover band the units reads weigh by (native `session.lens.band`): the
      *  default, unless a harness sets another. */
     private readonly lensBand: LensBand = DEFAULT_LENS_BAND,
-  ) {
-    const descriptor = this.compiler.instrumentDescriptor();
-    if (
-      enableLiveReadout &&
-      this.jlensResolver !== null &&
-      descriptor.jlens !== null
-    ) {
-      this.compiler.setInstrumentLive("lens", true);
-    }
-    if (enableLiveReadout && descriptor.sae !== null) {
-      this.compiler.setInstrumentLive("sae", true);
-    }
-  }
+  ) {}
 
   async replaceCompiler(compiler: BrowserFeasibilityCorePackCompiler): Promise<void> {
     if (compiler === this.compiler) return;
-    const live = this.compiler.instrumentLiveState();
+    const geometryLive = this.compiler.geometryLiveEnabled();
     const probes = this.compiler.listProbes();
     const lensWords = probes
       .filter((probe): probe is Extract<ProbeInfo, { family: "lens" }> =>
@@ -83,14 +87,21 @@ export class BrowserInstrumentRuntime {
       if (probe.family === "lens" && probe.namespace === "slens") await compiler.prepareUnitProbe(`slens/${probe.word}`);
       compiler.attachProbe(probeRefreshRequest(probe));
     }
-    compiler.setInstrumentLive("geometry", live.geometry);
-    compiler.setInstrumentLive("lens", live.lens, live.lensLayers ?? undefined);
-    compiler.setInstrumentLive("sae", live.sae);
+    compiler.setGeometryLive(geometryLive);
     this.compiler = compiler;
   }
 
   configureTokenReplay(replay: TokenReplay | null): void {
     this.tokenReplay = replay;
+  }
+
+  /** The engine's live lens and SAE readouts. Each family the engine serves starts live when its
+   *  pack is installed, every fitted layer for the lens (`drowse serve` turns both on). */
+  configureReadouts(readouts: BrowserLiveReadouts | null): void {
+    this.readouts = readouts;
+    const descriptor = this.compiler.instrumentDescriptor();
+    this.lensLive = readouts?.lens === true && descriptor.jlens !== null ? { layers: null } : null;
+    this.saeLive = readouts?.sae === true && descriptor.sae !== null;
   }
 
   /** The units members (`tokenAnatomy`, `unitActivity`, `unitRead`, `unitTop`, `unitFind`,
@@ -128,11 +139,42 @@ export class BrowserInstrumentRuntime {
     }
   }
 
+  /** Whether each token carries the R-lens readout and the attached `jlens/` and `slens/`
+   *  probes' readings (native's lens live switch). */
+  lensLiveEnabled(): boolean {
+    return this.lensLive !== null && this.lensServed();
+  }
+
+  /** The layers the live R-lens readout reads, or null for every fitted one. */
+  lensLiveLayers(): number[] | null {
+    return this.lensLive?.layers === null || this.lensLive === null ? null : [...this.lensLive.layers];
+  }
+
+  /** Whether each token carries the SAE readout and the attached `sae/` probes' readings (native's
+   *  SAE live switch). */
+  saeLiveEnabled(): boolean {
+    return this.saeLive && this.saeServed();
+  }
+
   hasLiveReadout(): boolean {
-    const live = this.compiler.instrumentLiveState();
-    return live.lens || live.sae || this.compiler.listProbes().some((probe) =>
-      probe.family !== "geometry" || live.geometry
-    );
+    if (this.lensLiveEnabled() || this.saeLiveEnabled()) return true;
+    const geometryLive = this.compiler.geometryLiveEnabled();
+    return this.compiler.listProbes().some((probe) => probe.family !== "geometry" || geometryLive);
+  }
+
+  /** The engine reads the installed R lens live. */
+  private lensServed(): boolean {
+    return this.readouts?.lens === true && this.compiler.instrumentDescriptor().jlens !== null;
+  }
+
+  private saeServed(): boolean {
+    return this.readouts?.sae === true && this.compiler.instrumentDescriptor().sae !== null;
+  }
+
+  /** The live layers native reports: the selection, else every fitted layer. */
+  private lensLiveState(): { enabled: boolean; layers: number[] | null } {
+    if (!this.lensLiveEnabled()) return { enabled: false, layers: null };
+    return { enabled: true, layers: this.lensLiveLayers() ?? [...this.compiler.instrumentDescriptor().jlens!.layers] };
   }
 
   jlensFitted(): boolean {
@@ -147,37 +189,25 @@ export class BrowserInstrumentRuntime {
     return this.compiler.probeHashes();
   }
 
-  /** Whether the generation loop fills the units channel (B4): a configured service and the
-   *  family live. */
+  /** Whether the generation loop fills the units channel (B4): the family served and live. */
   unitsLiveEnabled(): boolean {
-    return this.units !== null && this.unitsLive;
+    return this.unitsServed() && this.unitsLive;
   }
 
-  /** What a generation's units channel and `slens/` reads take (B1 §2.2, §5.1): the attached
-   *  unit probes, whether the units and lens families are live, and the S read over a
-   *  forward's `[L, d]` capture through the units service. Null without a service (a program
-   *  then has neither unit taps nor `slens/` probes). */
-  liveInstruments(): WebLlmLiveInstruments | null {
-    const units = this.units;
-    if (units === null) return null;
-    return {
-      unitProbes: new Set(this.compiler.listProbes().flatMap((probe) =>
-        probe.family === "units" ? [probe.name] : []
-      )),
-      unitsLive: this.unitsLiveEnabled(),
-      lensLive: this.compiler.instrumentLiveState().lens,
-      slensReads: (hidden, probes) => units.slensReads(hidden, probes),
-    };
+  /** Whether the units family is served: a configured units service, or (on melatonin, which has
+   *  none) a compiler that reads unit probes off the core pack's neutral unit statistics. Its
+   *  live switch and family block follow. */
+  private unitsServed(): boolean {
+    return this.units !== null || this.compiler.unitsReadable();
   }
 
   blocks(): InstrumentFamilyBlock[] {
     const descriptor = this.compiler.instrumentDescriptor();
-    const live = this.compiler.instrumentLiveState();
     const probes = this.compiler.listProbes();
-    // Native `family_block("units")` once the model load configured the units service: no
-    // source (the model's own parts); no preparations (the browser fetches no unit catalogs);
-    // no token readout (the units channel rides generation and the anatomy replay).
-    const units: InstrumentFamilyBlock[] = this.units === null ? [] : [{
+    // Native `family_block("units")` wherever the family is served (`unitsServed`): no source
+    // (the model's own parts); no preparations (the browser fetches no unit catalogs); no token
+    // readout (the units channel rides generation and the anatomy replay).
+    const units: InstrumentFamilyBlock[] = !this.unitsServed() ? [] : [{
       family: "units",
       live: { enabled: this.unitsLive },
       source: null,
@@ -187,7 +217,7 @@ export class BrowserInstrumentRuntime {
     return [
       {
         family: "geometry",
-        live: { enabled: live.geometry },
+        live: { enabled: this.compiler.geometryLiveEnabled() },
         source: null,
         probes: probes.filter((probe) => probe.family === "geometry").map((probe) => probe.name),
         capabilities: {
@@ -197,25 +227,24 @@ export class BrowserInstrumentRuntime {
           source_switch: false,
         },
       },
+      // A token readout answers from the token's captured envelope (the family live when it was
+      // generated) or replays the token with the family's readout on.
       {
         family: "lens",
-        live: {
-          enabled: live.lens,
-          layers: live.lens ? live.lensLayers : null,
-        },
+        live: this.lensLiveState(),
         source: descriptor.jlens?.source ?? null,
         probes: probes.filter((probe) => probe.family === "lens").map((probe) => probe.name),
         capabilities: {
           sources: descriptor.jlens !== null,
           preparations: [],
-          token_readout: this.tokenReplay !== null && descriptor.jlens !== null,
+          token_readout: this.lensServed() && (this.lensLiveEnabled() || this.tokenReplay !== null),
           source_switch: this.lensSources().length > 1,
         },
       },
       {
         family: "sae",
         live: {
-          enabled: live.sae,
+          enabled: this.saeLiveEnabled(),
           layer: descriptor.sae?.layer ?? null,
           source: descriptor.sae?.source ?? null,
         },
@@ -224,7 +253,7 @@ export class BrowserInstrumentRuntime {
         capabilities: {
           sources: descriptor.sae !== null,
           preparations: [],
-          token_readout: this.tokenReplay !== null && descriptor.sae !== null,
+          token_readout: this.saeServed() && (this.saeLiveEnabled() || this.tokenReplay !== null),
           source_switch: false,
         },
       },
@@ -254,7 +283,9 @@ export class BrowserInstrumentRuntime {
     if (method === "saeFeaturesMetadata") return this.saeFeaturesMetadata(args);
     if (isUnitsServiceMethod(method)) {
       if (this.units === null) {
-        return Promise.reject(new UnsupportedBlockError("the loaded model library predates hook ABI block-sites-v6"));
+        return Promise.reject(new UnsupportedBlockError(
+          "unit sites (anatomy, activity, attention patterns) do not run on the melatonin engine yet",
+        ));
       }
       return this.units.request(method, args, {
         lensProbes: this.compiler.listProbes().filter((probe) => probe.family === "lens"),
@@ -343,7 +374,7 @@ export class BrowserInstrumentRuntime {
   }
 
   private setLive(args: unknown[]): unknown {
-    if (args[0] === "units" && this.units !== null) {
+    if (args[0] === "units" && this.unitsServed()) {
       // Native `UnitsInstrument.set_live`: all or nothing, no extras.
       const body = record(args[1], "instrument live settings");
       if (typeof body.enabled !== "boolean") {
@@ -369,6 +400,11 @@ export class BrowserInstrumentRuntime {
         `${family} live does not accept ${extras.sort().join(", ")}`,
       );
     }
+    if (family === "geometry") {
+      this.compiler.setGeometryLive(body.enabled);
+      return this.blocks().find((block) => block.family === family)!.live;
+    }
+    const descriptor = this.compiler.instrumentDescriptor();
     if (family === "lens") {
       const hasLayers = body.layers !== undefined && body.layers !== null;
       if (!body.enabled && hasLayers) {
@@ -377,10 +413,24 @@ export class BrowserInstrumentRuntime {
           "R-lens live disable does not accept layers",
         );
       }
-      const layers = liveLensLayers(body.layers);
-      this.compiler.setInstrumentLive("lens", body.enabled, layers);
+      const requested = liveLensLayers(body.layers);
+      if (!body.enabled) {
+        this.lensLive = null;
+        this.readouts?.release("lens");
+        return this.lensLiveState();
+      }
+      if (descriptor.jlens === null) throw instrumentError("JLENS_PACK_UNAVAILABLE", "Install the compatible R-lens pack first");
+      if (!this.lensServed()) throw liveReadoutUnavailable();
+      this.lensLive = { layers: requested === undefined ? null : fittedLiveLayers(requested, descriptor.jlens.layers) };
+      return this.lensLiveState();
+    }
+    if (!body.enabled) {
+      this.saeLive = false;
+      this.readouts?.release("sae");
     } else {
-      this.compiler.setInstrumentLive(family, body.enabled);
+      if (descriptor.sae === null) throw instrumentError("SAE_PACK_UNAVAILABLE", "Install the compatible SAE pack first");
+      if (!this.saeServed()) throw liveReadoutUnavailable();
+      this.saeLive = true;
     }
     return this.blocks().find((block) => block.family === family)!.live;
   }
@@ -410,30 +460,32 @@ export class BrowserInstrumentRuntime {
     return { sources: [] };
   }
 
+  /** Switch the active R-lens pack: its descriptor, the attached `jlens/` probes' directions and
+   *  the resident lens change, and the live readout turns back on over every layer the new source
+   *  fitted (native `activate_lens_source`), which `live_layers` answers. */
   private async setLensSource(args: unknown[]): Promise<{ source: string; live_layers: number[] }> {
     const source = nonemptyString(args[0], "R-lens source");
-    if (this.jlensResolver === null || this.jlensResolver.setJlensDictionary === undefined) {
+    const resolver = this.jlensResolver;
+    if (resolver === null) {
       throw instrumentError(
         "JLENS_SOURCE_SWITCH_UNAVAILABLE",
-        "The browser model runtime cannot replace the active R-lens dictionary",
+        "The browser model runtime cannot resolve R-lens tokens",
       );
     }
     const previousSource = this.compiler.instrumentDescriptor().jlens?.source ?? null;
     if (previousSource !== source) {
       try {
-        const dictionary = await this.compiler.activateJlensSource(source);
-        await this.jlensResolver.setJlensDictionary(dictionary);
-        await this.compiler.refreshJlensProbes(this.jlensResolver);
+        await this.compiler.activateJlensSource(source);
+        await this.compiler.refreshJlensProbes(resolver);
       } catch (error) {
         if (previousSource !== null) {
           try {
-            const previous = await this.compiler.activateJlensSource(previousSource);
-            await this.jlensResolver.setJlensDictionary(previous);
-            await this.compiler.refreshJlensProbes(this.jlensResolver);
+            await this.compiler.activateJlensSource(previousSource);
+            await this.compiler.refreshJlensProbes(resolver);
           } catch (rollbackError) {
             throw instrumentError(
               "JLENS_SOURCE_SWITCH_ROLLBACK_FAILED",
-              `The R-lens source change failed and the previous GPU dictionary could not be restored: ${
+              `The R-lens source change failed and the previous source could not be restored: ${
                 rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
               }`,
             );
@@ -441,11 +493,12 @@ export class BrowserInstrumentRuntime {
         }
         throw error;
       }
+      this.readouts?.release("lens");
+      await this.resetUnits();
     }
-    if (previousSource !== source) await this.resetUnits();
-    const descriptor = this.compiler.instrumentDescriptor().jlens!;
-    this.compiler.setInstrumentLive("lens", true);
-    return { source, live_layers: [...descriptor.layers] };
+    if (!this.lensServed()) return { source, live_layers: [] };
+    this.lensLive = { layers: null };
+    return { source, live_layers: this.lensLiveState().layers ?? [] };
   }
 
   private lensSources(): ReturnType<BrowserFeasibilityCorePackCompiler["jlensSources"]> {
@@ -525,7 +578,6 @@ export class BrowserInstrumentRuntime {
         );
       }
     }
-    this.compiler.setInstrumentLive(family, true);
     return {
       state: "active",
       family,
@@ -610,6 +662,9 @@ export class BrowserInstrumentRuntime {
     };
   }
 
+  /** A token's readings: what generation captured, else a geometry replay. Lens and SAE
+   *  readings are not live on melatonin, so only a reading a node already carries (a session
+   *  saved before the engine change) is served for those families. */
   private async tokenReadout(
     args: unknown[],
     lookup: TokenLookup,
@@ -619,11 +674,20 @@ export class BrowserInstrumentRuntime {
     const nodeId = nonemptyString(args[1], "node id");
     const rawIndex = nonnegativeInteger(args[2], "raw token index");
     const options = tokenReadoutOptions(args[3]);
-    const selectedLensLayers = replayLayersForFamily(
-      family,
-      options,
-      this.compiler.instrumentDescriptor().jlens?.layers ?? [],
-    );
+    // Native's orders. Lens: `top_k` in [1, 256], then the lens installed (`LensNotFittedError`,
+    // 404), then the layers against the fitted lens. SAE: no layers, then the SAE installed
+    // (`SaeNotLoadedError`, 404), then `top_k` in [1, min(width, 256)].
+    const descriptor = this.compiler.instrumentDescriptor();
+    if (family === "lens") readoutTopK(options.topK, BROWSER_EXACT_READOUT_TOP_K_CAPACITY);
+    if (family === "sae" && options.layers !== undefined) replayLayersForFamily(family, options, []);
+    if (family === "lens" && descriptor.jlens === null) {
+      throw new LensNotFittedError(noLensText("R", this.compiler.sessionModelId()));
+    }
+    if (family === "sae" && descriptor.sae === null) throw saeNotLoaded(this.compiler.sessionModelId());
+    if (family === "sae") {
+      readoutTopK(options.topK, Math.min(descriptor.sae!.features, BROWSER_EXACT_READOUT_TOP_K_CAPACITY));
+    }
+    const layers = replayLayersForFamily(family, options, descriptor.jlens?.layers ?? []);
     const captured = lookup(nodeId, rawIndex);
     const changesCapture = options.steered === false ||
       options.topK !== undefined ||
@@ -632,33 +696,14 @@ export class BrowserInstrumentRuntime {
     if (!changesCapture && captured !== null && captured.instruments[family] !== undefined) {
       return { measurements: captured };
     }
+    if (family === "lens" && !this.lensServed()) throw liveReadoutUnavailable();
+    if (family === "sae" && !this.saeServed()) throw liveReadoutUnavailable();
     if (this.tokenReplay !== null) {
-      const live = this.compiler.instrumentLiveState();
-      const wasLive = live[family];
-      if (family === "lens") {
-        this.compiler.setInstrumentLive("lens", true, selectedLensLayers ?? undefined);
-      } else if (!wasLive) {
-        this.compiler.setInstrumentLive(family, true);
-      }
-      try {
-        const replayed = await this.tokenReplay(
-          { family, nodeId, rawIndex, options },
-          onProgress,
-        );
-        return {
-          measurements: replayEnvelope(replayed, family, options, selectedLensLayers),
-        };
-      } finally {
-        if (family === "lens") {
-          this.compiler.setInstrumentLive(
-            "lens",
-            wasLive,
-            live.lensLayers ?? undefined,
-          );
-        } else if (!wasLive) {
-          this.compiler.setInstrumentLive(family, false);
-        }
-      }
+      const replayed = await this.tokenReplay(
+        { family, nodeId, rawIndex, options, ...(layers === null ? {} : { layers }) },
+        onProgress,
+      );
+      return { measurements: replayEnvelope(replayed, family) };
     }
     throw instrumentError(
       "TOKEN_REPLAY_UNAVAILABLE",
@@ -732,9 +777,7 @@ export interface TokenReadoutOptions {
 
 function replayEnvelope(
   value: MeasurementsEnvelopeJSON,
-  family: InstrumentFamily,
-  options: TokenReadoutOptions,
-  selectedLensLayers: readonly number[] | null,
+  family: "geometry" | "lens" | "sae",
 ): MeasurementsEnvelopeJSON {
   const instrument = value.instruments[family];
   if (instrument === undefined) {
@@ -744,65 +787,6 @@ function replayEnvelope(
     );
   }
   const cloned = structuredClone(instrument);
-  if (family === "lens") {
-    const lens = cloned as NonNullable<MeasurementsEnvelopeJSON["instruments"]["lens"]>;
-    if (!lens.readout?.layers) {
-      throw instrumentError(
-        "TOKEN_REPLAY_UNAVAILABLE",
-        "The browser replay produced no R-lens readout for this token",
-      );
-    }
-    const readout = lens.readout as Required<typeof lens.readout>;
-    const actualLayers = readout.layers.map((row) => row.layer);
-    if (
-      selectedLensLayers !== null &&
-      (actualLayers.length !== selectedLensLayers.length ||
-        actualLayers.some((layer, index) => layer !== selectedLensLayers[index]))
-    ) {
-      throw instrumentError(
-        "TOKEN_REPLAY_UNAVAILABLE",
-        "The browser replay did not honor the requested R-lens layer set",
-      );
-    }
-    const width = options.topK ?? Number.POSITIVE_INFINITY;
-    if (
-      options.topK !== undefined &&
-      (readout.aggregate.length !== options.topK ||
-        readout.layers.some((row) => row.tokens.length !== options.topK))
-    ) {
-      throw instrumentError(
-        "TOKEN_REPLAY_UNAVAILABLE",
-        `The browser replay did not honor the requested exact top-${options.topK} R-lens width`,
-      );
-    }
-    readout.layers = readout.layers.map((row) => ({
-      ...row,
-      tokens: row.tokens.slice(0, width),
-    }));
-    readout.aggregate = readout.aggregate.slice(0, width);
-  } else if (family === "sae") {
-    const sae = cloned as NonNullable<MeasurementsEnvelopeJSON["instruments"]["sae"]>;
-    if (options.layers !== undefined) {
-      throw instrumentError(
-        "INVALID_INSTRUMENT_REQUEST",
-        "SAE token replay reads its installed layer and does not accept a layer selection",
-      );
-    }
-    if (
-      sae.readout && options.topK !== undefined &&
-      sae.readout.features.length > options.topK
-    ) {
-      throw instrumentError(
-        "TOKEN_REPLAY_UNAVAILABLE",
-        `The browser replay exceeded the requested exact top-${options.topK} SAE width`,
-      );
-    }
-  } else if (options.topK !== undefined || options.layers !== undefined) {
-    throw instrumentError(
-      "INVALID_INSTRUMENT_REQUEST",
-      "Geometry token replay does not accept topK or layer selection",
-    );
-  }
   const readingNames = new Set(Object.keys(cloned.readings ?? {}));
   const scores = filterScores(value.scores, readingNames);
   return {
@@ -874,6 +858,29 @@ function replayLayersForFamily(
   return layers;
 }
 
+/** Native `RequestError` (400) for a readout width outside `[1, cap]`. */
+function readoutTopK(value: number | undefined, cap: number): void {
+  if (value === undefined || (value >= 1 && value <= cap)) return;
+  throw Object.assign(new Error(`top_k must be in [1, ${cap}]`), {
+    name: "RequestError",
+    code: "RequestError",
+    status: 400,
+    recoverable: true,
+  });
+}
+
+/** A live selection against the fitted R-lens layers (the old browser runtime's refusals). */
+function fittedLiveLayers(layers: readonly number[], fitted: readonly number[]): number[] {
+  const missing = layers.filter((layer) => !fitted.includes(layer));
+  if (missing.length > 0) {
+    throw instrumentError(
+      "JLENS_PACK_LAYER_MISMATCH",
+      `R-lens layers ${missing.join(", ")} are not fitted in the installed pack`,
+    );
+  }
+  return [...layers];
+}
+
 function liveLensLayers(value: unknown): number[] | undefined {
   if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value)) {
@@ -882,7 +889,7 @@ function liveLensLayers(value: unknown): number[] | undefined {
   const layers = value.map((layer) => nonnegativeInteger(layer, "R-lens live layer"));
   if (layers.length === 0) {
     throw instrumentError(
-      "INVALID_INSTRUMENT_REQUEST",
+      "JLENS_PACK_LAYER_MISMATCH",
       "R-lens live readout needs at least one fitted layer",
     );
   }
@@ -903,19 +910,10 @@ function tokenReadoutOptions(value: unknown): TokenReadoutOptions {
       );
     }
   }
-  if (input.topK !== undefined && (!Number.isSafeInteger(input.topK) || Number(input.topK) < 1)) {
+  if (input.topK !== undefined && !Number.isSafeInteger(input.topK)) {
     throw instrumentError(
       "INVALID_INSTRUMENT_REQUEST",
-      "Hosted token replay topK must be a positive integer",
-    );
-  }
-  if (
-    typeof input.topK === "number" &&
-    input.topK > BROWSER_EXACT_READOUT_TOP_K_CAPACITY
-  ) {
-    throw instrumentError(
-      "EXACT_READOUT_TOP_K_EXCEEDS_CAPACITY",
-      `Requested exact browser readout top-${input.topK}, but the verified GPU ABI supports at most top-${BROWSER_EXACT_READOUT_TOP_K_CAPACITY}`,
+      "Hosted token replay topK must be an integer",
     );
   }
   if (input.steered !== undefined && typeof input.steered !== "boolean") {
@@ -1018,6 +1016,22 @@ function nullableNonnegativeInteger(value: unknown, label: string): number | nul
 function nullableString(value: unknown, label: string): string | null {
   if (value === undefined || value === null) return null;
   return nonemptyString(value, label);
+}
+
+/** Native `SaeNotLoadedError` (404): no SAE is resident for the session. */
+function saeNotLoaded(modelId: string): Error & { code: string; status: number; recoverable: boolean } {
+  return Object.assign(
+    new Error(`no SAE is installed for ${modelId} (install the model's SAE pack)`),
+    { name: "SaeNotLoadedError", code: "SaeNotLoadedError", status: 404, recoverable: true },
+  );
+}
+
+/** A lens or SAE readout on an engine that holds no resident lens or SAE (a scripted runtime). */
+function liveReadoutUnavailable(): Error & { code: string; status: number; recoverable: boolean } {
+  return Object.assign(
+    new Error("this browser engine does not read lens or SAE readouts live"),
+    { code: "LIVE_READOUT_UNAVAILABLE", status: 422, recoverable: true },
+  );
 }
 
 function instrumentError(code: string, message: string): Error & {

@@ -46,8 +46,9 @@ crosses the runtime seam.
   - `scripts/` — unit tests, release and catalog tooling.
   - `e2e/` — Playwright specs against the hosted dev and preview servers.
   - `contact-worker/` — separate Cloudflare Worker with its own package.
-- `browser-runtime/` — WebLLM/MLC forks and compiler, runtime and
-  distribution locks, release inputs.
+- `browser-runtime/` — the runtime lock and the catalog the app ships, the f16
+  artifact converter, the q4 oracle (`mlc_q4_torch.py`), parity references, release
+  inputs.
   `browser-runtime/README.md` is the reference for artifacts and release.
 - `tests/` — Python tests for the browser-runtime tools (`pytest`, with
   `pip install "./node_modules/@stdlogits/drowse[dev]"` after `npm ci`; the
@@ -96,8 +97,15 @@ capture, streamed through the core's covariance accumulator. One builder,
 `browserFittedPack`, writes the pack from the core's `Manifold` and its
 provenance, as drowse writes its tensors and sidecar. The core's errors carry
 drowse's Python error class as `name` and `kind`, and the fitting worker reports
-them as `DROWSE_CORE_<KIND>`. The core is the reference: where the browser
-disagrees with it, the browser changes.
+them as `DROWSE_CORE_<KIND>`. A fit's capture identity is the core's too
+(`src/hosted/runtime/activationCapture.ts`, capture version 4): the render of its rows
+(each row's ids and pool position, in the fit's node partition) bound to the model identity
+the sidecar records as `model_fingerprint`, with the context binding recorded beside it, so a
+browser fit is current for native drowse when a load records the same fingerprint, and the
+reverse. An extraction reuses a cached fit only when its recorded capture is the one a fit
+would make now, as native's registry checks it on load; a version-3 fit, the browser's own
+form before, is checked in that form and stays current. The core is the reference: where the
+browser disagrees with it, the browser changes.
 
 A Python check that imports drowse uses the installed drowse (CI installs the
 pinned package; a dev machine has its drowse checkout), never the package's
@@ -136,7 +144,7 @@ Release builds record this repository's exact HEAD as the source revision
 `@stdlogits/drowse` pin at that commit (its URL in `webui/package.json`, its
 integrity in `package-lock.json`) pins the drowse source. `./deploy.sh` checks for a clean HEAD pushed to `main`,
 reinstalls exactly the pinned packages with `npm ci` (its clean-tree check cannot see
-`node_modules`), and builds the release (`build:hosted:release`: the lock check, the signed catalog at the distribution lock's URL,
+`node_modules`), and builds the release (`build:hosted:release`: the lock and catalog check,
 the build and its output checks), uploads `webui/dist-hosted` to the `drowse-web` Pages project
 with Wrangler and verifies the live site; `--dry-run` stops before the upload. The Cloudflare
 account is not a9's: deploying needs access granted by its owner. Publishing models, packs and a

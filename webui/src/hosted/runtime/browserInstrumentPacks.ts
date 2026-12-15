@@ -13,7 +13,6 @@ import type {
   BrowserCentroidTransform,
   BrowserFittingLayerCentroids,
 } from "../fitting/coordinator";
-import { jLensTokenDirection } from "./structuredHookProgram";
 import { verifiedSaeDescriptionSource, type SaeDescriptionSource } from "@stdlogits/drowse/webui/lib/saeDescriptions";
 import type { CatalogFile } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import { packFileResidency, packInstallFiles } from "./optionalPackCompatibility";
@@ -70,23 +69,22 @@ export interface BrowserSaeFeature {
   readonly featureBias: number;
 }
 
-export interface BrowserSaeGpuDictionary {
-  readonly bindingId: string;
+/** An installed SAE's weights, as `BrowserInstrumentRegistry.saeWeights` shares them. */
+export interface BrowserSaeWeights {
+  readonly source: string;
+  readonly layer: number;
   readonly hiddenSize: number;
-  readonly runtimeLayerIndex: number;
   readonly featureCount: number;
   readonly activation: "relu" | "jump_relu";
+  /** `[hidden, features]`, row-major. */
   readonly encoder: Float32Array;
+  /** `[features, hidden]`, row-major. */
+  readonly decoder: Float32Array;
   readonly encoderBias: Float32Array;
-  readonly encoderThreshold: Float32Array;
+  /** JumpReLU thresholds (zeros for a ReLU SAE). */
+  readonly threshold: Float32Array;
   readonly decoderBias: Float32Array;
-}
-
-export interface BrowserJlensGpuDictionary {
-  readonly bindingId: string;
-  readonly hiddenSize: number;
-  readonly layerIndices: Int32Array;
-  readonly matrices: readonly Float32Array[];
+  readonly subtractDecoderBias: boolean;
 }
 
 export interface BrowserJlensToken {
@@ -130,12 +128,39 @@ export interface BrowserJlensRuntimeResolver {
   /** The loaded model's vocabulary size; a `jlens/#<id>` id must fall below it. */
   vocabularySize(): number;
   decodeTokens(tokenIds: readonly number[]): Promise<string>;
-  resolveJlensTokenDirections(
-    bindingId: string,
-    layerIndices: readonly number[],
-    tokenIds: readonly number[],
-  ): Promise<Float32Array>;
-  setJlensDictionary?(dictionary: BrowserJlensGpuDictionary | null): Promise<void>;
+  /** The loaded model's unembedding rows `W_U[id]` (`[tokenIds.length, hidden]`, row-major,
+   *  fp32 over the weights the engine holds): a `jlens/` token's direction at each fitted layer
+   *  is its row through that layer's R-lens Jacobian (`jLensTokenDirection`). */
+  unembeddingRows(tokenIds: readonly number[]): Promise<Float32Array>;
+}
+
+/** An R-lens token direction at one layer: the token's unembedding row through the layer's
+ *  Jacobian, `u · J` (`J` row-major `[hidden, hidden]`), in fp32. */
+export function jLensTokenDirection(
+  unembeddingRow: ArrayLike<number>,
+  jacobian: ArrayLike<number>,
+): Float32Array {
+  const hiddenSize = unembeddingRow.length;
+  if (hiddenSize === 0 || jacobian.length !== hiddenSize * hiddenSize) {
+    throw new TypeError("R-lens direction requires one square Jacobian");
+  }
+  const output = new Float64Array(hiddenSize);
+  for (let row = 0; row < hiddenSize; row += 1) {
+    const weight = finiteFp32(unembeddingRow[row], "R-lens unembedding");
+    if (weight === 0) continue;
+    const offset = row * hiddenSize;
+    for (let column = 0; column < hiddenSize; column += 1) {
+      output[column] += weight * jacobian[offset + column];
+    }
+  }
+  return Float32Array.from(output, (value) => finiteFp32(value, "R-lens direction"));
+}
+
+function finiteFp32(value: number, label: string): number {
+  if (!Number.isFinite(value)) throw new TypeError(`${label} values must be finite`);
+  const narrowed = Math.fround(value);
+  if (!Number.isFinite(narrowed)) throw new TypeError(`${label} exceeds fp32 range`);
+  return narrowed;
 }
 
 export function saeDecoderDirection(
@@ -171,7 +196,6 @@ interface BrowserJlens {
   readonly splitHalf: Readonly<Record<string, number>> | null;
   readonly hiddenSize: number;
   readonly layerMap: readonly number[];
-  readonly runtimeLayerMap: readonly number[];
   readonly bindingId: string;
   /** drowse's `lens_identity` of the pack's manifest. */
   readonly identity: string;
@@ -300,7 +324,7 @@ class PackFiles {
     return this.entry.pack.displayName;
   }
 
-  /** The closure's digest for `path` (the signed catalog's). */
+  /** The closure's digest for `path` (the catalog's). */
   sha256(path: string): string {
     const file = this.closure.get(path);
     if (file === undefined) {
@@ -439,7 +463,7 @@ export class BrowserInstrumentRegistry {
   static async load(request: BrowserModelLoadRequest): Promise<BrowserInstrumentRegistry> {
     const optionalPacks = request.optionalPacks ?? [];
     for (const { pack } of optionalPacks) {
-      if (pack.runtimeIdentitySha256 !== request.variant.runtimeIdentitySha256) {
+      if (pack.modelIdentitySha256 !== request.variant.modelIdentitySha256) {
         throw instrumentError(
           "INSTRUMENT_PACK_RUNTIME_MISMATCH",
           `${pack.displayName} was built for a different browser model runtime`,
@@ -574,7 +598,7 @@ export class BrowserInstrumentRegistry {
       const resident = (lens as BrowserJlens).jacobians.get(layer);
       if (resident !== undefined) return resident;
     }
-    const hiddenSize = this.loadRequest.variant.runtimeIdentity.hiddenSize;
+    const hiddenSize = this.loadRequest.variant.runtimeIdentity.model.hiddenSize;
     return this.lensLayers.get(`${family}:${lens.bindingId}:${site}:${layer}`, signal, async (shared) => {
       const data = await readLensShard(lens.files, lens.manifestPath, entry, layer, hiddenSize, shared);
       return { value: data, bytes: data.byteLength };
@@ -698,7 +722,7 @@ export class BrowserInstrumentRegistry {
             displayName: this.sae.displayName,
             layer: this.sae.layer,
             features: this.sae.featureCount,
-            modelLayers: [...this.loadRequest.variant.runtimeIdentity.layerMap],
+            modelLayers: [...this.loadRequest.variant.runtimeIdentity.model.layerMap],
             descriptionSource: this.sae.descriptionSource,
           },
       jlens: this.jlens === null
@@ -715,54 +739,6 @@ export class BrowserInstrumentRegistry {
               tokenId: value.tokenId,
             })),
           },
-    };
-  }
-
-  saeGpuDictionary(runtimeLayerMap: readonly number[]): BrowserSaeGpuDictionary | null {
-    const sae = this.sae;
-    if (sae === null) return null;
-    const runtimeLayerIndex = runtimeLayerMap.indexOf(sae.layer);
-    if (runtimeLayerIndex < 0) {
-      throw instrumentError(
-        "SAE_PACK_LAYER_MISMATCH",
-        `SAE layer ${sae.layer} is outside the loaded runtime layer map`,
-      );
-    }
-    return {
-      bindingId: sae.fingerprint,
-      hiddenSize: sae.hiddenSize,
-      runtimeLayerIndex,
-      featureCount: sae.featureCount,
-      activation: sae.activation,
-      encoder: sae.encoder,
-      encoderBias: sae.encoderBias,
-      encoderThreshold: sae.encoderThreshold,
-      // The GPU ABI calls the encoder input offset decoderBias.
-      decoderBias: sae.encoderInputBias,
-    };
-  }
-
-  jlensGpuDictionary(
-    runtimeLayerMap: readonly number[],
-  ): BrowserJlensGpuDictionary | null {
-    const jlens = this.jlens;
-    if (jlens === null) return null;
-    const fitted: Array<{ layerIndex: number; matrix: Float32Array }> = [];
-    runtimeLayerMap.forEach((layer, layerIndex) => {
-      const matrix = jlens.jacobians.get(layer);
-      if (matrix !== undefined) fitted.push({ layerIndex, matrix });
-    });
-    if (fitted.length !== jlens.layerMap.length) {
-      throw instrumentError(
-        "JLENS_PACK_LAYER_MISMATCH",
-        "The installed R lens's layer map does not match the loaded runtime",
-      );
-    }
-    return {
-      bindingId: jlens.bindingId,
-      hiddenSize: jlens.hiddenSize,
-      layerIndices: Int32Array.from(fitted, ({ layerIndex }) => layerIndex),
-      matrices: fitted.map(({ matrix }) => matrix),
     };
   }
 
@@ -785,6 +761,27 @@ export class BrowserInstrumentRegistry {
     jlens.pinnedTokenIds.clear();
     for (const tokenId of pinned) jlens.pinnedTokenIds.add(tokenId);
     trimJlensDirectionCache(jlens);
+  }
+
+  /** The installed SAE's tensors as the pack holds them (`W_enc [d, d_sae]`, `W_dec [d_sae, d]`,
+   *  shared, not copied) for the live readout's resident encoder, or null without an SAE pack.
+   *  `subtractDecoderBias` is the pack's `apply_b_dec_to_input` (off for Gemma Scope 2). */
+  saeWeights(): BrowserSaeWeights | null {
+    const sae = this.sae;
+    if (sae === null) return null;
+    return {
+      source: sae.source,
+      layer: sae.layer,
+      hiddenSize: sae.hiddenSize,
+      featureCount: sae.featureCount,
+      activation: sae.activation,
+      encoder: sae.encoder,
+      decoder: sae.decoder,
+      encoderBias: sae.encoderBias,
+      threshold: sae.encoderThreshold,
+      decoderBias: sae.decoderBias,
+      subtractDecoderBias: sae.encoderInputBias === sae.decoderBias,
+    };
   }
 
   saeFeatureMetadata(): Record<string, { label: string | null; maxAct: number | null }> {
@@ -929,36 +926,26 @@ export class BrowserInstrumentRegistry {
     const uniqueIds = [...new Set(tokenIds.values())].filter(
       (tokenId) => !jlens.resolvedByTokenId.has(tokenId),
     );
-    if (uniqueIds.length > 0) {
-      const layerIndices = jlens.layerMap.map((layer) =>
-        jlens.runtimeLayerMap.indexOf(layer)
-      );
-      for (let start = 0; start < uniqueIds.length; start += 8) {
-        const batch = uniqueIds.slice(start, start + 8);
-        const values = await resolver.resolveJlensTokenDirections(
-          jlens.bindingId,
-          layerIndices,
-          batch,
+    for (let start = 0; start < uniqueIds.length; start += 8) {
+      const batch = uniqueIds.slice(start, start + 8);
+      const rows = await resolver.unembeddingRows(batch);
+      if (
+        !(rows instanceof Float32Array) || rows.length !== batch.length * jlens.hiddenSize ||
+        rows.some((value) => !Number.isFinite(value))
+      ) {
+        throw instrumentError(
+          "JLENS_DIRECTION_INVALID",
+          "The loaded model runtime returned invalid unembedding rows",
         );
-        const expected = jlens.layerMap.length * batch.length * jlens.hiddenSize;
-        if (
-          !(values instanceof Float32Array) || values.length !== expected ||
-          values.some((value) => !Number.isFinite(value))
-        ) {
-          throw instrumentError(
-            "JLENS_DIRECTION_INVALID",
-            "The loaded model runtime returned invalid R-lens token directions",
-          );
-        }
-        batch.forEach((tokenId, tokenIndex) => {
-          const directions = new Map<number, Float32Array>();
-          jlens.layerMap.forEach((layer, layerIndex) => {
-            const offset = (layerIndex * batch.length + tokenIndex) * jlens.hiddenSize;
-            directions.set(layer, values.slice(offset, offset + jlens.hiddenSize));
-          });
-          storeJlensDirections(jlens, tokenId, directions);
-        });
       }
+      batch.forEach((tokenId, tokenIndex) => {
+        const row = rows.subarray(tokenIndex * jlens.hiddenSize, (tokenIndex + 1) * jlens.hiddenSize);
+        const directions = new Map<number, Float32Array>();
+        for (const layer of jlens.layerMap) {
+          directions.set(layer, jLensTokenDirection(row, jlens.jacobians.get(layer)!));
+        }
+        storeJlensDirections(jlens, tokenId, directions);
+      });
     }
     for (const [word, tokenId] of tokenIds) {
       const directions = touchJlensDirections(jlens, tokenId)!;
@@ -1018,37 +1005,6 @@ export class BrowserInstrumentRegistry {
     return token;
   }
 
-  jlensProgram(
-    probeNames: readonly string[],
-    runtimeLayerMap: readonly number[],
-    probeCount: number,
-    includeFullVocabularyReadout = false,
-  ): { bindingId: string; layerIndices: Int32Array; tokenIds: Int32Array } | null {
-    const names = probeNames.filter((name) => name.startsWith("jlens/"));
-    if (names.length === 0 && !includeFullVocabularyReadout) return null;
-    const jlens = this.jlens;
-    if (jlens === null) {
-      throw instrumentError("JLENS_PACK_UNAVAILABLE", "Install a compatible R-lens pack to use probability readouts");
-    }
-    const fitted: number[] = [];
-    runtimeLayerMap.forEach((layer, programIndex) => {
-      if (!jlens.jacobians.has(layer)) return;
-      fitted.push(programIndex);
-    });
-    if (fitted.length === 0) {
-      throw instrumentError(
-        "JLENS_PACK_LAYER_MISMATCH",
-        "The installed R lens has no fitted layer in the loaded runtime",
-      );
-    }
-    const layerIndices = Int32Array.from(fitted);
-    const tokenIds = new Int32Array(probeCount);
-    probeNames.forEach((name, probeIndex) => {
-      if (!name.startsWith("jlens/")) return;
-      tokenIds[probeIndex] = this.jlensToken(name.slice("jlens/".length)).tokenId;
-    });
-    return { bindingId: jlens.bindingId, layerIndices, tokenIds };
-  }
 }
 
 async function loadSae(
@@ -1059,7 +1015,7 @@ async function loadSae(
   const manifestArtifact = uniqueArtifact(pack.artifacts, (artifact) =>
     artifact.manifest.path.endsWith("/manifest.json"), "SAE manifest");
   const manifest = await jsonArtifact(manifestArtifact, request.signal);
-  const hiddenSize = request.variant.runtimeIdentity.hiddenSize;
+  const hiddenSize = request.variant.runtimeIdentity.model.hiddenSize;
   if (
     !sameStrings(Object.keys(manifest).filter((key) => key !== "apply_b_dec_to_input").sort(), LOCAL_SAE_V1_KEYS) ||
     ("apply_b_dec_to_input" in manifest && typeof manifest.apply_b_dec_to_input !== "boolean") ||
@@ -1069,9 +1025,9 @@ async function loadSae(
     ) || manifest.kind !== "local" ||
     !nonnegativeInteger(manifest.layer) || !positiveInteger(manifest.d_model) ||
     !positiveInteger(manifest.d_sae) || manifest.d_model !== hiddenSize ||
-    manifest.model_id !== request.variant.runtimeIdentity.sourceModel ||
-    manifest.model_fingerprint !== request.variant.runtimeIdentitySha256 ||
-    manifest.model_source_fingerprint !== request.variant.runtimeIdentity.sourceRevision ||
+    manifest.model_id !== request.variant.runtimeIdentity.model.sourceModel ||
+    !boundToModel(manifest.model_fingerprint, request) ||
+    manifest.model_source_fingerprint !== request.variant.runtimeIdentity.model.sourceRevision ||
     typeof manifest.release !== "string" ||
     !/^local:[A-Za-z][A-Za-z0-9_-]*$/u.test(manifest.release) ||
     typeof manifest.tensor_file !== "string" || !safeBasename(manifest.tensor_file) ||
@@ -1079,7 +1035,7 @@ async function loadSae(
   ) {
     throw instrumentError("SAE_PACK_INVALID", "The SAE pack does not match the local v1 fp32 schema");
   }
-  if (!request.variant.runtimeIdentity.layerMap.includes(manifest.layer)) {
+  if (!request.variant.runtimeIdentity.model.layerMap.includes(manifest.layer)) {
     throw instrumentError("SAE_PACK_LAYER_MISMATCH", `SAE layer ${manifest.layer} is outside this model's layer map`);
   }
   const tensorArtifact = artifactAt(pack.artifacts, siblingPath(
@@ -1457,11 +1413,11 @@ function browserLensSites(
     !sameStrings(Object.keys(manifest).sort(), LOCAL_LENS_V7_KEYS) ||
     manifest.format_version !== 7 || !FAMILY_KINDS[family].has(manifest.kind as string) ||
     manifest.checkpoint !== false || manifest.consumed_prefix_sha256 !== null ||
-    manifest.dtype !== "float32" || manifest.d_model !== request.variant.runtimeIdentity.hiddenSize ||
+    manifest.dtype !== "float32" || manifest.d_model !== request.variant.runtimeIdentity.model.hiddenSize ||
     !nonnegativeInteger(manifest.n_prompts) ||
-    manifest.model_fingerprint !== request.variant.runtimeIdentitySha256 ||
-    manifest.model_source_fingerprint !== request.variant.runtimeIdentity.sourceRevision ||
-    manifest.model_layer_count !== request.variant.runtimeIdentity.layerMap.length
+    !boundToModel(manifest.model_fingerprint, request) ||
+    manifest.model_source_fingerprint !== request.variant.runtimeIdentity.model.sourceRevision ||
+    manifest.model_layer_count !== request.variant.runtimeIdentity.model.layerMap.length
   ) {
     throw instrumentError(
       code,
@@ -1469,7 +1425,7 @@ function browserLensSites(
     );
   }
   for (const site of sites.values()) {
-    if (site.layers.some((layer) => !request.variant.runtimeIdentity.layerMap.includes(layer))) {
+    if (site.layers.some((layer) => !request.variant.runtimeIdentity.model.layerMap.includes(layer))) {
       throw instrumentError(
         family === "R" ? "JLENS_PACK_LAYER_MISMATCH" : "SLENS_PACK_INVALID",
         `The ${family} lens has layers outside this model's layer map`,
@@ -1566,7 +1522,7 @@ async function loadJlens(
     jsonArtifact(vocabularyArtifact, request.signal),
   ]);
   const manifest = jsonObject(manifestArtifact, manifestText);
-  const hiddenSize = request.variant.runtimeIdentity.hiddenSize;
+  const hiddenSize = request.variant.runtimeIdentity.model.hiddenSize;
   const sites = browserLensSites(manifest, request, "R");
   const out = sites.get("out")!;
   const files = new PackFiles(pack);
@@ -1628,7 +1584,6 @@ async function loadJlens(
     splitHalf: out.splitHalf,
     hiddenSize,
     layerMap,
-    runtimeLayerMap: [...request.variant.runtimeIdentity.layerMap],
     bindingId: manifestArtifact.manifest.sha256,
     identity: lensIdentity(manifestText),
     sites,
@@ -1663,8 +1618,8 @@ async function loadSlens(
   const mask = isRecord(record.mask) ? record.mask : null;
   if (
     record.format !== S_EMBEDDING_STATISTICS_FORMAT ||
-    record.runtime_identity_sha256 !== request.variant.runtimeIdentitySha256 ||
-    record.d_emb !== request.variant.runtimeIdentity.hiddenSize ||
+    !boundToModel(record.runtime_identity_sha256, request) ||
+    record.d_emb !== request.variant.runtimeIdentity.model.hiddenSize ||
     !positiveInteger(record.vocab_rows) || typeof record.embedding_scale !== "number" ||
     !(record.embedding_scale > 0) || mask === null || typeof mask.source !== "string" ||
     typeof mask.detail !== "string" || !positiveInteger(mask.kept) ||
@@ -1678,7 +1633,7 @@ async function loadSlens(
     throw instrumentError("SLENS_PACK_INVALID", "The S embedding statistics record is invalid for this runtime");
   }
   // The token mask and counts are indexed by the tokenizer they were taken with (B1 §5.1).
-  if (record.tokenizer_sha256 !== request.variant.runtimeIdentity.tokenizerSha256) {
+  if (record.tokenizer_sha256 !== request.variant.runtimeIdentity.model.tokenizerSha256) {
     throw instrumentError(
       "SLENS_TOKENIZER_MISMATCH",
       "The S embedding statistics were taken with another tokenizer than the loaded runtime's",
@@ -1712,7 +1667,7 @@ async function readEmbeddingStatistics(
   signal: AbortSignal,
 ): Promise<BrowserEmbeddingStatistics> {
   const record = slens.statisticsRecord;
-  const d = request.variant.runtimeIdentity.hiddenSize;
+  const d = request.variant.runtimeIdentity.model.hiddenSize;
   const tensors = await tensorArtifactReader(
     await slens.files.file(siblingPath(slens.statisticsPath, record.tensor_file as string), signal),
     signal,
@@ -1767,7 +1722,7 @@ async function loadUnits(
   const recordArtifact = uniqueArtifact(pack.artifacts, (artifact) =>
     artifact.manifest.path.endsWith("/units/units.json"), "Units record");
   const record = jsonObject(recordArtifact, await textArtifact(recordArtifact, request.signal));
-  const identity = request.variant.runtimeIdentity;
+  const identity = request.variant.runtimeIdentity.model;
   const invalid = (detail: string): never => {
     throw instrumentError("UNITS_PACK_INVALID", `The units pack is invalid for this runtime: ${detail}`);
   };
@@ -1778,7 +1733,7 @@ async function loadUnits(
   const layersRecord = isRecord(record.layers) ? record.layers : invalid("no layers");
   if (
     record.format !== UNITS_PACK_FORMAT ||
-    record.runtime_identity_sha256 !== request.variant.runtimeIdentitySha256 ||
+    !boundToModel(record.runtime_identity_sha256, request) ||
     record.model_layer_count !== identity.layerMap.length || record.d_model !== identity.hiddenSize ||
     !positiveInteger(record.d_ff) || !positiveInteger(record.n_heads) || !positiveInteger(record.head_dim) ||
     !positiveInteger(nullRecord.rank) || nullRecord.key !== "null_basis" ||
@@ -2151,13 +2106,13 @@ export async function readNeutralStatistics(
   };
   const recordArtifact = binding.recordArtifact;
   const record = binding.record;
-  const identity = request.variant.runtimeIdentity;
+  const identity = request.variant.runtimeIdentity.model;
   const layers = identity.layerMap.length;
   const shapes = isRecord(record.shapes) ? record.shapes : invalid("no shapes");
   const neutral = isRecord(record.neutral) ? record.neutral : invalid("no neutral pass");
   if (
     record.format !== NEUTRAL_STATISTICS_FORMAT ||
-    record.runtime_identity_sha256 !== request.variant.runtimeIdentitySha256 ||
+    !boundToModel(record.runtime_identity_sha256, request) ||
     record.model_layer_count !== layers || !positiveInteger(record.n_documents) ||
     typeof neutral.sha256 !== "string" || !/^[0-9a-f]{64}$/u.test(neutral.sha256) ||
     typeof record.tensor_file !== "string" || !safeBasename(record.tensor_file) ||
@@ -2282,4 +2237,12 @@ function instrumentError(code: string, message: string): Error & {
   recoverable: boolean;
 } {
   return Object.assign(new Error(message), { code, status: 409, recoverable: true });
+}
+
+/** Whether a pack's recorded model binding is this variant's `modelIdentitySha256`. */
+function boundToModel(
+  value: unknown,
+  request: Pick<BrowserModelLoadRequest, "variant">,
+): boolean {
+  return value === request.variant.modelIdentitySha256;
 }

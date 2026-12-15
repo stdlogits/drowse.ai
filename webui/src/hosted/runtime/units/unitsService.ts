@@ -1,7 +1,7 @@
 // The worker side of drowse 6.0's units members (`instruments.tokenAnatomy`, `unitActivity`,
 // `unitRead`, `unitTop`, `unitFind`, `unitCatalog`, `unitLabels`): request parsing as native's
-// routes do it, the host ports over the loaded library's block-sites backend, B6's packs, and
-// the loom's node replays. A library without unit sites answers native's 422 refusal.
+// routes do it, the host ports over the loaded model's block-sites backend, B6's packs, and
+// the loom's node replays. A model without unit sites answers native's 422 refusal.
 import type { SerializedMahalanobisWhitener } from "../../fitting/workerContracts";
 import type { ScalarReadingJSON } from "@stdlogits/drowse/webui/lib/types";
 import {
@@ -13,18 +13,18 @@ import {
   type BrowserBlockSitesBackend,
   type LensSite,
 } from "../modelBackend";
-import type { StructuredHookProgramBuffers } from "../structuredHookProgram";
-import type { BlockSpec } from "../structuredHookProfile";
+import type { BlockSpec } from "./blockSpec";
+import type { ReplayProgram } from "./replayProgram";
 import { checkAnatomyOptions, tokenAnatomy, type AnatomyForward } from "./anatomy";
 import { DEFAULT_LENS_BAND, type LensBand, type LensFamilyName, type UnitsEmbeddings, type UnitsLens, type UnitsReadContext } from "./lensReads";
-import { checkActivityOptions, unitActivity, type NodeReplayForward, type ReplayGateScores } from "./nodeReplay";
+import { checkActivityOptions, unitActivity, type NodeReplayForward } from "./nodeReplay";
 import { noLensText } from "./referenceContext";
 import { readingScales, type UnitScales, type UnitStatistics } from "./scales";
 import { parseLayerSelector, resolveModelLayers, type LayerSelector } from "../steeringExpression";
 import { slensAtomDirections } from "./slens";
 import { centreDigest } from "./probeDigest";
 import { lensProbeReadings, slensReadings, UNIT_MEAN_FOOTPRINT_Z, type LensProbe } from "./replayProbes";
-import { unitGateScores, type BrowserUnitProgramSource } from "./unitProgram";
+import type { BrowserUnitProgramSource } from "./unitProgram";
 import { layerRequest, NO_CATALOG, parseUnit, unitCatalogStatus, UnitReader, UnitRequestError, type UnitLayerArtifacts } from "./unitReader";
 
 export const UNITS_SERVICE_METHODS = Object.freeze([
@@ -71,6 +71,8 @@ export interface UnitsPackSource {
     meanE: Float32Array;
     sigmaE: Float32Array;
     mask: Uint32Array;
+    /** `s_E`, the factor the model applies to an embedding row on lookup. */
+    embeddingScale?: number;
     source: string;
     detail: string;
     /** Native `LensInstrument._mask_digest()`: the first 16 hex of sha256 over the counts
@@ -86,21 +88,21 @@ export interface UnitsPackSource {
 }
 
 /** A loom node's producing forward, as the loom renders it (`TokenReplayer.forward`). */
-export interface UnitsNodeReplay {
+export interface UnitsNodeReplay<P = ReplayProgram> {
   readonly forward: AnatomyForward;
   /** The program the node ran under (null: unsteered, or `steered: false`). */
-  readonly program: StructuredHookProgramBuffers | null;
+  readonly program: P | null;
   readonly steering: string | null;
   readonly canThink: boolean;
 }
 
-export interface UnitsNodeReplayPort {
+export interface UnitsNodeReplayPort<P = ReplayProgram> {
   /** The forward producing `rawIndex` of `nodeId` (its last row when null: the whole node). */
   nodeForward(
     nodeId: string,
     rawIndex: number | null,
     options: { steered: boolean; raw: boolean; label: string; produced: boolean },
-  ): Promise<UnitsNodeReplay>;
+  ): Promise<UnitsNodeReplay<P>>;
 }
 
 export interface BrowserUnitsServiceOptions {
@@ -114,9 +116,9 @@ export interface BrowserUnitsServiceOptions {
   /** A steerable selector to its per-layer directions (`find`'s selector). */
   readonly resolveSelector?: (selector: string) => Promise<ReadonlyMap<number, Float32Array>>;
   readonly replay: () => UnitsNodeReplayPort | null;
-  /** A replayed forward's geometry gate scores from its `[L, maxGeometryProbes, stride]`
-   *  readout, as generation's measurement envelope scores them. */
-  readonly geometryGateScores?: (program: StructuredHookProgramBuffers, geometry: Float32Array) => Readonly<Record<string, number>>;
+  /** The compiler's unit source on a model without unit sites (its unit atoms compile from the
+   *  core pack and the weights alone); absent, such a model's unit atoms refuse. */
+  readonly fallbackUnitSource?: () => Promise<BrowserUnitProgramSource>;
 }
 
 function badRequest(message: string): UnitRequestError {
@@ -212,12 +214,12 @@ export class BrowserUnitsService {
     }
   }
 
-  /** Native's 422 for a library without unit sites, or the unavailable surface. */
+  /** Native's 422 for a model without unit sites, or the unavailable surface. */
   private requireUnits(): { backend: BrowserBlockSitesBackend; spec: BlockSpec } {
     const backend = this.options.blockSites();
     const capabilities = backend.capabilities();
     if (capabilities === null) {
-      throw new UnsupportedBlockError("the loaded model library predates hook ABI block-sites-v6");
+      throw new UnsupportedBlockError("the loaded model's engine does not serve unit sites");
     }
     if (capabilities.blockSpec === null) throw new UnsupportedBlockError(capabilities.unitRefusal!);
     return { backend, spec: capabilities.blockSpec };
@@ -315,20 +317,6 @@ export class BrowserUnitsService {
     return this.session;
   }
 
-  /** A replayed forward's name-scored gates, as generation scores them after a forward: unit
-   *  taps, the geometry readout and the `slens/` reads over the `[L, d]` capture. */
-  private readonly replayGateScores: ReplayGateScores = async (program, readback) => {
-    const scores: Record<string, number> = { ...unitGateScores(program, readback) };
-    if (readback.geometry !== null && this.options.geometryGateScores) {
-      Object.assign(scores, this.options.geometryGateScores(program, readback.geometry.data));
-    }
-    const slens = program.measurementSchema?.slensProbes ?? [];
-    if (slens.length > 0 && readback.hidden !== null) {
-      Object.assign(scores, (await this.slensReads(readback.hidden.data, slens)).values);
-    }
-    return scores;
-  };
-
   /** A generation forward's `slens/` reads over its `[L, d]` capture (native
    *  `_InputBlock.readings`) and the S source label the lens binding names. */
   async slensReads(
@@ -339,17 +327,18 @@ export class BrowserUnitsService {
     return { ...await slensReadings(session.context, hidden, probes), source: session.sources.S };
   }
 
-  /** The structured compiler's unit source (`BrowserFeasibilityCorePackCompiler.setUnitSource`)
-   *  over the loaded library: its block spec or refusal, the unit statistics, and the
+  /** A steering compiler's unit source (`BrowserFeasibilityCorePackCompiler.setUnitSource`)
+   *  over the loaded model: its block spec or refusal, the unit statistics, and the
    *  directions `prepare(expression)` reads off the device before a compile (each neuron push's
    *  write, each `slens/` atom's footprints over the S:out layers). */
   async programSource(): Promise<BrowserUnitProgramSource> {
     const backend = this.options.blockSites();
     const capabilities = backend.capabilities();
     if (capabilities === null || capabilities.blockSpec === null) {
+      if (this.options.fallbackUnitSource) return this.options.fallbackUnitSource();
       return {
         spec: null,
-        refusal: capabilities?.unitRefusal ?? "the loaded model library predates hook ABI block-sites-v6",
+        refusal: capabilities?.unitRefusal ?? "the loaded model's engine does not serve unit sites",
         layerCount: capabilities?.layerCount ?? 0,
         statistics: null,
         scales: null,
@@ -517,7 +506,7 @@ export class BrowserUnitsService {
     const { anatomy, out } = await tokenAnatomy(session.context, { spec: session.spec, scales: session.scales, backend: session.backend }, node.forward, node.program, knobs, {
       sources: session.sources,
       steering: node.steering,
-    }, { canThink: node.canThink, gateScores: this.replayGateScores });
+    }, { canThink: node.canThink });
     // The attached lens probes read the residual each block wrote, after the steering, as the
     // live capture does (native `build_measurements(lens_readings=...)`).
     const readings = await lensProbeReadings(session.context, out, lensProbes);
@@ -569,7 +558,7 @@ export class BrowserUnitsService {
     }
     const result = await unitActivity(session.backend, { nLayers: session.context.nLayers, spec: session.spec }, session.scales, node.forward, node.program, {
       top, units, rawIndex, layers,
-    }, this.options.tokenTexts, { canThink: node.canThink, gateScores: this.replayGateScores });
+    }, this.options.tokenTexts, { canThink: node.canThink });
     return { ...result, node_id: nodeId, steering: node.steering };
   }
 }

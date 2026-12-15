@@ -1,7 +1,10 @@
-// Hook ABI v5 device seam (modelBackend.ts): the surfaces every backend exposes before B4's
-// bridge exists, the error drowse 6.0 answers unit calls with on an undescribed model, typed
-// tensors, and the replay buffer layouts of B1-hook-abi-v5.md §2.3/§3.4.
+// The block-sites device seam (modelBackend.ts) and node replay over it (units/nodeReplay.ts):
+// the surfaces every backend exposes without block sites, the error drowse answers unit calls
+// with on an undescribed model, capabilities and replay bounds, typed tensors, the replay buffer
+// layouts of B1 §2.3, and replay segmenting and driving under a drowse-core program (the
+// engine-neutral `ReplayProgram`) on the CPU reference backend.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 
@@ -15,18 +18,21 @@ const server = await createServer({
 });
 
 try {
-  const [backend, fake, profiles] = await Promise.all([
+  const [backend, fake, replay, cpu, tiny, replayProgram, { loadDrowseCore }] = await Promise.all([
     server.ssrLoadModule("/src/hosted/runtime/modelBackend.ts"),
     server.ssrLoadModule("/src/hosted/runtime/fakeModelBackend.ts"),
-    server.ssrLoadModule("/src/hosted/runtime/structuredHookProfile.ts"),
+    server.ssrLoadModule("/src/hosted/runtime/units/nodeReplay.ts"),
+    server.ssrLoadModule("/src/hosted/runtime/units/cpuBackend.ts"),
+    server.ssrLoadModule("/src/hosted/runtime/units/tinyModels.ts"),
+    server.ssrLoadModule("/src/hosted/runtime/units/replayProgram.ts"),
+    server.ssrLoadModule("/src/hosted/runtime/drowseCore.ts"),
   ]);
-  const v4 = profiles.STANDARD_STRUCTURED_HOOK_PROFILE_V5;
-  const residual = profiles.STANDARD_STRUCTURED_HOOK_PROFILE_V5_RESIDUAL;
   const members = backend.BLOCK_SITES_BACKEND_MEMBERS;
   assert.equal(new Set(members).size, members.length);
   assert.ok(backend.BLOCK_SITES_UNIT_MEMBERS.every((member) => members.includes(member)));
+  assert.equal(members.includes("bindStructuredProgram"), false);
 
-  // ------------------------------------------- surfaces with no v5 library behind them ---
+  // ------------------------------------------------ surfaces with no block sites behind them ---
   const surfaceRejects = async (surface, check) => {
     assert.equal(surface.capabilities(), null);
     assert.deepEqual(Object.keys(surface).sort(), ["capabilities", ...members].sort());
@@ -42,7 +48,7 @@ try {
     error.status === 422 &&
     error.message === fake.FIXTURE_UNIT_REFUSAL);
   await surfaceRejects(new backend.UnavailableBrowserModelBackend().blockSites(), (error) =>
-    error.code === "CUSTOM_MLC_BACKEND_UNAVAILABLE" && error.status === 503);
+    error.code === "BROWSER_BACKEND_UNAVAILABLE" && error.status === 503);
 
   // Native's message shape: `reason`, or `layer N: reason` (B2's recorded refusals).
   const refusal = new backend.UnsupportedBlockError(
@@ -54,32 +60,57 @@ try {
   assert.equal(new backend.UnsupportedBlockError("no rotary embedding").layer, null);
 
   // -------------------------------------------------------------------- capabilities ---
-  const spec = profiles.validateBlockSpec({
+  const spec = Object.freeze({
     dFF: 9728, nHeads: 32, nKvHeads: 8, headDim: 128, sandwich: false, normOffset: 0,
     activation: "silu", embedScale: 1, rmsEps: 1e-6, qkNorm: true, attnScaling: 128 ** -0.5,
     attnLogitSoftcap: null, finalLogitSoftcap: null, ropeTheta: 1e6, ropeLocalTheta: null,
     ropeGlobalScale: 1, ropeInGraph: false, slidingWindow: null, slidingPattern: null,
   });
+  const limits = backend.STANDARD_BLOCK_SITES_LIMITS;
+  assert.deepEqual(limits, { maxActivityTraces: 32, maxActivitySpans: 4, maxPatternLayers: 16, maxLensReadTopK: 256 });
   const capabilities = {
-    hookAbi: "block-sites-v6", runtimeAbi: "drowse-web-runtime-v3", exactReadoutAbi: "exact-readout-v2",
-    profile: v4, layerCount: 36, hiddenSize: 2560, vocabSize: 151936, contextTokens: 4096,
+    limits, layerCount: 36, hiddenSize: 2560, vocabSize: 151936, contextTokens: 4096,
     prefillChunkSize: 2048, blockSpec: spec, unitRefusal: null,
   };
   assert.equal(backend.validateBlockSitesCapabilities(capabilities), capabilities);
   backend.validateBlockSitesCapabilities({
-    ...capabilities, profile: residual, blockSpec: null,
+    ...capabilities, blockSpec: null,
     unitRefusal: "layer 0: linear-attention layer ('linear_attn') in a hybrid stack",
   });
   assert.throws(() => backend.validateBlockSitesCapabilities({ ...capabilities, unitRefusal: "x" }), /reverse/);
   assert.throws(
-    () => backend.validateBlockSitesCapabilities({ ...capabilities, profile: residual, blockSpec: null, unitRefusal: "" }),
+    () => backend.validateBlockSitesCapabilities({ ...capabilities, blockSpec: null, unitRefusal: "" }),
     /name the reason/,
   );
-  assert.throws(() => backend.validateBlockSitesCapabilities({ ...capabilities, hookAbi: "post-block-residual-v4" }), /wrong ABI/);
+  assert.throws(() => backend.validateBlockSitesCapabilities({ ...capabilities, vocabSize: 0 }), /vocabSize/);
   assert.throws(
-    () => backend.validateBlockSitesCapabilities({ ...capabilities, profile: { ...capabilities.profile, id: "unknown-profile" } }),
-    /Unsupported structured hook capacity profile/,
+    () => backend.validateBlockSitesCapabilities({ ...capabilities, limits: { ...limits, maxPatternLayers: 0 } }),
+    /maxPatternLayers/,
   );
+
+  // -------------------------------------------------------------- replay bounds (§3.4) ---
+  const scalesHandle = { kind: "unit_scales", id: "s", bytes: 0, shape: [36, 19488] };
+  const request = (change = {}) => ({ program: null, anatomyPosition: null, activity: null, patternLayers: null, ...change });
+  const activity = (change = {}) => ({
+    spans: [{ firstRow: 0, rows: 3, firstPosition: -1 }, { firstRow: 3, rows: 5, firstPosition: 30 }],
+    rowCount: 8, scales: scalesHandle, traces: [{ kind: "neuron", layer: 8, index: 344 }], populationRow: 2, ...change,
+  });
+  backend.validateReplayRequest(capabilities, request({ anatomyPosition: 41, activity: activity(), patternLayers: [6, 10, 35] }));
+  backend.validateReplayRequest(capabilities, request());
+  for (const [bad, message] of [
+    [request({ patternLayers: [1] }), /needs the anatomy position/],
+    [request({ anatomyPosition: 1, patternLayers: Array.from({ length: 17 }, (_, i) => i) }), /1 to 16 layers/],
+    [request({ anatomyPosition: 1, patternLayers: [2, 2] }), /distinct layers/],
+    [request({ anatomyPosition: 1, patternLayers: [36] }), /distinct layers/],
+    [request({ anatomyPosition: 4096 }), /anatomy position/],
+    [request({ anatomyPosition: 5, tokenCount: 5 }), /anatomy position/],
+    [request({ tokenCount: 4097 }), /1 to 4096 positions/],
+    [request({ activity: activity({ spans: [] }) }), /1 to 4 spans/],
+    [request({ activity: activity({ traces: Array.from({ length: 33 }, (_, index) => ({ kind: "neuron", layer: 0, index })) }) }), /at most 32 units/],
+    [request({ activity: activity({ populationRow: 8 }) }), /population row/],
+  ]) {
+    assert.throws(() => backend.validateReplayRequest(capabilities, bad), message);
+  }
 
   // ------------------------------------------------------------------------ tensors ---
   const rows = backend.f32Tensor(new Float32Array(6), [2, 3]);
@@ -110,142 +141,110 @@ try {
     [...initialLayer, ...initialLayer],
   );
   assert.deepEqual(backend.unitScalesLayout(tinySpec), { stride: 8, positive: 0, negative: 3, head: 6 });
+  assert.equal(backend.UNIT_POSITIONS_FROM, 1);
 
-  const metaLayout = backend.replayMetaLayout(v4);
-  assert.deepEqual(metaLayout, {
-    length: 134, anatomyPosition: 0, spanCount: 1, spans: 2, populationRow: 18, traceCount: 19,
-    traces: 20, patternLayerCount: 116, patternLayers: 117, flags: 133,
-  });
-  assert.throws(() => backend.replayMetaLayout(residual), /no replay entry point/);
-  const qwenModel = { layerCount: 36, contextTokens: 4096, blockSpec: spec };
-  const meta = backend.encodeReplayMeta(v4, qwenModel, {
-    anatomyPosition: 41,
-    activity: {
-      spans: [{ firstRow: 0, rows: 3, firstPosition: -1 }, { firstRow: 3, rows: 5, firstPosition: 30 }],
-      rowCount: 8,
-      scales: { kind: "unit_scales", id: "s", bytes: 0, shape: [36, 19488] },
-      traces: [{ kind: "neuron", layer: 8, index: 344 }, { kind: "head", layer: 20, index: 3 }],
-      populationRow: 2,
-    },
-    patternLayers: [6, 10, 35],
-  });
-  assert.equal(meta.length, 134);
-  assert.deepEqual(Array.from(meta.subarray(0, 18)), [
-    41, 2, 0, 3, -1, 1, 3, 5, 30, 0, -1, -1, -1, -1, -1, -1, -1, -1,
+  // ------------------------------------- replay segments under a drowse-core program ---
+  // A drowse-core `Program` is a `ReplayProgram` as it stands: segments split where any
+  // control's frame changes, a gated program steps one decode position per forward, and a
+  // thinking-phase window refuses on a thinking model (native `replay_segments`).
+  const core = await loadDrowseCore();
+  const both = { prompt: true, generated: true, thinking: true, response: true, first_n: null, after_n: null, gate: null };
+  const compose = (terms) => {
+    const factors = new core.WhitenerFactors();
+    const identity = Float64Array.from({ length: 16 }, (_, index) => (index % 5 === 0 ? 1 : 0));
+    for (const layer of [0, 1]) factors.addLayer(layer, [0, 0, 0, 0], identity, [1, 1, 1, 1], 1e-3);
+    const composer = new core.Composer(2, { 0: [0, 0, 0, 0], 1: [0, 0, 0, 0] }, factors.finish());
+    terms.forEach((control, index) => {
+      const direction = [0, 0, 0, 0];
+      direction[index % 4] = 1;
+      composer.addVector(`t${index}`, { 0: direction, 1: direction }, 0.5, { control });
+    });
+    return composer.finish();
+  };
+  const plain = compose([both]);
+  assert.deepEqual(replay.replaySegments(plain, 3, 7), [
+    { start: 0, stop: 7, prefill: false, endsPrompt: false, genStep: 0, gated: false, inSpan: true },
   ]);
-  assert.deepEqual(Array.from(meta.subarray(18, 27)), [2, 2, 8, 0, 344, 20, 1, 3, -1]);
-  assert.deepEqual(Array.from(meta.subarray(116, 134)), [3, 6, 10, 35, ...Array(13).fill(-1), 7]);
-  const none = backend.encodeReplayMeta(v4, qwenModel, { anatomyPosition: null, activity: null, patternLayers: null });
-  assert.deepEqual([none[0], none[1], none[18], none[19], none[116], none[133]], [-1, 0, -1, 0, 0, 0]);
-  assert.throws(
-    () => backend.encodeReplayMeta(v4, qwenModel, { anatomyPosition: null, activity: null, patternLayers: [1] }),
-    /query at the anatomy position/,
-  );
-  assert.throws(
-    () => backend.encodeReplayMeta(v4, qwenModel, { anatomyPosition: 1, activity: null, patternLayers: [3, 2] }),
-    /must ascend/,
-  );
-  assert.throws(
-    () => backend.encodeReplayMeta(v4, qwenModel, {
-      anatomyPosition: 1, activity: null, patternLayers: Array.from({ length: 17 }, (_, i) => i),
-    }),
-    /1 to 16 layers/,
-  );
-  // Nothing wraps in the int32 table: rows, positions and units are bounded by the model.
-  const activityAt = (change) => ({
-    anatomyPosition: null,
-    patternLayers: null,
-    activity: {
-      spans: [{ firstRow: 0, rows: 1, firstPosition: 1 }], rowCount: 1,
-      scales: { kind: "unit_scales", id: "s", bytes: 0, shape: [36, 19488] },
-      traces: [], populationRow: null, ...change,
-    },
-  });
-  assert.throws(
-    () => backend.encodeReplayMeta(v4, qwenModel, activityAt({
-      rowCount: 4294967297, spans: [{ firstRow: 4294967296, rows: 1, firstPosition: 1 }],
-    })),
-    /fit the compiled context/,
-  );
-  assert.throws(
-    () => backend.encodeReplayMeta(v4, qwenModel, activityAt({ spans: [{ firstRow: 0, rows: 1, firstPosition: 4096 }] })),
-    /outside the node's rows or the context/,
-  );
-  assert.throws(
-    () => backend.encodeReplayMeta(v4, qwenModel, activityAt({ traces: [{ kind: "neuron", layer: 0, index: 9728 }] })),
-    /trace unit 9728 is out of range/,
-  );
-  assert.throws(
-    () => backend.encodeReplayMeta(v4, qwenModel, activityAt({ traces: [{ kind: "head", layer: 0, index: 32 }] })),
-    /trace unit 32 is out of range/,
-  );
-  assert.throws(
-    () => backend.encodeReplayMeta(v4, qwenModel, { anatomyPosition: 4096, activity: null, patternLayers: null }),
-    /anatomy position 4096/,
-  );
-  // An authored first turn's unproduced first row (a one-row span at column −1) is valid.
-  const unproduced = backend.encodeReplayMeta(v4, qwenModel, activityAt({ spans: [{ firstRow: 0, rows: 1, firstPosition: -1 }] }));
-  assert.deepEqual(Array.from(unproduced.subarray(2, 6)), [0, 1, -1, 1]);
+  assert.deepEqual(replay.replaySegments(null, 3, 7), replay.replaySegments(plain, 3, 7));
 
-  // ------------------------------------------- buffer sizes against B1 §2.3, §3.1, §6 ---
-  const MiB = 2 ** 20;
-  const qwen4b = backend.blockSitesBufferElements(v4, {
-    layerCount: 36, hiddenSize: 2560, contextTokens: 4096, prefillChunkSize: 2048, blockSpec: spec,
-  });
-  assert.equal(qwen4b.headGrams * 4 / MiB, 72);
-  assert.equal(qwen4b.patternKeysSlot * 4 / MiB, 16);
-  // Sixteen slots at the full context: 256 MiB, within the 1 GiB binding every units model needs.
-  assert.equal(qwen4b.patternKeysSlot * v4.maxPatternLayers * 4 / MiB, 256);
-  assert.equal(qwen4b.traces * 4 / MiB, 0.5);
-  assert.ok(Math.abs(qwen4b.activityState * 4 / MiB - 4.0) < 0.05);
-  assert.equal(qwen4b.anatomyTaps, 36 * 29184);
-  assert.equal(qwen4b.unitMeta, 4 * 37 + 2 * (256 + 64 + 64 + 16));
-  assert.equal(qwen4b.unitCoeff, 2 * 256 + 64 + 64 * 128);
-  assert.equal(qwen4b.replayMeta, 134);
-  const gemma270m = backend.blockSitesBufferElements(v4, {
-    layerCount: 18, hiddenSize: 640, contextTokens: 4096, prefillChunkSize: 2048,
-    blockSpec: { ...spec, dFF: 2048, nHeads: 4, nKvHeads: 1, headDim: 256 },
-  });
-  assert.equal(gemma270m.headGrams * 4 / MiB, 18);
-  assert.equal(gemma270m.tapGrams * 4 / MiB, 4);
-  assert.ok(gemma270m.unitMeta * 4 + gemma270m.unitCoeff * 4 < 100 * 1024, "unit tables stay under 100 KiB");
+  const windowed = compose([both, { ...both, prompt: false, first_n: 2 }]);
+  assert.deepEqual(
+    replay.replaySegments(windowed, 3, 7).map(({ start, stop, prefill, endsPrompt, genStep, gated }) => [start, stop, prefill, endsPrompt, genStep, gated]),
+    [[0, 3, true, true, 0, false], [3, 4, false, false, 1, false], [4, 7, false, false, 2, false]],
+    "the first_n:2 window fires on generated tokens 0 and 1: the prefill's last row, which ends the prompt, and the forward at position 3",
+  );
+  assert.deepEqual(Array.from(windowed.frame(true, false, 0, null, true, 3)), [1, 2]);
+  // Outside the node's steering positions nothing fires: the split marks those pieces, and only
+  // the prefill's last piece ends the prompt.
+  assert.deepEqual(
+    replay.replaySegments(windowed, 3, 7, false, [[1, 5]]).map(({ start, stop, endsPrompt, genStep, inSpan }) => [start, stop, endsPrompt, genStep, inSpan]),
+    [[0, 1, false, 0, false], [1, 3, true, 0, true], [3, 4, false, 1, true], [4, 5, false, 2, true], [5, 7, false, 3, false]],
+  );
 
-  // ------------------------------------------------- the library's binding (HOOK_ABI.md §10) ---
-  // The units machinery's largest buffer: pattern_keys whole at the largest context (qwen3-4b,
-  // 4096 tokens: 256 MiB), else the head grams or a chunk's [prefill, 2·d_ff] gate/up activation.
-  const qwen4bModel = { layerCount: 36, hiddenSize: 2560, contextTokens: 4096, prefillChunkSize: 2048, blockSpec: spec };
-  assert.equal(backend.blockSitesBindingBytes(v4, qwen4bModel), 256 * MiB);
-  assert.equal(backend.blockSitesBindingBytes(v4, { ...qwen4bModel, contextTokens: 2048 }), 160 * MiB,
-    "at 2048 tokens a layer's head rows (32 × 4 × 128 × 2560) outgrow the chunk's gate/up " +
-    "(2048 × 2 × 9728, 152 MiB) and pattern_keys (128 MiB)");
-  // The catalog's binding: the largest of that, the largest weight, a 64-row vocabulary read and a
-  // resident lens layer. gemma3-4b's q4 embedding (320 MiB) wins; qwen3-4b's pattern_keys win.
-  const library = (overrides) => backend.libraryBindingBytes(v4, {
-    ...qwen4bModel, vocabSize: 151_936, largestWeightBytes: 194_478_080, ...overrides,
-  });
-  assert.equal(library({}), 256 * MiB);
-  assert.equal(library({ vocabSize: 262_208, largestWeightBytes: 335_626_240 }), 335_626_240);
-  const pythia = { layerCount: 6, hiddenSize: 512, contextTokens: 2048, prefillChunkSize: 1024, blockSpec: null, vocabSize: 50_304 };
-  assert.equal(backend.libraryBindingBytes(residual, { ...pythia, largestWeightBytes: 103_022_592 }), 103_022_592);
-  assert.equal(backend.libraryBindingBytes(residual, { ...pythia, largestWeightBytes: 1 }), backend.VOCAB_READ_ROWS * 50_304 * 4,
-    "a tiny library still binds a vocabulary read's rows");
-  assert.throws(() => backend.libraryBindingBytes(v4, { ...pythia, largestWeightBytes: 1 }), /block spec/);
-  assert.throws(() => library({ largestWeightBytes: 0 }), /largestWeightBytes/);
-  // The largest weight as the GPU holds it, from tensor-cache.json (a bf16-encoded fp32 record
-  // binds fp32 bytes): gemma3-270m's q0f32 embedding is the 640 MiB binding.
-  const q0Cache = { records: [{ records: [{ dtype: "float32", shape: [262144, 640], format: "f32-to-bf16" }] }] };
-  assert.equal(backend.largestWeightTensorBytes(q0Cache), 640 * MiB);
-  for (const cache of [
-    { records: [] },
-    { records: [{}] },
-    { records: [{ records: [{ dtype: "float32", shape: [-1] }] }] },
-    { records: [{ records: [{ dtype: "unknown", shape: [1] }] }] },
-    { records: [{ records: [{ dtype: "float32", shape: [Number.MAX_SAFE_INTEGER, 2] }] }] },
-  ]) {
-    assert.throws(() => backend.largestWeightTensorBytes(cache), /weight tensor/);
+  const gated = compose([both, { ...both, gate: { probe: "neuron/L1n0", op: ">=", threshold: 0.5 } }]);
+  assert.deepEqual(
+    replay.replaySegments(gated, 3, 6).map(({ start, stop, prefill, genStep, gated: stepped }) => [start, stop, prefill, genStep, stepped]),
+    [[0, 3, true, 0, true], [3, 4, false, 1, true], [4, 5, false, 2, true], [5, 6, false, 3, true]],
+  );
+  const thinkingOnly = compose([both, { ...both, prompt: false, response: false }]);
+  for (const length of [6, 3]) {
+    // Raw token 0 too: the prompt's last position fires a phase window in the phase the prompt
+    // ended in, which the node does not record.
+    assert.throws(
+      () => replay.replaySegments(thinkingOnly, 3, length, true),
+      (error) => error.code === "SteeringCompositionError" && error.status === 422 && /thinking-phase terms/.test(error.message),
+    );
   }
+  assert.equal(replay.replaySegments(thinkingOnly, 3, 6, false).length, 2, "a model that cannot think never enters the phase");
 
-  console.log("block-sites backend seam: surfaces, errors, tensors and replay layouts pass");
+  // ------------------------------------------------- driving a replay on the CPU reference ---
+  const file = JSON.parse(readFileSync(new URL("../src/hosted/runtime/fixtures/units-tiny-models-v1.json", import.meta.url), "utf8"));
+  const model = tiny.tinyModelWeights(file, "gemma3");
+  const cpuBackend = cpu.cpuBlockSitesBackend(model, { contextTokens: 16 });
+  assert.deepEqual(cpuBackend.capabilities().limits, limits);
+  const fed = [];
+  const recording = {
+    ...cpuBackend,
+    async openReplay(replayRequest, signal) {
+      const opened = await cpuBackend.openReplay(replayRequest, signal);
+      return {
+        ...opened,
+        forward: (segment) => {
+          fed.push([segment.tokenIds.length, [...segment.frame]]);
+          return opened.forward(segment);
+        },
+      };
+    },
+  };
+  const forward = { ids: Int32Array.from([1, 5, 6, 7, 8, 9, 10]), promptLength: 3, rawIds: Int32Array.from([7, 8, 9, 10]), spans: [] };
+  const anatomyRequest = { anatomyPosition: 6, activity: null, patternLayers: null };
+  const steered = await replay.driveReplay(recording, { ...anatomyRequest, program: windowed }, forward);
+  assert.deepEqual(fed, [[3, [1, 2]], [1, [1, 1]], [3, [1, 0]]],
+    "the prefill fires the always-on control on every row and the generated-only window on its last row (generated token 0), the first decode step both");
+  const unsteered = await replay.driveReplay(cpuBackend, { ...anatomyRequest, program: null }, forward);
+  assert.deepEqual(Array.from(steered.anatomyTaps.data), Array.from(unsteered.anatomyTaps.data),
+    "the CPU reference reads; it does not steer");
+  fed.length = 0;
+  await replay.driveReplay(recording, { ...anatomyRequest, program: windowed }, { ...forward, positionSpans: [[4, 6]] });
+  assert.deepEqual(fed.map(([, frame]) => frame), [[0, 0], [0, 0], [1, 0], [0, 0]], "outside the steering positions nothing fires");
+  // A gated replay needs the engine to score its gates; the reference scores none, so it refuses
+  // in native's words rather than leaving the gate shut.
+  await assert.rejects(
+    replay.driveReplay(cpuBackend, { ...anatomyRequest, program: gated }, forward),
+    (error) => error.code === "SteeringCompositionError" && error.status === 422 && /neuron\/L1n0/.test(error.message),
+  );
+  // A frame that does not match the program is the engine's to refuse.
+  const opened = await cpuBackend.openReplay({ ...anatomyRequest, anatomyPosition: null, program: windowed, tokenCount: 2 });
+  await assert.rejects(opened.forward({ tokenIds: Int32Array.from([1, 2]), frame: new Uint8Array(1) }), /one byte per control/);
+  await opened.cancel();
+  assert.deepEqual(replayProgram.EMPTY_REPLAY_PROGRAM.controls, []);
+  assert.equal(replayProgram.EMPTY_REPLAY_PROGRAM.frame(true, false, 0, null).length, 0);
+
+  const residual = cpu.cpuBlockSitesBackend(model, { contextTokens: 16, unitRefusal: "layer 0: no unit sites here" });
+  assert.equal(residual.capabilities().blockSpec, null);
+  await assert.rejects(residual.openReplay(request()), (error) => error.status === 422 && error.message === "layer 0: no unit sites here");
+
+  console.log("block-sites backend seam: surfaces, errors, bounds, tensors, layouts and replay driving pass");
 } finally {
   await server.close();
 }

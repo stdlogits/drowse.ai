@@ -26,7 +26,18 @@ import type {
   WSSubmitRequest,
   WSTreeMutatedEvent,
 } from "@stdlogits/drowse/webui/lib/types";
-import type { StructuredHookProgramBuffers } from "./structuredHookProgram";
+
+/** What the loom reads off a compiled steering program; the rest is the engine's. A node replay
+ *  (the units members) also needs the program to be a `ReplayProgram` (`units/replayProgram.ts`),
+ *  which melatonin's compiled steering is through its drowse-core `Program`. */
+export interface LoomSteeringProgram {
+  readonly activeRole?: string | null;
+  readonly steeringExpression?: string;
+}
+
+/** A generation plan whose hook program is runtime `P`'s compiled steering. */
+export type LoomGenerationPlan<P extends LoomSteeringProgram> =
+  GenerationPlan<P>;
 import type {
   BrowserInstrumentRuntime,
   BrowserTokenReplayRequest,
@@ -52,17 +63,15 @@ import {
   browserReadingsDiff,
   browserTextDiff,
 } from "./browserLoomDiff";
-import type {
-  WebLlmGeneratedToken,
-  WebLlmGenerationPlan,
-  WebLlmGenerationResult,
-  WebLlmReplayScore,
-  WebLlmRuntimeCapabilities,
-} from "./webLlmGeneration";
 import {
-  validateWebLlmGenerationSettings,
-  webLlmGenerationErrorUsage,
-} from "./webLlmGeneration";
+  type GeneratedToken,
+  type GenerationPlan,
+  type GenerationResult,
+  type ReplayScore,
+  type RuntimeCapabilities,
+  generationUsageOf,
+  validateGenerationSettings,
+} from "./generationPlan";
 import { randomUuid } from "./randomId";
 import { isRoleSlug } from "@stdlogits/drowse/webui/lib/roleSlug";
 import { aggregateEnvelope, aggregateMeasurements, rowMeasurements } from "./measurementRows";
@@ -88,25 +97,25 @@ interface ContinuationContext {
   forcedPrefix: number[];
 }
 
-export interface BrowserGenerationPort {
+export interface BrowserGenerationPort<P extends LoomSteeringProgram = LoomSteeringProgram> {
   streamGeneration(
-    plan: WebLlmGenerationPlan,
-    onToken: (token: WebLlmGeneratedToken) => void | Promise<void>,
-  ): Promise<WebLlmGenerationResult>;
+    plan: LoomGenerationPlan<P>,
+    onToken: (token: GeneratedToken) => void | Promise<void>,
+  ): Promise<GenerationResult>;
   stop(): Promise<void>;
-  runtimeCapabilities?(): WebLlmRuntimeCapabilities;
+  runtimeCapabilities?(): RuntimeCapabilities;
   tokenizeText?(text: string): Promise<number[]>;
   decodeTokens?(tokenIds: readonly number[]): Promise<string>;
   /** The token ids the engine prefills for a generation plan's input (its chat template, roles
    *  and thinking state), so a node replays on the block-sites backend exactly as it ran. */
   renderPromptTokenIds?(
-    plan: Pick<WebLlmGenerationPlan, "input" | "thinking" | "generationSeat" | "generationRoleName">,
+    plan: Pick<GenerationPlan, "input" | "thinking" | "generationSeat" | "generationRoleName">,
   ): Promise<number[]>;
 }
 
-export interface BrowserLoomOptions {
+export interface BrowserLoomOptions<P extends LoomSteeringProgram = LoomSteeringProgram> {
   session: SessionInfo;
-  generation: BrowserGenerationPort;
+  generation: BrowserGenerationPort<P>;
   initialTree?: LoomTreeJSON;
   drowseVersion?: string;
   now?: () => number;
@@ -114,7 +123,7 @@ export interface BrowserLoomOptions {
   compileSteering?: (
     expression: string,
     probeRequests?: readonly ProbeRequest[],
-  ) => Promise<StructuredHookProgramBuffers> | StructuredHookProgramBuffers;
+  ) => Promise<P> | P;
   steeringDelta?: (parent: string | null, child: string | null) => string;
   /** The installed manifolds bare atoms resolve against (the compiler's), for the `inverted`
    *  regen; without them nothing resolves, as with an empty registry. */
@@ -126,25 +135,25 @@ export interface BrowserLoomOptions {
   maxOutputTokens?: number;
 }
 
-export class BrowserLoomRuntime {
+export class BrowserLoomRuntime<P extends LoomSteeringProgram = LoomSteeringProgram> {
   private session: SessionInfo;
   private tree: LoomTreeJSON;
-  private readonly generation: BrowserGenerationPort;
+  private readonly generation: BrowserGenerationPort<P>;
   private readonly now: () => number;
   private readonly createId: (kind: "generation" | "node") => string;
-  private readonly compileSteering: BrowserLoomOptions["compileSteering"];
+  private readonly compileSteering: BrowserLoomOptions<P>["compileSteering"];
   private readonly steeringDelta: BrowserLoomOptions["steeringDelta"];
   private readonly steeringManifolds: BrowserLoomOptions["steeringManifolds"];
   private readonly probeHashes: BrowserLoomOptions["probeHashes"];
   private readonly instruments: BrowserInstrumentRuntime | undefined;
-  private readonly runtimeCapabilities: WebLlmRuntimeCapabilities | null;
+  private readonly runtimeCapabilities: RuntimeCapabilities | null;
   private readonly maxOutputTokens: number;
   private generating = false;
   private stopRequested = false;
   private generationController: AbortController | null = null;
   private generationReservation: GenerationReservation | null = null;
 
-  constructor(options: BrowserLoomOptions) {
+  constructor(options: BrowserLoomOptions<P>) {
     this.maxOutputTokens = options.maxOutputTokens ?? MAX_OUTPUT_TOKEN_COUNT;
     if (!Number.isSafeInteger(this.maxOutputTokens) || this.maxOutputTokens < 1) {
       throw loomError(
@@ -431,7 +440,7 @@ export class BrowserLoomRuntime {
         "The selected browser model does not expose verified thinking tokens",
       );
     }
-    validateWebLlmGenerationSettings(sampling, requestThinking);
+    validateGenerationSettings(sampling, requestThinking);
     for (let siblingIndex = 0; siblingIndex < siblingCount; siblingIndex += 1) {
       const generationId = this.uniqueId("generation");
       await emit({
@@ -503,7 +512,7 @@ export class BrowserLoomRuntime {
             (siblingSampling.max_tokens ?? this.session.config.max_tokens ?? 512),
         };
       }
-      validateWebLlmGenerationSettings(siblingSampling, effectiveThinking);
+      validateGenerationSettings(siblingSampling, effectiveThinking);
       // The node keeps the canonical steering its envelopes bind (native's recipe steering).
       const nodeRecipe = recipe(
         boundSteering(hookProgram, effectiveSteering) ?? null,
@@ -598,11 +607,11 @@ export class BrowserLoomRuntime {
         );
         break;
       }
-      let result: WebLlmGenerationResult;
+      let result: GenerationResult;
       const startedAt = performance.now();
       let lastEnvelope: MeasurementsEnvelopeJSON | undefined;
       try {
-        const plan: WebLlmGenerationPlan = {
+        const plan: LoomGenerationPlan<P> = {
           signal: this.generationController!.signal,
           input: generationInput(
             request,
@@ -619,7 +628,6 @@ export class BrowserLoomRuntime {
           steeringExpression: boundSteering(hookProgram, effectiveSteering),
           position_spans: settings.positionSpans,
           hookProgram,
-          liveInstruments: this.instruments?.liveInstruments() ?? null,
           maxOutputTokens: this.maxOutputTokens,
           ...(fork === null ? {} : { measurementStartRawIndex: prefix!.length }),
           ...(fork !== null
@@ -695,7 +703,7 @@ export class BrowserLoomRuntime {
         });
       } catch (error) {
         if (this.stopRequested) {
-          const partialUsage = webLlmGenerationErrorUsage(error);
+          const partialUsage = generationUsageOf(error);
           await this.finalizeGeneration(
             node,
             cancelledGenerationResult(
@@ -772,7 +780,7 @@ export class BrowserLoomRuntime {
 
   private async finalizeGeneration(
     node: LoomNodeJSON,
-    result: WebLlmGenerationResult,
+    result: GenerationResult,
     finishReason: FinishReason,
     rawTokenIds: readonly number[],
     sawRawToken: boolean,
@@ -1313,13 +1321,14 @@ export class BrowserLoomRuntime {
         ),
         sampling: settings.sampling,
         readoutTopK: request.options.topK,
+        readoutFamily: request.family === "units" ? undefined : request.family,
+        ...(request.layers === undefined ? {} : { readoutLayers: request.layers }),
         thinking: settings.thinking,
         generationSeat: this.session.is_base_model || request.options.raw ? null : node.role as ChatRole,
         generationRoleName: this.session.is_base_model || request.options.raw ? null : node.role_label,
         steeringExpression: boundSteering(hookProgram, settings.steering),
         position_spans: settings.positionSpans,
         hookProgram,
-        liveInstruments: this.instruments?.liveInstruments() ?? null,
         maxOutputTokens: this.maxOutputTokens,
         replay: { forcedPrefixTokenIds: forcedPrefix },
         measurementTargetRawIndex: request.rawIndex,
@@ -1466,7 +1475,7 @@ export class BrowserLoomRuntime {
   private async replayNodeScores(
     node: LoomNodeJSON,
     scoreTokenIds: readonly number[],
-  ): Promise<Map<number, WebLlmReplayScore>> {
+  ): Promise<Map<number, ReplayScore>> {
     const forcedPrefix = [...node.raw_token_ids!];
     const settings = replaySettings(
       this.session,
@@ -1478,7 +1487,7 @@ export class BrowserLoomRuntime {
     const hookProgram = settings.steering
       ? await this.compileRequiredSteering(settings.steering)
       : null;
-    const scores = new Map<number, WebLlmReplayScore>();
+    const scores = new Map<number, ReplayScore>();
     await this.generation.streamGeneration({
       input: generationInput(
         { type: "generate", input: null, raw: this.session.is_base_model === true },
@@ -1493,7 +1502,6 @@ export class BrowserLoomRuntime {
       steeringExpression: boundSteering(hookProgram, settings.steering),
       position_spans: settings.positionSpans,
       hookProgram,
-      liveInstruments: this.instruments?.liveInstruments() ?? null,
       maxOutputTokens: this.maxOutputTokens,
       replay: { forcedPrefixTokenIds: forcedPrefix, scoreTokenIds },
       onRawToken: (token) => {
@@ -1534,7 +1542,7 @@ export class BrowserLoomRuntime {
 
   /** The units members' node replays (B5), or null when the engine cannot render a prompt to
    *  token ids or the session has no steering compiler. */
-  unitsNodeReplay(): UnitsNodeReplayPort | null {
+  unitsNodeReplay(): UnitsNodeReplayPort<P> | null {
     if (!this.generation.renderPromptTokenIds || !this.compileSteering) return null;
     return { nodeForward: (nodeId, rawIndex, options) => this.unitsNodeForward(nodeId, rawIndex, options) };
   }
@@ -1543,7 +1551,7 @@ export class BrowserLoomRuntime {
     nodeId: string,
     rawIndex: number | null,
     options: { steered: boolean; raw: boolean; label: string; produced: boolean },
-  ): Promise<UnitsNodeReplay> {
+  ): Promise<UnitsNodeReplay<P>> {
     return this.withReplayLock(async () => {
       const authored = this.requireNode(nodeId);
       if (authored.recipe === null && (authored.role === "user" || authored.role === "assistant")) {
@@ -1605,7 +1613,7 @@ export class BrowserLoomRuntime {
   private compileRequiredSteering(
     expression: string,
     probeRequests?: readonly ProbeRequest[],
-  ): Promise<StructuredHookProgramBuffers> {
+  ): Promise<P> {
     if (!this.compileSteering) {
       throw loomError(
         "STEERING_COMPILER_UNAVAILABLE",
@@ -1618,7 +1626,7 @@ export class BrowserLoomRuntime {
   private async preflightGenerationSteering(
     expression: string,
     probeRequests?: readonly ProbeRequest[],
-  ): Promise<StructuredHookProgramBuffers> {
+  ): Promise<P> {
     const program = await this.compileRequiredSteering(expression, probeRequests);
     const activeRole = activeAssistantRole(program);
     if (activeRole !== null && !this.session.role_substitution_supported) {
@@ -2157,7 +2165,7 @@ function generationInput(
   systemPrompt: string | null,
   stateless = false,
   stringRoleLabel: string | null = null,
-): WebLlmGenerationPlan["input"] {
+): GenerationPlan["input"] {
   if (usesRawCompletionInput(request)) {
     if (request.type === "generate" && stateless) {
       return {
@@ -2200,7 +2208,7 @@ function cancelledGenerationResult(
   rawTokenCount: number,
   promptTokens = 0,
   lastEnvelope?: MeasurementsEnvelopeJSON,
-): WebLlmGenerationResult {
+): GenerationResult {
   const responseRows = node.tokens ?? [];
   const logprobs = responseRows
     .map((row) => row.logprob)
@@ -2541,7 +2549,7 @@ function roleLabel(role: ChatRole, sampling: WSSampling | null | undefined): str
   return sampling?.assistant_role?.trim() || null;
 }
 
-function activeAssistantRole(program: StructuredHookProgramBuffers | null): string | null {
+function activeAssistantRole(program: LoomSteeringProgram | null): string | null {
   const role = program?.activeRole;
   return typeof role === "string" ? role.trim() || null : null;
 }
@@ -3004,7 +3012,7 @@ function recipeSampling(value: RecipeSamplingJSON): WSSampling {
 
 function validateRecipeSampling(value: RecipeSamplingJSON | null): void {
   if (value === null) return;
-  validateWebLlmGenerationSettings(recipeSampling(value), false);
+  validateGenerationSettings(recipeSampling(value), false);
 }
 
 function parseRecipeSteering(value: string): void {
@@ -3092,20 +3100,20 @@ function roundSix(value: number): number {
   return Math.round((value + Number.EPSILON) * 1_000_000) / 1_000_000;
 }
 
-function replayLogprob(score: WebLlmReplayScore, tokenId: number): number | null {
+function replayLogprob(score: ReplayScore, tokenId: number): number | null {
   const value = replayRawLogprob(score, tokenId);
   return value !== undefined && Number.isFinite(value) ? value : null;
 }
 
-function replayRawLogprob(score: WebLlmReplayScore, tokenId: number): number | undefined {
+function replayRawLogprob(score: ReplayScore, tokenId: number): number | undefined {
   if (score.argmax.tokenId === tokenId) return score.argmax.logprob;
   return score.requestedLogprobs.find((row) => row.tokenId === tokenId)?.logprob ??
     score.topLogprobs.find((row) => row.tokenId === tokenId)?.logprob;
 }
 
 function approximateReplayKl(
-  scoreA: WebLlmReplayScore,
-  scoreB: WebLlmReplayScore,
+  scoreA: ReplayScore,
+  scoreB: ReplayScore,
 ): number | null {
   const tokenIds = new Set([
     ...scoreA.topLogprobs.map((row) => row.tokenId),
@@ -3541,9 +3549,9 @@ function loomError(code: string, message: string): Error & {
 /** The steering a generation's envelopes bind (native's recipe steering): the compiled
  *  expression's canonical text (`formatSteering`), so `a @when:x > 0.2` binds as `a@when:x>0.2`. */
 function boundSteering(
-  program: StructuredHookProgramBuffers | null,
+  program: LoomSteeringProgram | null,
   expression: string | null | undefined,
 ): string | null | undefined {
   if (!expression) return expression;
-  return (program as (StructuredHookProgramBuffers & { steeringExpression?: string }) | null)?.steeringExpression || expression;
+  return program?.steeringExpression || expression;
 }

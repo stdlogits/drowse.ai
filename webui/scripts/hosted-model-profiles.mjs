@@ -1,28 +1,5 @@
-import { structuredHookProfileForArchitecture } from "./overlay-vm-functions.mjs";
-
-// Hook ABI v5's two capacity profiles (HOOK_ABI.md §3): units on the dense gated architectures,
-// residual elsewhere. Which one an architecture attests is the overlay's own rule.
-const structuredHookProfiles = new Set(["standard-v5", "standard-v5-residual"]);
-
-export const HOOK_ABI = "block-sites-v6";
-export const RUNTIME_ABI = "drowse-web-runtime-v3";
-export const EXACT_READOUT_ABI = "exact-readout-v2";
-
-export function structuredHookProfile(value) {
-  if (!structuredHookProfiles.has(value)) {
-    throw new Error("structuredHookProfile is not allow-listed");
-  }
-  return value;
-}
-
-/** The profile a library of `architecture` must attest; throws when `value` is another. */
-export function architectureStructuredHookProfile(architecture, value) {
-  const expected = structuredHookProfileForArchitecture(architecture);
-  if (structuredHookProfile(value) !== expected) {
-    throw new Error(`${architecture} libraries attest ${expected}, not ${value}`);
-  }
-  return expected;
-}
+// What a runtime-lock model runs with: its thinking-token profile, weight format and prefill
+// chunk. The release tools and builders read these from the lock, never from an artifact.
 
 export function thinkingProfile(value) {
   if (value === null) return null;
@@ -61,65 +38,26 @@ export function sameThinkingProfile(left, right) {
   return JSON.stringify(thinkingProfile(left)) === JSON.stringify(thinkingProfile(right));
 }
 
-export function lockedModelExecutionProfiles(lock, manifest) {
-  const lockedStructuredHookProfile = structuredHookProfile(lock?.structuredHookProfile);
-  const artifactStructuredHookProfile = structuredHookProfile(manifest?.structuredHookProfile);
-  const lockedThinkingProfile = thinkingProfile(lock?.thinkingProfile);
-  const artifactThinkingProfile = thinkingProfile(manifest?.thinkingProfile);
-  const quantization = lockedQuantization(lock?.quantization);
-  const artifactQuantization = lockedQuantization(manifest?.quantization);
-  if (
-    artifactStructuredHookProfile !== lockedStructuredHookProfile ||
-    JSON.stringify(artifactThinkingProfile) !== JSON.stringify(lockedThinkingProfile) ||
-    artifactQuantization !== quantization
-  ) {
-    throw new Error("hosted model artifacts do not match runtime-lock execution profile");
+/** The execution profile of a lock model (lock schema 3). */
+export function lockedModelExecutionProfiles(lock) {
+  const weightFormat = lock?.weightFormat;
+  if (weightFormat !== "safetensors-f16" && weightFormat !== "mlc-q4f32_1") {
+    throw new Error("hosted weight format is not allow-listed");
   }
-  const { blockSpec, unitRefusal } = lockedBlockSites(lock, lockedStructuredHookProfile);
   const prefillChunkSize = lock?.prefillChunkSize;
   if (
     !Number.isSafeInteger(prefillChunkSize) || prefillChunkSize < 1 ||
-    prefillChunkSize > Math.min(...(lock?.contextProfiles ?? [0])) ||
-    (manifest?.prefillChunkSize !== undefined && manifest.prefillChunkSize !== prefillChunkSize)
+    prefillChunkSize > Math.min(...(lock?.contextProfiles ?? [0]))
   ) {
-    throw new Error("hosted model prefill chunk does not match the runtime lock");
+    throw new Error("hosted model prefill chunk does not fit the runtime lock's contexts");
   }
   return {
-    structuredHookProfile: lockedStructuredHookProfile,
-    thinkingProfile: lockedThinkingProfile,
-    quantization,
-    requiredFeatures: quantization === "q4f16_1" ? ["shader-f16"] : [],
-    // What the runtime attests a v5 library's descriptor against (HOOK_ABI.md §6): the block
-    // spec of a standard-v5 library, the refusal text of a standard-v5-residual one, and the
-    // prefill chunk it was compiled with.
-    blockSpec,
-    unitRefusal,
+    thinkingProfile: thinkingProfile(lock?.thinkingProfile),
+    weightFormat,
+    // melatonin reads f16 weights through f32 kernels, so no variant needs shader-f16.
+    requiredFeatures: [],
     prefillChunkSize,
   };
-}
-
-function lockedBlockSites(lock, profile) {
-  const blockSpec = lock?.blockSpec ?? null;
-  const unitRefusal = lock?.unitRefusal ?? null;
-  const units = profile === "standard-v5";
-  const residual = profile === "standard-v5-residual";
-  if (
-    units !== (blockSpec !== null) || residual !== (unitRefusal !== null) ||
-    (blockSpec !== null && (typeof blockSpec !== "object" || Array.isArray(blockSpec))) ||
-    (unitRefusal !== null && (typeof unitRefusal !== "string" || unitRefusal.length === 0))
-  ) {
-    throw new Error(
-      "runtime-lock blockSpec and unitRefusal do not match the structured hook profile",
-    );
-  }
-  return { blockSpec, unitRefusal };
-}
-
-function lockedQuantization(value) {
-  if (value !== "q4f16_1" && value !== "q4f32_1" && value !== "q0f32") {
-    throw new Error("hosted quantization is not allow-listed");
-  }
-  return value;
 }
 
 function delimiter(value, label) {

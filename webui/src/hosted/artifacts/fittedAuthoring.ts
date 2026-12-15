@@ -245,8 +245,24 @@ export async function browserFittedPack(input: BrowserFittedPackInput): Promise<
         tags: closure.tags,
         template_ref: closure.templateReference,
       };
+  // Python reads an authored manifest's domain and coordinates as it finds them, and native's
+  // nodes_sha256 hashes them as read (`canonical_json(self.domain)`); JSON.stringify spells 12.0
+  // as 12, which Python reads back as an int, so the manifest is written with Python's float
+  // spelling, the spelling authoredNodesSha256 hashes.
+  const manifestBytes = authored
+    ? new TextEncoder().encode(`${pythonCanonicalJson({
+      ...manifoldPayload,
+      domain: pythonFloatDomain(manifold.domain),
+      nodes: manifold.nodes.map((node) => ({
+        label: node.label,
+        coords: node.coords.map((value) => new ForcedPythonFloat(value)),
+        role: node.role,
+        kind: node.kind,
+      })),
+    })}\n`)
+    : jsonBytes(manifoldPayload);
   const files: Record<string, Uint8Array> = {
-    [`${primary}/manifold.json`]: jsonBytes(manifoldPayload),
+    [`${primary}/manifold.json`]: manifestBytes,
     [`${primary}/${tensorName}`]: tensorBytes,
     [`${primary}/${sidecarName}`]: jsonBytes(sidecar),
   };

@@ -221,12 +221,15 @@ function model(id, displayName, tier) {
     displayName,
     description: "fixture",
     sourceUrl: "https://huggingface.co/fixture/model",
-    license: "Apache-2.0",
+    license: {
+      name: "Apache-2.0",
+      url: `https://huggingface.co/fixture/model-web/blob/${"a".repeat(40)}/LICENSE.model`,
+      notice: null,
+    },
     languages: ["en"],
     variants: [{
       id: variantId,
       tier,
-      structuredHookProfile: "standard-v5",
       contextProfiles: [{
         contextTokens: 2048,
         bindingSha256: "b".repeat(64),
@@ -239,8 +242,9 @@ function model(id, displayName, tier) {
       downloadBytes: 1_000,
       requiredCorePackBytes: 100,
       requirements: { features: [], limits: {} },
-      runtimeIdentity: { hiddenSize: 1024 },
-      runtimeIdentitySha256: id.padEnd(64, "0").slice(0, 64),
+      runtimeIdentity: { model: { hiddenSize: 1024 } },
+      runtimeIdentitySha256: id.padEnd(64, "1").slice(0, 64),
+      modelIdentitySha256: id.padEnd(64, "0").slice(0, 64),
       files: [],
       packs: [],
     }],
@@ -257,7 +261,7 @@ function pack(variant, id, kind, bytes) {
     sourceRevision: "a".repeat(40),
     bytes,
     required: false,
-    runtimeIdentitySha256: variant.runtimeIdentitySha256,
+    modelIdentitySha256: variant.modelIdentitySha256,
     compatibleContextBindingSha256: [variant.contextProfiles[0].bindingSha256],
     files: [{
       path: `${id}.bin`,
@@ -783,18 +787,7 @@ try {
     pack(variant, "gemma-sae", "sae", 8 * 1024 * 1024),
   ];
   const catalog = {
-    document: {
-      schemaVersion: 1,
-      sequence: 1,
-      issuedAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-      runtimeAbi: "fixture-runtime",
-      models: [model("gemma3-270m-instruct", "Gemma 3 270M", "fastest"), oneB],
-    },
-    exactBytes: new Uint8Array(),
-    signature: { schemaVersion: 1, algorithm: "Ed25519", keyId: "fixture", signature: "" },
-    allowDownloads: true,
-    stale: false,
+    models: [model("gemma3-270m-instruct", "Gemma 3 270M", "fastest"), oneB],
   };
   const runtimeSnapshot = {
     lifecycle: "unloaded",
@@ -840,7 +833,7 @@ try {
   });
   await shell.check();
   assert.deepEqual(
-    recommendedCatalog.document.models.map(({ id }) => id),
+    recommendedCatalog.models.map(({ id }) => id),
     ["gemma3-270m-instruct", "gemma3-1b-instruct"],
   );
   assert.equal(recommendedPreference, "speed");

@@ -10,7 +10,10 @@ async function home(page: Page, installed = true) {
     const [{ default: Harness }, { mount }] = await Promise.all([import(moduleUrl), import("/e2e/svelte-runtime.ts")]);
     const models = ["Gemma 3 1B", "Gemma 3 4B", "Qwen3 0.6B", "Qwen3 1.7B", "GPT-2", "Pythia 410M", "Pythia 1.4B", "Qwen3 0.6B Base"].map((name, index) => ({
       id: `model-${index}`, modelId: name.toLowerCase().replaceAll(" ", "-"), modelType: index < 4 ? "chat" : "base",
-      name, catalogAvailable: true, tier: "fastest", sourceUrl: "https://example.com", license: "Apache-2.0",
+      name, catalogAvailable: true, tier: "fastest", sourceUrl: "https://example.com",
+      license: name.startsWith("Gemma")
+        ? { name: "Gemma", url: `https://huggingface.co/stdlogits/drowse-web-gemma3-${index}/blob/${"a".repeat(40)}/GEMMA-TERMS.html`, notice: "Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms" }
+        : { name: "Apache-2.0", url: `https://huggingface.co/stdlogits/drowse-web-fixture/blob/${"a".repeat(40)}/LICENSE.model`, notice: null },
       size: "2.28 GB", context: "Short conversations", contextTokens: 2048, fit: "eligible", reason: "Device memory is uncertain.", language: "English",
       installed: installed && [0, 3, 4].includes(index), setupComplete: installed && [0, 3, 4].includes(index),
       modelDownloadBytes: 2_000_000_000, firstRunBytes: 2_280_000_000, remainingDownloadBytes: installed && [0, 3, 4].includes(index) ? 0 : 2_280_000_000,
@@ -167,4 +170,16 @@ test("model choices pass axe in both themes", async ({ page }) => {
     expect((await new AxeBuilder({ page }).include(".new-chat-panel").analyze()).violations).toEqual([]);
     await page.keyboard.press("Escape");
   }
+});
+
+test("a Gemma model carries its terms notice and link until it is set up", async ({ page }) => {
+  await home(page);
+  const notice = "Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms";
+  // Gemma 3 4B is offered: its notice and a link to the terms in its repository at the locked revision.
+  await expect(card(page, 1).locator(".model-terms")).toContainText(notice);
+  await expect(card(page, 1).getByRole("link", { name: "Gemma terms" }))
+    .toHaveAttribute("href", `https://huggingface.co/stdlogits/drowse-web-gemma3-1/blob/${"a".repeat(40)}/GEMMA-TERMS.html`);
+  // Gemma 3 1B is already set up, and the other models carry no notice.
+  await expect(card(page, 0).locator(".model-terms")).toHaveCount(0);
+  await expect(page.locator(".model-terms")).toHaveCount(1);
 });
