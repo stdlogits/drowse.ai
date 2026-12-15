@@ -1,4 +1,3 @@
-export { BrowserFittingWorkerClient } from "../fitting/fittingWorkerClient";
 export {
   BrowserFittingCoordinator,
   anchorBrowserNeutralLayout,
@@ -32,11 +31,12 @@ export type {
   TopologyResult,
 } from "../fitting/workerContracts";
 
-export const BROWSER_ARTIFACT_AUTHORING_INTEGRATED = true;
-export const BROWSER_AUTHORING_IMPLEMENTATION_INTEGRATED = true;
-export const BROWSER_AUTHORING_RUNTIME_INTEGRATED = true;
-export const BROWSER_AUTHORING_RELEASE_VERIFIED =
-  BROWSER_AUTHORING_RUNTIME_INTEGRATED;
+export {
+  BROWSER_ARTIFACT_AUTHORING_INTEGRATED,
+  BROWSER_AUTHORING_IMPLEMENTATION_INTEGRATED,
+  BROWSER_AUTHORING_RELEASE_VERIFIED,
+  BROWSER_AUTHORING_RUNTIME_INTEGRATED,
+} from "./integrationFlags";
 
 export {
   WebLlmActivationCaptureSource,

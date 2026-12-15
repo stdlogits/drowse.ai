@@ -15,7 +15,7 @@ import { BrowserInstrumentRuntime } from "./browserInstrumentRuntime";
 import { browserArtifactProducer } from "./buildProvenance";
 import type { LensBand } from "./units/lensReads";
 
-export const BROWSER_MODEL_BACKEND_INTEGRATED = true;
+export { BROWSER_MODEL_BACKEND_INTEGRATED } from "./integrationFlags";
 
 export function compilerBackedFittingDependencies(
   compilerFor: (

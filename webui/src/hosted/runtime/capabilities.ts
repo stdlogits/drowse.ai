@@ -10,7 +10,6 @@ import {
 } from "./runtimeLock";
 import { resolveStructuredHookProfile } from "./structuredHookProfile";
 import { HOSTED_DISTRIBUTION_CONFIG } from "./distributionConfig";
-import { BROWSER_MODEL_BACKEND_INTEGRATED } from "./browserModelBackend";
 import {
   requestPersistentStorage as requestBrowserPersistentStorage,
   type PersistentStorageManager,
@@ -18,7 +17,8 @@ import {
 import {
   BROWSER_ARTIFACT_AUTHORING_INTEGRATED,
   BROWSER_AUTHORING_RUNTIME_INTEGRATED,
-} from "./browserAuthoring";
+  BROWSER_MODEL_BACKEND_INTEGRATED,
+} from "./integrationFlags";
 import { CATALOG_WEBGPU_LIMIT_NAMES } from "../../lib/runtime/catalog";
 import { windowsIntelGpuHint, windowsIntelGen9Blocked, WINDOWS_INTEL_GEN9_BLOCK } from "@stdlogits/drowse/webui/lib/runtime/gpuRecovery";
 
