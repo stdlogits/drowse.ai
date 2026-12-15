@@ -11,9 +11,10 @@
 // token it will produce, its thinking phase the stream's state after the tokens so far, and its
 // gates the scores the last forward's readbacks gave (the one-forward lag). A forced prefix token
 // is emitted in place of the sampled one, at the same step, so the forced run steers exactly as
-// the free one would.
+// the free one would. The instruments' reads (`instrumentReads.ts`) ride every forward, and a
+// token's measurement envelope is the one the forward that sampled it read.
 
-import type { WSSampling } from "@stdlogits/drowse/webui/lib/types";
+import type { MeasurementsEnvelopeJSON, WSSampling } from "@stdlogits/drowse/webui/lib/types";
 import { normalizeSteeringPositions, type SteeringPositionSpan } from "@stdlogits/drowse/webui/lib/runtime/steeringPositions";
 import {
   DrowseSampler,
@@ -23,6 +24,7 @@ import {
 import type { PromptPlan, RenderedPrompt } from "./promptIds";
 import type { PreparedHooksPort, PreparedSteering, SteeringGateBindings, SteeringProgramPort, TensorReadPort } from "./steering";
 import { prefillEnd, prefillIdentity, type SessionPrefixPort } from "./sessionPrefix";
+import type { GenerationMeasurementsPort, WireAction } from "./instrumentReads";
 import {
   type CapturedGenerationRow,
   type ClassifiedGenerationRow,
@@ -89,8 +91,12 @@ export interface MelatoninGenerationEngine {
     hooks: PreparedHooksPort | null,
     logits: "none" | "last",
   ): Promise<MelatoninForwardResult>;
-  /** The prepared program a compiled steering runs as on this model (the engine keeps it). */
-  prepareSteering(compiled: CompiledMelatoninSteering): Promise<PreparedSteering | null>;
+  /** The prepared program a compiled steering runs as on this model, with the instruments'
+   *  `extraActions` appended (or those alone without steering); the engine keeps it. */
+  prepareSteering(
+    compiled: CompiledMelatoninSteering | null,
+    extraActions?: readonly WireAction[],
+  ): Promise<PreparedSteering | null>;
   now?(): number;
 }
 
@@ -99,6 +105,9 @@ export async function streamMelatoninGeneration(
   plan: MelatoninGenerationPlan,
   onToken: (token: GeneratedToken) => void | Promise<void>,
   stopRequested: () => boolean = () => false,
+  /** What the instruments measure (`instrumentReads.ts`): each token's envelope from the forward
+   *  that sampled it, and the reply's aggregate. */
+  measurements: GenerationMeasurementsPort | null = null,
 ): Promise<GenerationResult> {
   const now = engine.now ?? (() => performance.now());
   validateInput(plan.input);
@@ -146,8 +155,9 @@ export async function streamMelatoninGeneration(
     ? { ...plan.thinkingProfile, startsInThinking: rendered.thinking }
     : null);
   const stopBuffer = new ResponseStopBuffer(engine.stopStrings?.(plan, sampling.stop ?? []) ?? sampling.stop ?? []);
-  const steering = plan.hookProgram?.program
-    ? await engine.prepareSteering(plan.hookProgram)
+  const measuring = measurements !== null && measurements.actions.length > 0 ? measurements : null;
+  const steering = plan.hookProgram?.program || measuring !== null
+    ? await engine.prepareSteering(plan.hookProgram ?? null, measuring?.actions ?? [])
     : null;
   const hooks = steering?.hooks ?? null;
 
@@ -173,12 +183,15 @@ export async function streamMelatoninGeneration(
         piece.perplexity,
         piece.rawIndex,
         returnTopK > 0 ? piece.topAlts?.slice(0, returnTopK) ?? null : null,
-        undefined,
+        piece.measurements,
         undefined,
         piece.replayScore,
+        undefined,
+        piece.aggregateSource?.envelope,
       );
       (token.thinking ? thinkingText : text).push(token.text);
       if (token.text === "") continue;
+      measuring?.observe(token.tokenId, piece.aggregateSource);
       if (!token.thinking) {
         responseRows.push({ text: token.text, tokenId: token.tokenId, logprob: piece.logprob });
       }
@@ -236,6 +249,7 @@ export async function streamMelatoninGeneration(
         totalTokens: promptIds.length + completion,
       };
       if (plan.onRawTokenStart) await plan.onRawTokenStart(step);
+      const measured = measuring === null ? {} : await measuring.token(forward!.reads, step);
       const row: CapturedGenerationRow = {
         text: decoder.push(tokenId),
         tokenId,
@@ -249,6 +263,7 @@ export async function streamMelatoninGeneration(
           logprob: entry.logprob,
         })),
         ...(replayRequested ? { replayScore: replayScore(result, tokenId, forcedToken, scoreIds) } : {}),
+        ...measured,
       };
       if (plan.onRawToken) await plan.onRawToken(row);
       for (const classified of thinking.consume(row)) await emit(stopBuffer.consume(classified));
@@ -292,6 +307,7 @@ export async function streamMelatoninGeneration(
       meanSurprise: meanLogprob === null ? null : -meanLogprob,
       prefillTokensPerSecond: rate(promptIds.length - reused, prefillSeconds),
       decodeTokensPerSecond: rate(decodeForwards, decodeSeconds),
+      ...await aggregate(measuring),
     };
   } catch (error) {
     rememberGenerationErrorUsage(error, usage);
@@ -328,6 +344,13 @@ export function prefillPieces(
  *  position targeting). */
 function inSpans(spans: readonly SteeringPositionSpan[] | null, position: number): boolean {
   return spans === null || spans.some(([start, end]) => position >= start && position < end);
+}
+
+async function aggregate(
+  measuring: GenerationMeasurementsPort | null,
+): Promise<{ measurements?: MeasurementsEnvelopeJSON }> {
+  const envelope = await measuring?.finish();
+  return envelope === undefined ? {} : { measurements: envelope };
 }
 
 function samplingParams(sampling: WSSampling) {

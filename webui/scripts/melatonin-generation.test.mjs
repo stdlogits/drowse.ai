@@ -95,8 +95,11 @@ function engineFor(model, PreparedSteering, { chunk = 2, maxSequence = 64 } = {}
     decode,
     resetSession() { model.resets = (model.resets ?? 0) + 1; },
     forward: (ids, hooks, logits) => model.forward(ids, hooks, logits),
-    async prepareSteering(compiled) {
-      steering ??= await PreparedSteering.prepare(model, compiled.program, compiled.gates, { record: true });
+    async prepareSteering(compiled, extraActions = []) {
+      steering ??= await PreparedSteering.prepare(model, compiled?.program ?? null, compiled?.gates ?? {}, {
+        record: true,
+        extraReads: extraActions,
+      });
       return steering;
     },
     get steering() { return steering; },
@@ -676,6 +679,74 @@ try {
       await turn(engine, text(22));
       assert.deepEqual(engine.session.log, ["reset", "truncate 16"]);
     }
+  }
+
+  // Measurements: the instruments' reads ride every forward (alone, with nothing steering) at its
+  // last position; each token's envelope comes from the forward that sampled it (the prompt's last
+  // forward measures the first token), and the reply's aggregate is the last content token's
+  // readings, without readouts. A family off live defers to one read of the aggregate's forward.
+  {
+    const { GenerationMeasurements } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/instrumentReads.ts");
+    const probe = (rows) => ({
+      fraction: 1, nearest: [], coords: [rows.row(1)[0]], residual: 0, assignment: [], membership: 1,
+      depth_com: [], depth_spread: [],
+    });
+    const family = (live, seen) => ({
+      layers: [1],
+      forward(rows, display) {
+        seen.push(rows.row(1)[0]);
+        if (!live) return display ? { deferred: true } : {};
+        return display ? { token: { geometry: { p: probe(rows) }, lensReadout: { aggregate: [] } } } : {};
+      },
+      aggregate(rows) { return { geometry: { p: probe(rows) } }; },
+    });
+    const measure = async ({ live, plan = {}, special = [2], options = {} }) => {
+      const model = new ScriptedModel({ next: (step) => [0, 1, 2, EOS][step], unit: (index) => index });
+      const seen = [];
+      const measurements = new GenerationMeasurements([family(live, seen)], {
+        bindings: { steering: null },
+        returnAggregate: plan.sampling?.return_probe_readings !== false,
+        specialTokenIds: special,
+        ...options,
+      });
+      const tokens = [];
+      const result = await streamMelatoninGeneration(engineFor(model, PreparedSteering), {
+        input: { kind: "raw", prompt: "abcab" },
+        sampling: greedy,
+        ...plan,
+      }, (token) => { tokens.push(token); }, () => false, measurements);
+      return { model, tokens, result, seen };
+    };
+
+    const live = await measure({ live: true });
+    assert.deepEqual(live.model.prepared[0].wire.actions, [{
+      op: "read", site: "blocks.1.resid_post", tag: "instr.resid_post.1", positions: { kind: "last" }, phase: { kind: "any" },
+    }]);
+    assert.deepEqual(live.model.forwards.map((entry) => entry.mask), [[1], [1], [1], [1], [1], [1]]);
+    assert.deepEqual(live.seen, [2, 3, 4]);
+    assert.deepEqual(live.tokens.map((token) => token.measurements.scores), [{ p: 2 }, { p: 3 }, { p: 4 }]);
+    assert.ok(live.tokens.every((token) => token.measurements.scope === "token" && token.measurements.instruments.lens.readout));
+    // "c" (id 2) is special: the aggregate walks back to "b", whose forward was 3; no readout.
+    assert.equal(live.result.measurements.scope, "aggregate");
+    assert.deepEqual(live.result.measurements.scores, { p: 3 });
+    assert.deepEqual(Object.keys(live.result.measurements.instruments), ["geometry"]);
+    assert.deepEqual(live.tokens[1].aggregateMeasurements.instruments.geometry.readings.p.coords, [3]);
+
+    const deferred = await measure({ live: false, special: [] });
+    assert.ok(deferred.tokens.every((token) => token.measurements === undefined));
+    assert.deepEqual(deferred.result.measurements.scores, { p: 4 });
+
+    const none = await measure({ live: true, plan: { sampling: { ...greedy, return_probe_readings: false } } });
+    assert.equal(none.result.measurements, undefined);
+    assert.ok(none.tokens.every((token) => token.aggregateMeasurements === undefined && token.measurements));
+
+    // A token replay measures its target only; a fork's preserved prefix is not measured.
+    const target = await measure({ live: true, options: { targetRawIndex: 1 } });
+    assert.deepEqual(target.tokens.map((token) => token.measurements?.scores ?? null), [null, { p: 3 }, null]);
+    assert.deepEqual(target.seen, [2, 3, 4]);
+    const fork = await measure({ live: true, options: { startRawIndex: 2 } });
+    assert.deepEqual(fork.tokens.map((token) => token.measurements?.scores ?? null), [null, null, { p: 4 }]);
+    assert.deepEqual(fork.result.measurements.scores, { p: 4 });
   }
 
   console.log("melatonin generation: ok");

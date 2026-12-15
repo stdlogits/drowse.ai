@@ -16,8 +16,11 @@
 // program source also gives the compiler its unit atoms; a model without unit sites keeps the
 // core pack's unit source for steering. Unit activity runs on drowse-core's replay reducers.
 //
-// Not served yet, and refused in their own words: live lens and SAE readouts and measurement
+// Each generation measures what the session's instruments read (`instrumentFamilies.ts`): the
+// attached probes' readings per token and in the reply's aggregate, as drowse's measurement
 // envelopes.
+//
+// Not served yet, and refused in their own words: live lens and SAE readouts.
 
 import type { RuntimeProgressEvent, RuntimeServiceRequest } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import type { WSGenerateRequest, WSServerMessage, WSSubmitRequest } from "@stdlogits/drowse/webui/lib/types";
@@ -58,6 +61,7 @@ import { BrowserUnitsService, type UnitsNodeReplayPort } from "../units/unitsSer
 import { sTokenResolver } from "../units/packSource";
 import { scoreSequences, type SequenceScoringRequest } from "./sequenceScoring";
 import { loadDrowseCore } from "../drowseCore";
+import { generationMeasurements } from "./instrumentFamilies";
 import type { ProbeRequest } from "@stdlogits/drowse/webui/lib/types";
 
 /** The slice of a `MelatoninRuntime` the backend drives (a test hands in a scripted one). */
@@ -105,6 +109,7 @@ export class MelatoninBackend implements BrowserModelBackend {
   private stopRequested = false;
   private releaseDevice: (() => void) | null = null;
   private resolver: BrowserJlensRuntimeResolver | null = null;
+  private instruments: BrowserInstrumentRuntime | null = null;
   private performance: BrowserGenerationPerformance = { prefillTokensPerSecond: null, decodeTokensPerSecond: null };
   private readonly bound = new WeakMap<BrowserMelatoninSteering, Promise<CompiledMelatoninSteering>>();
   private readonly unavailableBlockSites = rejectingBlockSitesBackend(
@@ -172,6 +177,7 @@ export class MelatoninBackend implements BrowserModelBackend {
       this.compiler = compiler;
       this.loadRequest = request;
       this.resolver = resolver;
+      this.instruments = instruments ?? null;
       this.releaseDevice = watchDevice(runtime, request);
       return { prefillTokensPerSecond: null, decodeTokensPerSecond: null };
     } catch (error) {
@@ -334,7 +340,11 @@ export class MelatoninBackend implements BrowserModelBackend {
     return {
       streamGeneration: async (plan, onToken) => {
         this.stopRequested = false;
-        const result = await streamMelatoninGeneration(runtime, plan, onToken, () => this.stopRequested);
+        const measurements = this.compiler === null ? null : await generationMeasurements(
+          { compiler: this.compiler, instruments: this.instruments, plan },
+          runtime.specialTokenIds,
+        );
+        const result = await streamMelatoninGeneration(runtime, plan, onToken, () => this.stopRequested, measurements);
         this.performance = {
           prefillTokensPerSecond: result.prefillTokensPerSecond,
           decodeTokensPerSecond: result.decodeTokensPerSecond,
@@ -394,6 +404,7 @@ export class MelatoninBackend implements BrowserModelBackend {
     this.blockSitesBackend = null;
     this.releaseDevice = null;
     this.resolver = null;
+    this.instruments = null;
     this.runtime = null;
     this.compiler = null;
     this.loom = null;

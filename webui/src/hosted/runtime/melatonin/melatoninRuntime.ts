@@ -45,6 +45,7 @@ import {
   type UnitGatePort,
 } from "./steering";
 import { SessionPrefix } from "./sessionPrefix";
+import type { WireAction } from "./instrumentReads";
 import type { UnitRef } from "../units/unitReader";
 import type {
   PreparedCaptureRow,
@@ -224,7 +225,11 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
   /** What the session holds that the next generation may reuse; every reset goes through it. */
   readonly sessionPrefix: SessionPrefix;
   private readonly promptTokenizer: PromptTokenizer;
-  private prepared: { compiled: CompiledMelatoninSteering; steering: PreparedSteering } | null = null;
+  private prepared: {
+    compiled: CompiledMelatoninSteering | null;
+    actions: string;
+    steering: PreparedSteering;
+  } | null = null;
   private freed = false;
 
   private constructor(
@@ -489,17 +494,24 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     return grammar;
   }
 
-  /** The prepared program `compiled` runs as: prepared once and kept until another replaces it. */
-  async prepareSteering(compiled: CompiledMelatoninSteering): Promise<PreparedSteering | null> {
-    if (compiled.program === null) return null;
-    if (this.prepared?.compiled === compiled) return this.prepared.steering;
+  /** The prepared program `compiled` runs as, with the instruments' `extraActions` appended (or
+   *  those alone when nothing steers): prepared once and kept until another replaces it. */
+  async prepareSteering(
+    compiled: CompiledMelatoninSteering | null,
+    extraActions: readonly WireAction[] = [],
+  ): Promise<PreparedSteering | null> {
+    const program = compiled?.program ?? null;
+    if (program === null && extraActions.length === 0) return null;
+    const actions = JSON.stringify(extraActions);
+    if (this.prepared?.compiled === compiled && this.prepared.actions === actions) return this.prepared.steering;
     const steering = await PreparedSteering.prepare(
       this.model as unknown as SteeringModelPort,
-      compiled.program,
-      compiled.gates,
+      program,
+      compiled?.gates ?? {},
+      { extraReads: extraActions },
     );
     this.prepared?.steering.free();
-    this.prepared = { compiled, steering };
+    this.prepared = { compiled, actions, steering };
     return steering;
   }
 

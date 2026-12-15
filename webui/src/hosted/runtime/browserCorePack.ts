@@ -69,6 +69,7 @@ import { loadDrowseCore } from "./drowseCore";
 import { MELATONIN_MAX_INTRINSIC_DIM } from "./capabilities";
 import { modelPackBindings } from "./packBindings";
 import type { ResidualGatePort } from "./melatonin/steering";
+import { geometryReadable, type GeometryReadPort } from "./melatonin/geometryReads";
 
 const drowseCore = await loadDrowseCore();
 
@@ -231,6 +232,11 @@ export class BrowserFeasibilityCorePackCompiler {
   private unitSource: BrowserUnitProgramSource | null = null;
   private unitSourceVersion = 0;
   private readonly attachedProbes = new Map<string, ProbeInfo>();
+  /** drowse-core's `GeometryProbe` of each attached geometry probe, by name. */
+  private readonly coreGeometryProbes = new Map<
+    string,
+    { manifold: CoreManifold; topN: number; probe: CoreGeometryProbe }
+  >();
   /** Each lens atom's read covectors (by their map's identity) raised to steering writes. */
   private readonly raisedReads = new WeakMap<
     ReadonlyMap<number, Float32Array>,
@@ -430,6 +436,16 @@ export class BrowserFeasibilityCorePackCompiler {
     return this.neutralStatisticsRead;
   }
 
+  /** The session model's id (the probe hashes' and refusals' model). */
+  sessionModelId(): string {
+    return this.modelId;
+  }
+
+  /** The model's layer count. */
+  layerCount(): number {
+    return this.layerMap.length;
+  }
+
   instrumentDescriptor(): ReturnType<BrowserInstrumentRegistry["descriptor"]> {
     return this.instruments.descriptor();
   }
@@ -495,14 +511,57 @@ export class BrowserFeasibilityCorePackCompiler {
     await this.instruments.prepareJlensWords(words, resolver);
   }
 
-  /** Whether generation reads the attached geometry probes (the only live family on
-   *  melatonin: lens and SAE live readouts wait on resident lens matrices). */
+  /** Whether drowse-core reads a geometry probe's full reading (`GeometryProbe.read`, the
+   *  reading every geometry measurement is): without it geometry measures nothing, and its
+   *  probes only gate. */
+  geometryMeasurable(): boolean {
+    return geometryReadable(drowseCore.GeometryProbe);
+  }
+
+  /** Whether each token carries the attached geometry probes' readings (native's geometry live
+   *  switch); off where geometry cannot be measured. */
   geometryLiveEnabled(): boolean {
-    return this.geometryLive;
+    return this.geometryLive && this.geometryMeasurable();
   }
 
   setGeometryLive(enabled: boolean): void {
+    if (enabled && !this.geometryMeasurable()) {
+      throw Object.assign(
+        new Error(
+          "Geometry readings need drowse-core's GeometryProbe.read, which this build's drowse-core does not have; " +
+            "attached geometry probes still gate steering",
+        ),
+        { code: "GEOMETRY_READINGS_UNAVAILABLE", status: 422, recoverable: true },
+      );
+    }
     this.geometryLive = enabled;
+  }
+
+  /** Each attached geometry probe as drowse-core reads it (by attached name), or an empty map
+   *  where geometry cannot be measured. */
+  geometryReadPorts(): Map<string, GeometryReadPort> {
+    const ports = new Map<string, GeometryReadPort>();
+    if (!this.geometryMeasurable()) return ports;
+    for (const [name, probe] of this.attachedProbes) {
+      if (probe.family !== "geometry") continue;
+      ports.set(name, this.coreGeometryProbe(name, probe) as unknown as GeometryReadPort);
+    }
+    return ports;
+  }
+
+  /** An attached geometry probe as drowse-core's `GeometryProbe`, built once per name, manifold
+   *  and nearest count (the compiler owns it: a caller frees nothing). */
+  private coreGeometryProbe(name: string, attached: GeometryProbeInfo): CoreGeometryProbe {
+    const manifold = this.manifolds.find((candidate) => candidate.selectorKey === attached.manifold);
+    if (manifold === undefined) throw coreError("CORE_PACK_SELECTOR_NOT_FOUND", `${name} reads no installed manifold`);
+    const cached = this.coreGeometryProbes.get(name);
+    if (cached !== undefined && cached.manifold === manifold && cached.topN === attached.top_n) return cached.probe;
+    const probe: CoreGeometryProbe = new drowseCore.GeometryProbe(
+      name, this.coreManifoldObject(manifold), this.coreWhitener(), attached.top_n,
+    );
+    // A replaced probe is not freed: a compiled steering made before the change may still gate on it.
+    this.coreGeometryProbes.set(name, { manifold, topN: attached.top_n, probe });
+    return probe;
   }
 
   validateLensToken(word: string): { word: string; token_id: number } {
@@ -1146,11 +1205,7 @@ export class BrowserFeasibilityCorePackCompiler {
           { status: 422, recoverable: true },
         );
       }
-      const manifold = this.manifolds.find((candidate) => candidate.selectorKey === attached.manifold);
-      if (manifold === undefined) throw coreError("CORE_PACK_SELECTOR_NOT_FOUND", `${name} reads no installed manifold`);
-      const probe: CoreGeometryProbe = new drowseCore.GeometryProbe(
-        name, this.coreManifoldObject(manifold), this.coreWhitener(), attached.top_n,
-      );
+      const probe = this.coreGeometryProbe(name, attached);
       residualGates.set(name, {
         layers: probe.layers,
         gateValue: (hidden, key) => probe.gateValue(hidden, key),

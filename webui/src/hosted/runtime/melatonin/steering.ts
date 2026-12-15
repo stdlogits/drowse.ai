@@ -123,6 +123,7 @@ export interface ExtraReadAction {
   readonly site: string;
   readonly tag: string;
   readonly positions: { readonly kind: string; readonly [key: string]: unknown };
+  readonly phase?: { readonly kind: string; readonly [key: string]: unknown };
   readonly before_writes?: boolean;
   readonly indices?: readonly number[];
   readonly unit_width?: number;
@@ -139,7 +140,7 @@ export interface SteeringForwardRecord {
 
 export class PreparedSteering {
   readonly hooks: PreparedHooksPort;
-  private readonly wire: SteeringWirePort;
+  private readonly wire: SteeringWirePort | null;
   private readonly wireReads: WireRead[];
   private readonly probeNames: string[];
   private readonly sources: GateSource[];
@@ -151,8 +152,8 @@ export class PreparedSteering {
   readonly records: SteeringForwardRecord[] | null;
 
   private constructor(
-    private readonly program: SteeringProgramPort,
-    wire: SteeringWirePort,
+    private readonly program: SteeringProgramPort | null,
+    wire: SteeringWirePort | null,
     hooks: PreparedHooksPort,
     private readonly bindings: SteeringGateBindings,
     private readonly extraActions: number,
@@ -161,12 +162,13 @@ export class PreparedSteering {
     this.wire = wire;
     this.hooks = hooks;
     // Every read on, and whatever else the wire keeps on with no control firing (an activity
-    // wire's reducers); every write off.
-    const quiet = wire.mask(new Uint8Array(program.controls.length));
-    this.silentMask = readMask(wire.json).map((on, index) => on | quiet[index]);
-    this.wireReads = wire.reads();
-    this.probeNames = program.reads().map((read) => read.probe);
-    this.sources = program.gateSources();
+    // wire's reducers); every write off. With no program there is no wire: the appended reads
+    // alone, always on.
+    const quiet = wire === null || program === null ? new Uint8Array(0) : wire.mask(new Uint8Array(program.controls.length));
+    this.silentMask = wire === null ? new Uint8Array(0) : readMask(wire.json).map((on, index) => on | quiet[index]);
+    this.wireReads = wire?.reads() ?? [];
+    this.probeNames = program?.reads().map((read) => read.probe) ?? [];
+    this.sources = program?.gateSources() ?? [];
     this.records = record ? [] : null;
   }
 
@@ -174,11 +176,12 @@ export class PreparedSteering {
    * Emit and prepare `program` on `model`. `extraReads` are reads every forward runs, appended
    * after the program's actions so its action ids and mask are unchanged: a site name reads it at
    * every position under its own name (a parity check's `resid_post`s), a wire action as given
-   * (a replay's anatomy and pattern taps).
+   * (a replay's anatomy and pattern taps, an instrument's last-position reads). With no program
+   * the prepared hooks are those reads alone.
    */
   static async prepare(
     model: SteeringModelPort,
-    program: SteeringProgramPort,
+    program: SteeringProgramPort | null,
     bindings: SteeringGateBindings = {},
     options: {
       extraReads?: readonly (string | ExtraReadAction)[];
@@ -188,6 +191,16 @@ export class PreparedSteering {
       wire?: (program: SteeringProgramPort, sites: MelatoninSites, down: SparseDown) => SteeringWirePort;
     } = {},
   ): Promise<PreparedSteering> {
+    const appended = (options.extraReads ?? []).map((site) => (typeof site === "string" ? {
+      op: "read",
+      site,
+      tag: site,
+      positions: { kind: "all" },
+    } : site));
+    if (program === null) {
+      const hooks = model.prepareHooksFromWire(JSON.stringify({ format: 1, actions: appended }), []);
+      return new PreparedSteering(null, null, hooks, bindings, appended.length, options.record === true);
+    }
     const down: Record<number, Record<number, Float32Array>> = {};
     for (const [layerKey, neurons] of Object.entries(program.melatoninDownNeeded())) {
       const layer = Number(layerKey);
@@ -202,19 +215,13 @@ export class PreparedSteering {
     const wire = options.wire ? options.wire(program, sites, down) : program.toMelatoninWire(sites, down);
     try {
       let json = wire.json;
-      const extra = options.extraReads ?? [];
-      if (extra.length > 0) {
+      if (appended.length > 0) {
         const body = JSON.parse(json) as { actions: unknown[] };
-        body.actions.push(...extra.map((site) => (typeof site === "string" ? {
-          op: "read",
-          site,
-          tag: site,
-          positions: { kind: "all" },
-        } : site)));
+        body.actions.push(...appended);
         json = JSON.stringify(body);
       }
       const hooks = model.prepareHooksFromWire(json, wire.buffers);
-      return new PreparedSteering(program, wire, hooks, bindings, extra.length, options.record === true);
+      return new PreparedSteering(program, wire, hooks, bindings, appended.length, options.record === true);
     } catch (error) {
       wire.free();
       throw error;
@@ -231,10 +238,9 @@ export class PreparedSteering {
    *  control fires (an all-zero frame) but every read still runs: the gates and taps are
    *  measurements, never gated (browser position targeting). */
   begin(prefill: boolean, thinking: boolean, genStep: number, inSpan = true): Uint8Array {
-    const frame = inSpan
-      ? this.program.frame(prefill, thinking, genStep, this.scores)
-      : new Uint8Array(this.program.frame(prefill, thinking, genStep, this.scores).length);
-    const mask = inSpan ? this.wire.mask(frame) : this.silentMask;
+    const live = this.program?.frame(prefill, thinking, genStep, this.scores) ?? new Uint8Array(0);
+    const frame = inSpan ? live : new Uint8Array(live.length);
+    const mask = this.wire === null ? new Uint8Array(0) : inSpan ? this.wire.mask(frame) : this.silentMask;
     if (this.extraActions === 0) {
       this.hooks.setActive(mask);
     } else {
@@ -258,7 +264,7 @@ export class PreparedSteering {
    *  still run. */
   applyFrame(frame: Uint8Array): void {
     const silent = frame.every((value) => value === 0);
-    const mask = silent ? this.silentMask : this.wire.mask(frame);
+    const mask = silent || this.wire === null ? this.silentMask : this.wire.mask(frame);
     const full = new Uint8Array(mask.length + this.extraActions);
     full.set(mask);
     full.fill(1, mask.length);
@@ -307,7 +313,7 @@ export class PreparedSteering {
 
   free(): void {
     this.hooks.free();
-    this.wire.free();
+    this.wire?.free();
   }
 }
 
