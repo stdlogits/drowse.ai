@@ -46,8 +46,9 @@ crosses the runtime seam.
   - `scripts/` — unit tests, release and catalog tooling.
   - `e2e/` — Playwright specs against the hosted dev and preview servers.
   - `contact-worker/` — separate Cloudflare Worker with its own package.
-- `browser-runtime/` — WebLLM/MLC forks and compiler, runtime and
-  distribution locks, release inputs.
+- `browser-runtime/` — runtime and distribution locks, the f16 artifact
+  converter, the q4 oracle (`mlc_q4_torch.py`), parity references, release
+  inputs.
   `browser-runtime/README.md` is the reference for artifacts and release.
 - `tests/` — Python tests for the browser-runtime tools (`pytest`, with
   `pip install "./node_modules/@stdlogits/drowse[dev]"` after `npm ci`; the

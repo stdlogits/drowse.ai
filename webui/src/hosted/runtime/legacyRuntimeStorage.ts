@@ -6,7 +6,9 @@ export const LEGACY_PRODUCT_INDEXED_DB_NAMES = Object.freeze([
   "runtime", "sessions", "catalog", "artifacts", "authoring", "activation-spool",
 ].flatMap((suffix) => legacyDatabaseNames(`drowse-hosted-${suffix}`)));
 
-// Exact scopes used by the runtime-locked @drowse/web-llm fork and its pinned TVM runtime.
+// Exact scopes the retired WebLLM engine (the @drowse/web-llm fork and its pinned TVM runtime)
+// stored model files and compiled libraries in. No build reads them since the melatonin engine;
+// clearing runtime storage still removes what earlier builds left on the device.
 export const LEGACY_WEBLLM_CACHE_STORAGE_NAMES = Object.freeze([
   "webllm/model",
   "webllm/config",

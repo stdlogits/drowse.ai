@@ -1,151 +1,93 @@
 # Drowse browser runtime
 
-The hosted application must not infer with stock WebLLM. Production loading is
-enabled only when `runtime-lock.json` has `status: "verified"` and the exact
-package, overlay, toolchain, model, and compiled-library closure is pinned.
+The hosted application runs every model on melatonin, Standard Logits' WebGPU engine
+(`@stdlogits/melatonin`), with drowse-core's wasm (`@stdlogits/drowse`) for the steering
+grammar and geometry. Production loading is enabled only when `runtime-lock.json` has
+`status: "verified"`.
 
-The runtime lock is hook ABI v6 (`runtime-lock.json` schema 2): `drowse-web-runtime-v3`,
-`block-sites-v6`, `exact-readout-v2`, each model's capacity profile by architecture
-(`standard-v5` for Gemma 3 and Qwen3, with the `blockSpec` its library's schema-4 descriptor
-attests; `standard-v5-residual` for GPT-2, Pythia and Qwen3.5 base, with the `unitRefusal` its
-unit calls answer), the WebLLM archive `0.2.84-drowse.50`, the fork manifest, compiler recipe
-and LLVM identities. It stays `feasibility-required` until every v6 library's converted revision,
-converted-manifest digest and library digest are filled (`prepare-hosted-candidate-lock.mjs`,
-below); `check-runtime-lock.mjs` lists what is still pending. Exact converted-model
-revisions, compiled libraries, package archive, overlay closure, runtime ABI, hook ABI,
-tokenizer, and chat-template identities are bound by digest. The public signed catalog
-contains only immutable packages that match those identities.
+The runtime lock (`runtime-lock.json`, schema 3, `runtime-lock.schema.json`) binds two things.
+The engine: the melatonin and drowse-core versions and the SHA-256 of each wasm binary, which
+`check-runtime-lock.mjs` compares with the installed packages. And per model, its identity
+(contracts.ts `ModelIdentity`): the source repository and revision, the weight format
+(`safetensors-f16`, or `mlc-q4f32_1` for the published q4 conversions melatonin reads
+directly), `weightsSha256` over the configuration and weight files, the tokenizer,
+tokenizer-config and chat-template digests, the wire format (`melatonin-hook-program-v1`),
+hidden size and layer map; and beside it the converted repository and revision, contexts,
+prefill chunk and thinking profile. A model whose `convertedRevision` and `weightsSha256` are
+null is pending: the lock lists it, the app does not offer it, and `check-runtime-lock.mjs
+--release` (the first step of `build:hosted:release`) refuses to build while any model is
+pending.
 
-The browser core-pack compiler produces the required neutral whitener and seed
-manifold pack for each release model. Every steering expression lowers to one
-drowse-structured-v5 program (native's `synthesize_subspace` lowering, which
-needs the neutral whitener); it follows native's Mahalanobis normalization,
-mean-normalized per-layer share and uncapped affine gain, and lowers independent push/ablation groups, prior-step gates, response phases,
-SAE and R-lens programs, box/custom/sphere curved manifolds, in-block unit
-ablation, and exact geometry reads.
-Curved steering retains its separate safety cap. Every published pack passes the
-semantic validator and a physical WebGPU runtime check before catalog inclusion.
+A model's identity digest (`modelIdentitySha256`) binds what depends only on the model: packs,
+context profiles and saved sessions, so they survive engine releases. Device load records bind
+the whole runtime identity (model and engine). Packs published for the MLC runtime are bound
+to that runtime's identity, which each lock entry keeps as `legacyRuntimeIdentitySha256`; the
+browser accepts a pack sidecar bound to either until the packs are refitted.
 
-Steering expressions parse with drowse-core's grammar (the `@stdlogits/drowse/core`
-wasm), so the browser accepts exactly what Python does. The current compiler supports single and composed affine pushes, mixed or
-multiaxis mean-replacement ablation, Mahalanobis `~`/`|` projections,
-response/prompt/count/thinking phases, prior-step scalar gates, and up to four
-curved terms per layer. Curves may use bounded, unbounded, periodic, or spherical
-domains and may have up to four intrinsic dimensions. Curved steering can itself
-be phase-gated or controlled by a prior SAE, R-lens probability, scalar affine
-probe, or exact geometry channel from the preceding token. Every hook ABI v6 library
-(`HOOK_ABI.md` is the contract) runs `drowse-structured-v5`: four independently gated affine
-groups, rank eight, eight scalar probes, four curves, thirty-two nodes per curve, four intrinsic
-dimensions and eight embedded dimensions, eight geometry probes, whitener rank 96,
-thirty-three candidates per probe, a 41-float output record per layer and geometry probe, and
-`exact-readout-v2` (lens reads at both sites, top-k ≤ 256, the S footprint, unit static-read
-primitives). A `standard-v5` library adds the in-block unit sites (neuron and head mean-ablation,
-unit taps, the replay for token anatomy, unit activity and attention patterns, static unit
-reads); a `standard-v5-residual` library attests their absence and answers unit calls with the
-lock's refusal. drowse's `attn/`, `query/` and `expert/` units parse, and the browser refuses
-them as unavailable (`UnitsUnavailableError`) until it can read and steer them.
+The browser core-pack compiler loads each release model's required neutral whitener and seed
+manifold pack. Steering expressions parse with drowse-core's grammar (the
+`@stdlogits/drowse/core` wasm), so the browser accepts exactly what Python does, and every
+expression composes on drowse-core (native `SteeringComposer.compose` over the browser's
+resolved atoms) into one melatonin hook program: affine pushes and mean-replacement ablations
+with native's Mahalanobis normalization, mean-normalized per-layer share and gain; `~`/`|`
+projections; response, prompt, count and thinking phases; prior-step gates on residual
+(geometry) probes and on neuron and head taps; and curved manifold steering over bounded,
+unbounded, periodic or spherical domains of up to four intrinsic dimensions. `jlens/`, `sae/`
+and `slens/` atoms steer with directions read from their packs on the CPU (a `jlens/` word's
+direction is its unembedding row, read from melatonin, through each fitted layer's R lens).
+drowse's `attn/`, `query/` and `expert/` units parse, and the browser refuses them as
+unavailable (`UnitsUnavailableError`). Every published pack passes the semantic validator
+(`validate-hosted-core-pack.mjs`, `validate-hosted-instrument-pack.mjs`) before catalog
+inclusion.
 
-The v3 geometry path produces domain coordinates, subspace fraction,
-normalized off-surface residual, tube membership, and raw whitened distance to
-every candidate. The host derives normalized nearest-label distances and the
-Gaussian assignment posterior from fixed, validated schema data. Coordinate,
-fraction, membership, distance, and assignment gates therefore use exact
-previous-token values instead of scalar approximations. Sphere fits use an
-explicit domain tag and the same hyperspherical embedding, Jacobian, clamping,
-log/parallel-transport/exp translation, and nearest-foot solve as the Python
-domain. These TypeScript and compiled-kernel contracts are implemented but do
-not by themselves constitute production-model or physical-device verification.
+Optional instrument packs are checked against the catalog closure, schema, tensor keys, fp32
+shapes, layer map and digests when they load. An SAE v1 fp32 pack provides `W_dec[id]`
+steering directions and may include `packs/sae/features.json`, an exact v1 sidecar with
+`{format_version, model_id, release, features}` and sparse `{label, max_act}` rows; the loader
+rejects the whole pack when any row is malformed or outside the SAE width. An R-lens v7 pack
+provides its per-layer Jacobians. Live R-lens and SAE readouts (per-token top rows, lens and
+SAE probes and gates) do not run on melatonin yet; they return with resident lens matrices.
 
-Hosted browsers start optional live R-lens and SAE readouts off on every device.
-Users enable them through the instrument Live controls. Explicit probes, steering
-gates, and token replay still request their required computations. Plain chat
-therefore avoids full-vocabulary and full-dictionary analysis on every token,
-including when the instrument sidebar is hidden; model sampling is unchanged.
+Qwen chat models carry tokenizer-derived `<think>` delimiter IDs in the runtime lock. Loading
+retokenizes the delimiters with the installed tokenizer and attests the result before the
+generation state machine enables thinking, which permits exact `@thinking` and `@after`
+control changes at streamed token boundaries. Models without an attested thinking profile
+reject thinking-specific programs before generation.
 
-Optional instrument packs are executable inputs rather than capability
-placeholders. A local SAE v1 fp32 artifact provides `W_dec[id]` steering and the
-exact `relu((h - b_dec) @ W_enc + b_enc)` probe used by `sae/<id>` gates. A
-pack may also include `packs/sae/features.json`, an exact v1 sidecar with
-`{format_version, model_id, release, features}` and sparse
-`{label, max_act}` rows. The loader rejects the complete pack when any row is
-malformed or outside the SAE width. When `max_act` exists, the GPU probe, gate,
-and scalar reading use `activation / max_act`; discovery rows retain the raw
-activation and carry the same label and unit. Packs without the sidecar retain
-the Python-compatible raw-activation/null-metadata behavior. Live discovery
-evaluates the complete installed encoder on the GPU in bounded feature chunks
-and reports the exact global top eight; it does not train or modify the SAE. A
-local R-lens v7 artifact provides its unchanged per-layer shards. The worker uses
-the model's complete quantized or fp32 language head to compute an exact
-full-vocabulary softmax on the GPU, reports exact per-layer and layer-aggregated
-top-eight rows, and selects requested token probabilities for probes and gates.
-Steering selectors are not limited to the pack's curated word
-list: before synchronous lowering, the worker resolves each requested word
-with the loaded tokenizer, requires the Python-compatible leading-space or bare
-form to round-trip as exactly one token, and derives `W_U[v] @ J_l` through the
-loaded GPU runtime in batches of at most eight token IDs. Partial R lenses are
-passed in fitted source-layer order and partitioned into dynamic
-`[chunk, hidden, hidden]` inputs bounded by the smaller of the adapter's buffer
-and storage-binding limits. The runtime conservatively uses one matrix per
-chunk because larger dynamic R-lens batches are not stable across supported MLC
-WebGPU VMs. The worker uploads every validated fitted matrix exactly once when
-it installs the structured hook program and keeps the chunks GPU-resident for
-that program's lifetime. Each probability read or gate then makes one exact
-full-vocabulary call per chunk, combines all readbacks behind one device
-synchronization, and scatters the rows back to model-layer order.
-Program replacement, clearing, unload, device loss, and worker termination
-dispose the resident inputs. Loading an R-lens pack fails before generation if
-even one fp32 Jacobian cannot fit either adapter limit. Instrument artifacts are
-checked against the catalog closure, schema, tensor keys, fp32 shapes, layer
-map, and digests before lowering. During program installation the bridge
-borrows the validated host array only while constructing the bounded chunks; it
-neither retains the complete lens nor re-uploads Jacobians on token reads.
+## melatonin backend contract
 
-Qwen chat models carry tokenizer-derived `<think>` delimiter IDs in the runtime
-lock. Loading retokenizes the delimiters with the installed tokenizer and
-attests the result before the generation state machine enables thinking. This
-permits exact `@thinking` and `@after` control changes at streamed token
-boundaries. Models without an attested thinking profile reject thinking-specific
-programs before generation. The browser derives required features from every
-expression and fails before generation when a loaded library or pack cannot
-implement them exactly.
+drowse.ai runs on melatonin through `webui/src/hosted/runtime/melatonin/` (`MelatoninRuntime`,
+`MelatoninBackend`); the worker imports it lazily with the first model load. The lock pins the
+engine as `engine.melatoninVersion` and `engine.melatoninWasmSha256` (with drowse-core's
+version and wasm digest beside them), and the hook program wire format as `wireFormat`
+(`melatonin-hook-program-v1`, drowse-core's `HOOK_WIRE_FORMAT`); `check-runtime-lock.mjs`
+compares both engines with the installed packages. What drowse.ai asks of melatonin:
 
-## Runtime source overlays
+- **Loading.** One context per page (`initMelatonin`, replaced after a lost device);
+  `MelatoninModel.load` over a `WeightSource` (`BlobWeightSource` over the verified OPFS
+  files, by catalog path), reading an f16 safetensors checkpoint as published on Hugging Face
+  (GPT-2 and Pythia unmodified) or a q4f32_1 MLC-format repository; `Tokenizer.fromJson` over
+  `tokenizer.json` and `tokenizer_config.json`.
+- **Forward with hook programs.** `model.forward` with the program drowse-core lowers steering
+  to (`Program.toMelatoninWire` → `MelatoninWire`: its JSON and buffers, prepared once per
+  program with `prepareHooks`, and each forward's mask from `Program.frame(prefill, thinking,
+  genStep, scores)`), and `read` actions for residual capture and probes. The host loop reads
+  the last row's logits back and samples with drowse's decode.
+- **Weight reads.** `headWeights` (a head gate's write gram), `normWeights` (the gain of
+  `blocks.{L}.attn.post_norm`, so Gemma 3 head gates read the head's write as the residual
+  sees it, as native's `head_write_matrix` does), `unembedRows` (`jlens/` words).
+- **Errors.** `MelatoninGpuError` (`DEVICE_LOST`, `OUT_OF_MEMORY`, `GPU_ERROR`), and the
+  context's `onDeviceLost` and `onOutOfMemory`, which reach the worker through the load
+  request's `onDeviceLost` (a lost device reloads on a fresh one; an out-of-memory error is
+  recorded as the device's memory refusal).
+- **Next.** `runCustomWgsl` for drowse-owned reductions (the replay and block sites),
+  resident lens matrices for live readouts, and exact device-side top-K for the sampler.
 
-`forks/manifest.json` binds the current Drowse MLC-LLM, WebLLM, and TVM WebGPU
-changes to exact upstream commits, base trees, patch bytes, and resulting file
-digests. The `a9lim/mlc-llm-drowse` and `a9lim/web-llm-drowse` repositories may
-mirror those result trees, but a mirror commit is not part of the executable
-release identity. The checked-in overlay closure is reproducible without
-depending on mutable repository state.
-
-The runtime lock hashes this manifest and the compiler Dockerfile, repeats the
-exact TVM, TVM-FFI, Emscripten, and LLVM identities, and binds the vendored
-WebLLM archive by its exact SHA-256, package name, version, and repository. The
-converted model manifests bind the compiled WebGPU libraries by SHA-256. A
-published compiler image or fork mirror can be recorded when one exists, but
-neither is required to run or reproduce the checked-in overlay and artifact
-closure.
-
-Apply an overlay only to a clean checkout at its exact upstream commit:
-
-```bash
-node browser-runtime/forks/apply-fork-overlay.mjs \
-  mlc-llm-drowse /path/to/mlc-llm --check
-node browser-runtime/forks/apply-fork-overlay.mjs \
-  mlc-llm-drowse /path/to/mlc-llm --apply
-```
-
-Use `web-llm-drowse` for the WebLLM overlay. Apply the TVM backport before
-building the compiler:
-
-```bash
-node browser-runtime/forks/apply-fork-overlay.mjs \
-  tvm-webgpu-readonly /path/to/tvm --apply
-```
-
-The command rejects a different commit or tree, any tracked or untracked
-worktree change, a modified patch, and any resulting file whose digest differs
-from the manifest.
+Not served on melatonin yet, each refused in its own words: the block-sites surface (the
+units room's token anatomy, unit activity, attention patterns and static unit reads, 422
+`UnsupportedBlockError`), live lens and SAE readouts (422 `LIVE_READOUT_UNAVAILABLE`), forced
+replay and replay scoring (so fitting's template scoring), measurement envelopes,
+position-targeted steering, and named-role, user-seat and scene-stitched generation.
 
 ## Hosted repository provisioning
 
@@ -161,107 +103,77 @@ npm run provision:hosted:check
 npm run provision:hosted:create
 ```
 
-Weights do not depend on the hook ABI. A model whose conversion is already published moves to a
-new runtime ABI without reconverting: `forks/build-production-webgpu.py rebind --model PUBLISHED_DIR
---model-id ID --architecture ARCH --quantization Q --output DIR` checks that the directory is the
-runtime lock's conversion (its `tensor-cache.json` is the lock's `manifestSha256`), copies every file
-its `drowse-build.json` lists, checked by SHA-256, and rewrites only that manifest; then
-`compile --model DIR`. The four instruct q4
-models (Gemma 3 1B and 4B, Qwen3 1.7B and 4B) ship this way: their published weights were adopted
-and precision-promoted (`CONVERSION-SOURCE.json`), and `convert --quantization q4f32_1` would
-produce different, bf16-stored scales and norms. Check a compiled library on the CPU with
-`forks/verify-production-library.py --model DIR [--parity --reference-python PYTHON]` (the PyTorch
-reference needs Transformers 5).
+A model's files are Hugging Face's layout for its weight format (`MODEL_FILE_LAYOUT` in drowse's
+`webui/src/lib/runtime/modelFiles.ts`). An f16 model is `config.json`, one `model.safetensors`
+whose every tensor is F16 (or index-named shards with `model.safetensors.index.json`),
+`tokenizer.json`, `tokenizer_config.json` and, when present, `chat_template.jinja` and
+`generation_config.json`. A q4 model is MLC's `mlc-chat-config.json`, `tensor-cache.json` and
+its `params_shard_*.bin`, with the same tokenizer files. melatonin stores weights as f16 or q4
+and computes in f32, so no variant needs `shader-f16`.
 
-After converting and compiling a model, assemble its exact runtime closure and
-validate it against `runtime-lock.json`:
+`convert_f16_artifacts.py` writes an f16 model from its source checkpoint: `config.json` and
+`generation_config.json` from the lock's source repository at `sourceRevision`, byte for byte;
+every floating tensor cast to F16 under its Hugging Face name (mask buffers and rotary caches
+dropped; a value that does not fit F16 refuses the model); and the tokenizer files the
+converted repository already publishes, checked against the lock's digests. Beside them it
+writes `lock-entry.json` (the files, `weightsSha256`, the model identity and its digest, and
+the conversion report); `--logit-check` compares the source at fp32 against the F16 weights in
+transformers. Read downloaded checkpoints with `python3 -I`:
 
 ```bash
-npm run assemble:hosted:model -- CONVERTED_DIR MODEL.wasm PUBLISH_DIR
+hf download SOURCE_REPO config.json model.safetensors [generation_config.json] --revision SOURCE_REVISION
+hf download CONVERTED_REPO tokenizer.json tokenizer_config.json --revision PUBLISHED_REVISION
+python3 -I browser-runtime/convert_f16_artifacts.py MODEL_ID --source SOURCE_SNAPSHOT \
+  --tokenizer CONVERTED_SNAPSHOT --output PUBLISH_DIR --logit-check
+```
+
+The q4 models (Gemma 3 1B and 4B, Qwen3 1.7B and 4B, Gemma 3 1B PT, Qwen3.5 2B base) keep the
+MLC conversions already published at their locked revisions; melatonin reads `params_shard_*`
+through `tensor-cache.json`, so they need no new upload.
+
+`publish:hosted:model` checks a publish directory against the lock (strictly: only the layout's
+files and `lock-entry.json`; tokenizer digests, config shape, F16 tensors whose data fills the
+file, and the weights digest unless the entry is pending) and, with `--upload`, uploads it to
+the converted repository without `lock-entry.json`. The repository keeps what earlier revisions
+published, which deployed builds still read at those revisions; the catalog lists only the new
+format's files.
+
+```bash
+npm run publish:hosted:model -- MODEL_ID PUBLISH_DIR [--runtime-lock CANDIDATE.json]
+npm run publish:hosted:model -- MODEL_ID PUBLISH_DIR --upload
+```
+
+`prepare-hosted-candidate-lock.mjs` fills one model's `weightsSha256` (and, given the upload's
+revision, `convertedRevision`) from its publish directory, and chains models into one candidate
+lock; new weights without a revision leave the model pending. `--adopt` writes the candidate to
+`runtime-lock.json`. It refuses to overwrite an output:
+
+```bash
+npm run prepare:hosted:candidate-lock -- MODEL_ID PUBLISH_DIR CANDIDATE_1.json --converted-revision SHA
+npm run prepare:hosted:candidate-lock -- MODEL_ID PUBLISH_DIR CANDIDATE_2.json \
+  --base CANDIDATE_1.json --converted-revision SHA
+npm run prepare:hosted:candidate-lock -- --adopt CANDIDATE_3.json
+```
+
+The packs (core, R and S lenses, units, SAE) are built and published with their own tools:
+
+```bash
 DROWSE_HOME=FITS_HOME ../browser-runtime/build-hosted-packs.sh MODEL_ID   # R, S, units, core statistics
-npm run build:hosted:whitener -- MODEL_ID PUBLISH_DIR MODEL.wasm WEBLLM.js CORE_DIR \
-  $(for c in ../browser-runtime/release-inputs/core-manifolds/*; do printf -- '--manifold-source %s ' "$c"; done) \
-  --neutral-statistics PACKS/MODEL_ID/SHA16/core
+npm run build:hosted:whitener -- MODEL_ID MODEL_DIR CORE_DIR \
+  --manifold-source ../browser-runtime/release-inputs/core-manifolds/NAME ... \
+  [--neutral-statistics PACKS/MODEL_ID/SHA16/core]   # Gemma 3 and Qwen 3
 npm run validate:hosted:core-pack -- MODEL_ID CORE_DIR
-npm run build:hosted:sae -- MODEL_ID PUBLISH_DIR MODEL.wasm WEBLLM.js CORPUS.json SAE_DIR
-npm run capture:hosted:residuals -- MODEL_ID PUBLISH_DIR MODEL.wasm WEBLLM.js INPUT.json CAPTURE_DIR
-python3 ../browser-runtime/validate_mlc_q4_parity.py PUBLISH_DIR CAPTURE_DIR
 npm run assemble:hosted:pack -- PACK_DIR
 npm run validate:hosted:instrument-pack -- MODEL_ID sae|jlens|slens PACK_DIR
 npm run validate:hosted:instrument-pack -- MODEL_ID units UNITS_DIR --with JLENS_DIR --with SLENS_DIR
-npm run publish:hosted:model -- MODEL_ID PUBLISH_DIR
 npm run publish:hosted:pack -- MODEL_ID core|sae|jlens|slens|units PACK_DIR
 ```
-
-The production-q4 comparator checks the unsteered residuals of every layer and
-position against the dequantized Transformers model, then the steered read on
-hook ABI v6 (capture schema 4): one drowse-structured-v5 program with linear
-probes on a fixed orthonormal sketch at every layer (the first direction the
-push of a rank-1 affine group at the middle layer), measured at every captured
-position with and without the group (`measurePreparedPositions`). Probe error
-is reported against the activation scale: the absolute projection difference
-over the larger residual norm times the probe-direction norm, so the 1% gate
-stays well-defined when a projection is near zero. It separately requires the
-control probes to reproduce the projection of the plain capture, rejects any
-pre-enabled-layer delta between the control and steered probes, and compares
-the steering delta's direction in the sketch.
-
-Capture schema 5 adds B1 §4.3's production measures for a units (`standard-v5`) library and
-refuses them for a residual one (`q4_unit_parity.py`). Its `capture.json` carries
-`units: {block: {d_ff, n_heads, head_dim}, sites_sha256, static_reads}`:
-
-- `sites.f32`, little-endian fp32 `[layers, positions, d_ff + H·hd + d]` at the capture's
-  `layer_map` and `positions`: `act` (the neuron site, down_proj's input), then `z` (the head
-  site, o_proj's input), then `mid` (`h + N_ao(attn_o)`), from the replay. Each site's per-layer
-  relative error against the dequantized model is at most 1%.
-- `static_reads`, 1 to 64 entries `{layer, neuron, ids, probabilities}`, at least one at every
-  captured layer: `vocabReadoutTopK(unitWeightRows("neuron_write", [unit]), 8)`, the softmax of
-  `W_U · N_f(s·γ_mo ⊙ W_down[:, n])` over the whole vocabulary. Python's fp64 top 8 must share at
-  least 7 ids, each shared probability within 1e-3 relative.
-- Unit activity, from the two sides' sites: the top 32 neurons by peak `|act|` and the top 32
-  heads by peak write norm `‖(γ_ao ⊙ W_O^h) z_h‖ · r_ao` (the tap value of B1 §2.2), ranked by
-  flat index on ties, each with Jaccard index at least 0.9. The ranking is unscaled (reading
-  scales come from the units pack and divide both sides alike).
-
-The repository lock carries every value a compile does not produce; each library-bound field
-stays null until a hook ABI v6 library fills it. `prepare-hosted-candidate-lock.mjs` fills one
-model from its assembled publish directory and chains models into one candidate lock:
-
-```bash
-npm run prepare:hosted:candidate-lock -- MODEL_ID PUBLISH_DIR CANDIDATE_1.json
-npm run prepare:hosted:candidate-lock -- MODEL_ID PUBLISH_DIR CANDIDATE_2.json \
-  --base CANDIDATE_1.json [--converted-revision SHA]
-npm run prepare:hosted:candidate-lock -- --adopt CANDIDATE_9.json
-```
-
-It sets `librarySha256` (`model.wasm`) and `manifestSha256` (`tensor-cache.json`), and
-`convertedRevision` once the publisher returns it; it refreshes the toolchain's fork-manifest and
-compiler-recipe digests from the checked-in files; and it refuses a directory whose build ABIs,
-profile, architecture, shapes, context, tokenizer or chat template differ from the lock, whose
-library lacks its profile's VM functions (or, residual, exports a unit function), or whose
-`mlc-chat-config.json` would make the library attest another block spec than the lock's (the
-derivation mirrors the overlay's `_drowse_block_spec`). It refuses to overwrite an output.
-`--adopt` writes a complete candidate to `runtime-lock.json` as `verified`. A candidate lock is also an engineering lock: the
-capture, whitener and core-pack tools take it with `--runtime-lock`:
-
-```bash
-npm run capture:hosted:residuals -- MODEL_ID PUBLISH_DIR MODEL.wasm WEBLLM.js INPUT.json CAPTURE_DIR \
-  --runtime-lock CANDIDATE.json
-npm run build:hosted:whitener -- MODEL_ID PUBLISH_DIR MODEL.wasm WEBLLM.js CORE_DIR \
-  $(for c in ../browser-runtime/release-inputs/core-manifolds/*; do printf -- '--manifold-source %s ' "$c"; done) \
-  --neutral-statistics PACKS/MODEL_ID/SHA16/core \
-  --runtime-lock CANDIDATE.json
-npm run validate:hosted:core-pack -- MODEL_ID CORE_DIR --runtime-lock CANDIDATE.json
-```
-
-A capture against a candidate records both the exact-byte and canonical status-free lock
-digests and marks the source as `override`.
 
 Instrument builders can optionally record a corpus closure produced by
 `prepare_hosted_release_corpus.py` for research bookkeeping:
 
 ```bash
-npm run build:hosted:sae -- MODEL_ID PUBLISH_DIR MODEL.wasm WEBLLM.js \
+npm run build:hosted:sae -- MODEL_ID MODEL_DIR \
   RELEASE_DIR/sae-corpus.json SAE_DIR \
   --release-corpus RELEASE_DIR/release-corpus.json \
   --release-corpus-source APPROVED-SOURCE.json \
@@ -281,20 +193,28 @@ runtime lock's `layerMap`. The current locks select layer 18 for Qwen3-1.7B and
 layer 23 for Qwen3-4B. An explicit `--layer` overrides the default and must name
 a layer in that map.
 
-The publisher is check-only unless `--upload` is supplied. Uploading creates a
-Hugging Face commit, so it must be an explicit release action:
+The pack publisher is check-only unless `--upload` is supplied. Uploading creates a
+Hugging Face commit, so it must be an explicit release action. Model publication alone is
+insufficient: the matching required core pack, signed catalog, and distribution lock must also
+be published before production loading is enabled. Precomputed R-lens, S-lens, units and SAE
+packs are optional model-specific capabilities and are listed only when a compatible release
+already exists.
 
-```bash
-npm run publish:hosted:model -- MODEL_ID PUBLISH_DIR --upload
-npm run publish:hosted:pack -- MODEL_ID core|sae|jlens|slens|units PACK_DIR --upload
-```
-
-Record the returned immutable revision as `convertedRevision`, generate the
-catalog artifact list from that revision, and rerun the distribution preflight.
-Model publication alone is insufficient: the matching required core pack,
-signed catalog, and distribution lock must also be published before production
-loading is enabled. Precomputed R-lens, S-lens, units and SAE packs are optional
-model-specific capabilities and are listed only when a compatible release already exists.
+The pack builders that run the model (whitener, SAE capture, residual capture) take
+`MODEL_DIR`, the converted model's files: a publish directory or a snapshot of the
+published repository (`hf download stdlogits/drowse-web-MODEL --revision REV`); files the
+weight format's layout does not name are ignored. The directory is checked against the
+runtime lock (tokenizer digests, configuration shape, weights digest) and served to a
+headless Chromium page over HTTP Range requests, where a worker loads it on melatonin
+through `MelatoninRuntime`, as the app does (`scripts/melatonin-builder.mjs`,
+`scripts/melatonin-builder-runtime.ts`). A model still pending in the lock (its
+conversion not yet uploaded) builds from its directory's own weights digest; its
+packs bind the same model identity the uploaded model will have, since the identity
+does not name the converted revision. The validators take that digest as
+`--weights-sha256` (`convert_f16_artifacts.py`'s `lock-entry.json`). Builders write
+`modelIdentitySha256` and its context bindings; the validators also accept a pack
+published before melatonin, bound to the lock's `legacyRuntimeIdentitySha256` and its
+legacy context bindings, as the app does.
 
 The whitener builder is a physical WebGPU release tool. It fits the reduced
 Mahalanobis representation with the shipped Rust/WASM kernel
@@ -307,11 +227,16 @@ native rows, the ones drowse's own whitener and so the units pack's write norms 
 from. The shipped `neutral-statistics.json` then names the rows and each context's
 whitener digest (`whitener`), and the units pack binds the rows' digest, so the browser
 refuses units over any other whitener. For GPT-2, Pythia and Qwen3.5 base, which have no
-native neutral pass, the builder renders the bundled 96-row neutral corpus through the
-exact q4 browser runtime and fits from those captures. It refuses an existing output
-directory and checks the model manifest, runtime identity, layer map, transfer digest,
-and context bindings. Each `--manifold-source` (repeat it, one per concept) names a v10
-PCA discover folder; the builder captures its nodes through the same q4 runtime and fits
+native neutral pass, the builder renders the bundled 96-row neutral corpus on melatonin
+and fits from those captures. `--browser-neutral-rows` does the same for a natively
+fitted model, as an engine comparison: its output carries no neutral statistics, so it
+is not a releasable core pack. The model loads once, in the largest context (residuals
+do not depend on the session's length); every context shares the whitener and each
+concept's fit and differs only in the context binding its sidecars and archives carry.
+The builder refuses an existing output directory and checks the model files, model
+identity, layer map, transfer digest, and context bindings. Each `--manifold-source`
+(repeat it, one per concept) names a v10 PCA discover folder; the builder captures its
+nodes through the same runtime and fits
 them as the in-app fit does, through drowse-core's geometry (a one-node concept folds
 against the neutral mean, as drowse's `_fit_monopolar` does), producing one browser-fitted
 `.drowse` per concept and context, the core concepts first-run steering and the probe
@@ -332,19 +257,26 @@ fail while the copies drift). Beside them sits the hosted starter `welcoming.det
 (original text, CC0-1.0), which the recorded landing demo steers. Every source's
 responses are aligned to the canonical baseline prompts, carry machine-readable
 authorship and license provenance, and contain no fitted model tensors. Each build
-fits them in the browser runtime itself, so every archive is bound to that runtime's
-identity and context and to the whitener the same build writes.
+fits them on melatonin itself, so every archive is bound to the model identity and
+context and to the whitener the same build writes.
 
 The SAE builder is offline developer release tooling and is never shipped as a
 hosted user feature. It renders a release
-corpus through the same exact q4 browser runtime, captures explicit token
-positions at the selected post-block layer, streams the fp32 activations to a
+corpus on melatonin (the app's capture render), captures explicit token
+positions at the selected layer's `resid_post`, streams the fp32 activations to a
 bounded local file, trains only the ReLU SAE parameters outside the hosted
 application, emits the existing local-v1 schema, assembles its immutable file
 closure, and reopens the first and last features through the production browser
 registry. `--feature-metadata FEATURES.json` adds the validated optional
 sidecar to that closure. Raw activation rows remain local and are removed after
 the validated pack is produced.
+
+The residual capture (`npm run capture:hosted:residuals -- MODEL_ID MODEL_DIR INPUT.json
+OUTPUT_DIR`, capture schema 6) is the browser half of a cross-engine check of a converted
+model: every layer's residual at the requested positions of a fixed input, the greedy
+continuation of a raw prompt, and optionally how a capture row with named roles renders.
+The other half is a native reference over the same weights (for a q4f32_1 model, drowse on
+`mlc_q4_torch.py`'s dequantized weights).
 
 The Gemma 3 instruct models' SAE packs are not trained here: they are Google's Gemma Scope 2
 JumpReLU SAEs (`resid_post`, 16k, `l0_medium`, the layer at 65% depth), packaged unchanged as
@@ -424,138 +356,21 @@ units layer is about 11.4 MiB of contrast statistics on Gemma's 262k vocabulary 
 Qwen's 152k) plus its reads. The 4B models' rows follow their fits (the parity handoff's
 `lanes/B6.md`).
 
-After building a model, core pack, and R-lens pack, the physical instrument
-harness loads all three through the same browser loaders, enables live R-lens
-probabilities, transfers the complete per-layer Jacobian program once into
-bounded GPU-resident chunks, and generates with an R-lens steering term without
-making an external request:
-
-```bash
-npm run test:browser-runtime:instruments -- \
-  --model-id qwen3-1.7b \
-  --model-directory MODEL_DIR --model-library MODEL.wasm --webllm WEBLLM.js \
-  --core-directory CORE_DIR --jlens-directory JLENS_DIR \
-  --sae-directory SAE_DIR
-```
-
-Use the full production-model harness for one fail-closed Chrome pass over the
-complete local runtime path:
-
-```bash
-npm run test:browser-runtime:full -- \
-  --model-id qwen3-1.7b \
-  --model-directory MODEL_DIR --model-library MODEL.wasm --webllm WEBLLM.js \
-  --core-directory CORE_DIR --jlens-directory JLENS_DIR \
-  --slens-directory SLENS_DIR --units-directory UNITS_DIR \
-  [--sae-directory SAE_DIR] --context-tokens 2048 \
-  --output /tmp/drowse-real-browser-e2e.json
-```
-
-The packs follow the library's profile, as the catalog admits them: a `standard-v5` model
-runs with its R (`--jlens-directory`), S and units packs, a `standard-v5-residual` one with no
-S or units pack (an R pack is optional); SAE is optional on both. The harness stages every
-pack file and hands the runtime what the app's worker does: the install files, and each
-on-demand lens or units layer through `fetchFile` on its first read. `--runtime-lock CANDIDATE`
-runs against an engineering lock (the report is then marked `override`); `--verbose` echoes the
-page console to stderr, which an evidence observer must not write.
-
-The command rehashes every local manifest object before opening Chrome, requires
-a confirmed hardware adapter with at least 10 storage buffers per shader stage,
-then measures the load (the library's descriptor attested against the lock's profile and
-block spec, its block sites recorded), ordinary generation, selective
-post-block capture, exact forced-token replay and compact cross-token scoring,
-an alternate-token fork, flat steering gated independently by geometry and, with their packs,
-R-lens probability and SAE activation signals, R-lens and SAE steering/readout,
-a small spectral fit backed by the OPFS activation spool, nearest-node role
-selection and named-role generation, curved steering, then on `standard-v5` the units
-check (a token-anatomy replay of the first generated token; a mean-ablation of its largest
-contributor that moves that token's logprob by at least 1e-4; a static read of a contributing
-neuron; a generation with a unit tap and an `slens/` S readout, both finite) or on
-`standard-v5-residual` the refusal check (six unit members answer 422 with the lock's
-`unitRefusal`, the unit catalog answers unbound, a unit ablation and a unit probe refuse, and
-the bridge's unit surface answers `UNIT_SITES_UNAVAILABLE`), streamed stop, unload/reload,
-and a final reload from reopened OPFS files while all HTTP(S) fetches are blocked. It fails
-when any phase is absent, reordered, unsupported, unmeasured, or emits a WebGPU/device-loss
-error. There is no `--skip-fitting` mode.
-
-Its JSON reports one local desktop run: a diagnosis of one library, not a release step.
-
 Build the catalog from an exact release spec only after every model and pack has
 an immutable revision. Model directories contain `hosted-artifacts.json`; each
 core or optional-instrument directory contains `hosted-pack-artifacts.json`
 with exact relative paths, byte sizes, and SHA-256 digests. The builder rehashes
 every file, closes all runtime-lock context profiles, derives runtime/context
 identity digests, derives each variant's `maxBufferSize` and
-`maxStorageBufferBindingSize` from its library (`libraryBindingBytes`,
-HOOK_ABI.md §10; the spec's `requirements` name only features and the other
-limits), and validates the completed catalog with the browser parser:
+`maxStorageBufferBindingSize` from its largest weight binding (see Release below;
+the spec's `requirements` name only features and the other limits), and validates
+the completed catalog with the browser parser:
 
 ```bash
 npm run build:hosted:catalog -- RELEASE_SPEC.json catalog.json
 node scripts/sign-catalog.mjs catalog.json PRIVATE_KEY.pem KEY_ID catalog.sig.json
 npm run publish:hosted:catalog -- catalog.json catalog.sig.json
 ```
-
-Apply `tvm-webgpu-readonly` to the pinned TVM checkout before building its
-compiler. Its read-only buffer fix was merged as Apache TVM PR 20113. Without
-that fix, typed buffer aliases are emitted as `read_write`, and current Chrome rejects
-the generated paged-KV shader because a `workgroupBarrier` appears under control
-flow derived from that storage binding.
-
-The same overlay also carries a local attention numerical fix, separate from
-that upstream PR: GPU prefill and decode initialize their running maximum at
-the minimum finite float32 value and assign masked positions exactly zero
-softmax weight. The former `-50000` cutoff is above valid attention scores in
-Pythia-70M, corrupting both attention normalization and masked-token exclusion.
-The compiler verifies the exact hashes of both modified kernel sources.
-
-MLC commit `9fa644f5` merged typed-buffer compiler passes after its checked-in
-TVM gitlink was last updated. Those passes explicitly depend on Apache TVM
-`68ba2b31`, so the feasibility toolchain pins that external TVM commit and its
-`tvm-ffi` submodule rather than incorrectly compiling against MLC's older
-gitlink. The overlay manifest records the exact TVM base, upstream WebGPU
-backport, TVM-FFI, Emscripten, and LLVM identities.
-
-The exact-source C TVM VM check requires that pinned source-built TVM compiler. It fails when
-the toolchain is unavailable instead of reporting a skipped gate:
-
-```bash
-TVM_DEVICE_BACKEND_AUTOLOAD=0 \
-TVM_LIBRARY_PATH=/path/to/exact-tvm-build/lib \
-SKIP_LOADING_MLCLLM_SO=1 \
-PYTHONPATH=/path/to/tvm/python:/path/to/mlc-llm/python \
-  /path/to/venv/bin/python browser-runtime/forks/verify-mlc-hook.py \
-    --mlc-repository /path/to/mlc-llm \
-    --tvm-repository /path/to/tvm
-```
-
-It checks the Qwen3, Llama and Gemma 3 graph exports and runs hand-built structured, geometry,
-curved and exact-readout cases through a compiled C TVM VM. It does not prove a production
-library, q4 parity or a physical device; those are the per-library checks below.
-
-For the WebGPU compile gate, source exact Emscripten 3.1.56, rebuild both support runtimes
-against the pinned TVM checkout (`make -C mlc-llm/web`, `TVM_HOME=… make -C tvm/web`), and
-compile each architecture fixture with `forks/compile-tiny-webgpu.py --architecture
-qwen3|llama|gemma3_text`. The compiler requires a new
-output path, validates the WebAssembly with the matching Binaryen tool, and requires the v5
-export set for its architecture (`overlay_checks.py`: `REQUIRED_FUNCTIONS`, plus
-`UNIT_FUNCTIONS` on Qwen3 and Gemma 3, none on Llama) and the shader checks.
-
-Production-size compilation must also exercise a launch model with its real
-layer count. A two-layer fixture cannot detect per-stage WebGPU binding growth.
-Probe and capture aggregation therefore write every layer into one in-place
-output tensor; returning a single `concat` over all layer tensors is forbidden
-because a 28-layer Qwen model would require 29 storage bindings in one shader,
-above the baseline WebGPU per-stage limit. The physical harness discovers all
-tokenizer files and tensor shards from the converted metadata and requires each
-caller-owned artifact to be fetched exactly once.
-
-Every converted `mlc-chat-config.json` must also contain a sorted, unique
-`drowse_capture_special_token_ids` array produced from the source tokenizer's
-complete `all_special_ids` and `added_tokens_encoder` union. Browser loading
-checks that this list covers every `tokenizer.json` added-token ID and each
-configured BOS, EOS, and padding ID before capture can run. This prevents
-last-content pooling from silently depending on tokenizer heuristics.
 
 `distribution-lock.json` independently gates the signed catalog and download
 origins. It embeds the catalog and signature URLs, the current and next Ed25519
@@ -566,39 +381,41 @@ authorizes catalog downloads.
 Each browser runtime generation reads its catalog at its own path of
 `stdlogits/drowse-web-catalog` (`webui/scripts/hosted-catalog-location.mjs`): runtime v1
 builds read the root `catalog.json` (sequences up to 10), runtime v2 builds (hook ABI v5)
-`v2/catalog.json` (11), runtime v3 builds (hook ABI v6) `v3/catalog.json` and
-`v3/catalog.sig.json` (from 12), which the lock names and `check-runtime-lock.mjs` requires. Publishing a catalog for the new runtime therefore never
+`v2/catalog.json` (11), runtime v3 builds (hook ABI v6, MLC) `v3/catalog.json` (12), and
+melatonin builds `v4/catalog.json` and `v4/catalog.sig.json` (from 13), which the lock names and
+`check-runtime-lock.mjs` requires. Publishing a catalog for the new runtime therefore never
 changes what the deployed site reads, and builds of the previous runtime keep working until
-the new one is deployed.
+the new one is deployed. A v4 catalog carries the `engine` it was built for (the lock's) and,
+per variant, `runtimeIdentity` `{model, engine}`, `runtimeIdentitySha256` and
+`modelIdentitySha256`; its `schemaVersion` stays 1, the generation is the path.
 
 ## Release
 
-1. Compile the libraries with the overlay (`compiler/README.md`) and assemble each
-   (`assemble:hosted:model`).
-2. Fill a candidate lock from the assembled directories (`prepare:hosted:candidate-lock`, one model
-   at a time with `--base`), rebind the packs and build each core pack against it.
-3. Publish each model's files and core pack (`publish:hosted:model`, `publish:hosted:pack ... core`),
-   then its R, S, units and SAE packs (the publisher runs the pack release policy: full-depth lenses
-   over the pinned corpus, units bound to their lenses, the corpus attribution). Fill each model's
-   `convertedRevision` with its core pack's publish revision (`--converted-revision`; the catalog
-   requires the core to share the model's revision) and adopt the candidate (`--adopt`). Commit.
-4. Build, sign and publish the catalog at the lock's path (`build:hosted:catalog`,
-   `sign-catalog.mjs`, `publish:hosted:catalog`), then set `distribution-lock.json`'s minimum
-   sequence and status. Commit, merge to `main`, run `./deploy.sh`.
+1. Convert each f16 model (`convert_f16_artifacts.py`, above) and check it
+   (`publish:hosted:model` without `--upload`).
+2. Upload each (`publish:hosted:model -- ... --upload`) and fill a candidate lock from the
+   publish directories and returned revisions (`prepare:hosted:candidate-lock`, one model at a
+   time with `--base`, `--converted-revision`); adopt it (`--adopt`). `check-runtime-lock.mjs
+   --release` passes once no model is pending.
+3. Refit the packs on the new identities, or keep the published packs through the legacy alias
+   (their sidecars bind `legacyRuntimeIdentitySha256`; the catalog lists them under the model
+   identity). Publish refitted packs with `publish:hosted:pack`.
+4. Build, sign and publish the catalog at the lock's path (`build:hosted:catalog` with a sequence
+   of at least 13, `sign-catalog.mjs` with the offline key, `publish:hosted:catalog`), then set
+   `distribution-lock.json`'s minimum sequence and status. Commit, merge to `main`, run
+   `./deploy.sh`.
 
-`browser-full-runtime.mjs` (the physical harness on one real library) and
-`capture-hosted-residuals.mjs` with `validate_mlc_q4_parity.py` (q4 against the source weights) are
-diagnostic tools for one library, run when something looks wrong.
+`build:hosted:catalog` lists each variant's files from `MODEL_FILE_LAYOUT` at the locked
+revision (other files in the repository are ignored) and derives the WebGPU buffer limits
+(`maxBufferSize`, `maxStorageBufferBindingSize`) from the largest weight binding: the largest
+F16 tensor, or the largest q4 tensor record.
 
-`runtimeIdentitySha256` is SHA-256 over canonical, recursively key-sorted JSON
-for the runtime identity record. A context binding is the same digest over
-`{"contextTokens":N,"runtimeIdentitySha256":"..."}`. Catalog validation
-recomputes both values before a pack can be activated.
-
-Each runtime identity digest is bound to exactly one catalog artifact with the
-matching `converted_manifest`, `tokenizer`, `chat_template`, or
-`model_library` role. Weight shards are closed by the converted manifest; a
-signed identity claim that does not match those artifact digests is rejected.
+`modelIdentitySha256` and `runtimeIdentitySha256` are SHA-256 over canonical, recursively
+key-sorted JSON of the model identity and of `{model, engine}`. A context binding is the same
+digest over `{"contextTokens":N,"modelIdentitySha256":"..."}`. Catalog validation recomputes
+every value, checks the variant's files against the layout, the tokenizer side against the
+identity and `weightsSha256` against the configuration and weight files, before a pack can be
+activated.
 
 The catalog signing key is never stored in this repository. The signing tool
 accepts an Ed25519 PKCS#8 PEM key path and signs the exact `catalog.json` bytes.

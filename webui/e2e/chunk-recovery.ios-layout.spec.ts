@@ -121,6 +121,8 @@ test("the recovery button repairs a repeat-on-reload failure without removing sa
   await breakCachedShell(page, true);
   await page.evaluate(async () => {
     localStorage.setItem("drowse.saved-data-test", "keep chats");
+    // Caches the app does not own: the retired WebLLM engine's model caches (only clearing runtime
+    // storage removes them; legacyRuntimeStorage) and another app's. Recovery keeps them.
     for (const name of ["webllm/model", "webllm/wasm", "unrelated-cache"]) {
       await (await caches.open(name)).put("/keep-model", new Response("keep model"));
     }

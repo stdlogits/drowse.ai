@@ -31,13 +31,17 @@ const sourceDate = execFileSync("git", ["log", "-1", "--format=%cs", artifactSou
 if (!drowseVersion) throw new Error("Hosted build could not resolve the Drowse version");
 const runtimeLock = JSON.parse(
   await readFile(fromRoot("../browser-runtime/runtime-lock.json"), "utf8"),
-) as { runtimeAbi?: unknown; hookAbi?: unknown };
+) as { engine?: { melatoninVersion?: unknown; drowseCoreVersion?: unknown }; wireFormat?: unknown };
 if (
-  typeof runtimeLock.runtimeAbi !== "string" ||
-  typeof runtimeLock.hookAbi !== "string"
+  typeof runtimeLock.engine?.melatoninVersion !== "string" ||
+  typeof runtimeLock.engine?.drowseCoreVersion !== "string" ||
+  typeof runtimeLock.wireFormat !== "string"
 ) {
-  throw new Error("Hosted build could not resolve the browser runtime and hook ABIs");
+  throw new Error("Hosted build could not resolve the browser engine and hook wire format");
 }
+// The engine build the lock pins, as the build's provenance and page metadata name it.
+const runtimeEngine = `melatonin@${runtimeLock.engine.melatoninVersion}+drowse-core@${runtimeLock.engine.drowseCoreVersion}`;
+const runtimeWireFormat = runtimeLock.wireFormat;
 const sourceRepositoryUrl = "https://github.com/stdlogits/drowse.ai";
 const sourceUrl = releaseBuild
   ? `${sourceRepositoryUrl}/tree/${artifactSourceRevision}`
@@ -53,8 +57,8 @@ const appDefine = {
   __DROWSE_SOURCE_URL__: JSON.stringify(sourceUrl),
   __DROWSE_VERSION__: JSON.stringify(drowseVersion),
   __DROWSE_ARTIFACT_SOURCE_REVISION__: JSON.stringify(artifactSourceRevision),
-  __DROWSE_RUNTIME_ABI__: JSON.stringify(runtimeLock.runtimeAbi),
-  __DROWSE_HOOK_ABI__: JSON.stringify(runtimeLock.hookAbi),
+  __DROWSE_RUNTIME_ENGINE__: JSON.stringify(runtimeEngine),
+  __DROWSE_WIRE_FORMAT__: JSON.stringify(runtimeWireFormat),
   __DROWSE_HOSTED_CHANNEL__: JSON.stringify(releaseBuild ? "release" : "preview"),
 };
 // Ledger's pre-paint theme step for the hosted pages (public-hosted/theme-init.js): served as a file
@@ -141,8 +145,8 @@ const releaseMetadata: Plugin = {
       __DROWSE_SOURCE_URL__: sourceUrl,
       __DROWSE_VERSION__: drowseVersion,
       __DROWSE_ARTIFACT_SOURCE_REVISION__: artifactSourceRevision,
-      __DROWSE_RUNTIME_ABI__: runtimeLock.runtimeAbi,
-      __DROWSE_HOOK_ABI__: runtimeLock.hookAbi,
+      __DROWSE_RUNTIME_ENGINE__: runtimeEngine,
+      __DROWSE_WIRE_FORMAT__: runtimeWireFormat,
       __DROWSE_ARTIFACT_VERIFICATION__: releaseBuild ? "verified" : "unverified",
     };
     let transformed = html;
@@ -257,7 +261,7 @@ const offlineRuntimeAssets: Plugin = {
   enforce: "post",
   generateBundle(_, bundle) {
     const assets = Object.keys(bundle).filter(name =>
-      /^assets\/(?:(?:App|browser\.worker|fitting\.worker|registry|drowse-web-llm)-[^/]+\.(?:css|js)|drowse_core_wasm_bg-[^/]+\.wasm)$/u.test(name)
+      /^assets\/(?:(?:App|browser\.worker|fitting\.worker|registry|runtime-shared|drowse-melatonin|melatoninBackend)-[^/]+\.(?:css|js)|(?:drowse_core_wasm_bg|melatonin_wasm_bg)-[^/]+\.wasm)$/u.test(name)
     ).sort();
     this.emitFile({
       type: "asset",
@@ -353,8 +357,10 @@ export default defineConfig({
           "assets/fitting.worker-*.js",
           // drowse-core (about 900 KB with the grammar and fit surface) loads with the app and its workers.
           "assets/drowse_core_wasm_bg-*.wasm",
-          // Runtime registries are shared with the app shell and must remain available offline.
-          "assets/drowse-web-llm-*.js",
+          // The melatonin engine (its module and wasm) loads with the first model; offline setup
+          // stores it with the other runtime assets (runtime-assets.json).
+          "assets/{runtime-shared,drowse-melatonin,melatoninBackend}-*.js",
+          "assets/melatonin_wasm_bg-*.wasm",
           "social/**",
         ],
         maximumFileSizeToCacheInBytes: 1024 * 1024,
@@ -390,7 +396,7 @@ export default defineConfig({
           },
           {
             urlPattern:
-              /\/assets\/(?:(?:App|browser\.worker|fitting\.worker|registry|drowse-web-llm)-[^/]+\.(?:css|js)|drowse_core_wasm_bg-[^/]+\.wasm)$/,
+              /\/assets\/(?:(?:App|browser\.worker|fitting\.worker|registry|runtime-shared|drowse-melatonin|melatoninBackend)-[^/]+\.(?:css|js)|(?:drowse_core_wasm_bg|melatonin_wasm_bg)-[^/]+\.wasm)$/,
             handler: "CacheFirst",
             options: {
               cacheName: "drowse-hosted-on-demand-assets-v1",
@@ -433,11 +439,11 @@ export default defineConfig({
     },
   },
   optimizeDeps: {
-    // This vendored ESM bundle must not outlive an inference-runtime update in Vite's cache. Ledger
+    // melatonin locates its wasm from its own module URL, which prebundling would move. Ledger
     // ships TypeScript and .svelte sources the optimizer can't strip, so it goes through the plugins,
     // and so does drowse's dashboard source, which the build compiles like this repository's own;
     // the seam aliased into it would otherwise be taken for a dependency of its own.
-    exclude: ["@drowse/web-llm", "@stdlogits/ledger", "@stdlogits/drowse", "@runtime-session-drawer"],
+    exclude: ["@stdlogits/melatonin", "@stdlogits/ledger", "@stdlogits/drowse", "@runtime-session-drawer"],
     include: [
       "@noble/hashes/blake2.js",
       "@noble/hashes/sha2.js",
@@ -454,8 +460,18 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes("/node_modules/@drowse/web-llm/")) return "drowse-web-llm";
+          // The engine loads lazily with the first model: browser.worker imports melatoninBackend (its
+          // own chunk), which imports melatonin's package from this one. Only the self-contained
+          // package is named here; a manual chunk also takes in its unassigned dependencies, which
+          // for the backend's modules would pull the worker's shared code into the lazy chunk.
+          if (id.includes("/node_modules/@stdlogits/melatonin/")) return "drowse-melatonin";
         },
+        // What the runtime worker shares with its lazy backend chunk (the loom and the code both
+        // run) lands in one chunk the worker imports statically: named here so the offline closure
+        // and the on-demand cache can list it (runtime-assets.json).
+        chunkFileNames: (chunk) => chunk.isDynamicEntry || chunk.name === "drowse-melatonin"
+          ? "assets/[name]-[hash].js"
+          : "assets/runtime-shared-[hash].js",
       },
     },
   },

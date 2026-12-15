@@ -8,20 +8,22 @@ test("first-visit model setup caches the engine for a fresh worker during an ori
   test.setTimeout(180_000);
   const assets = await readdir(resolve("dist-hosted/assets"));
   const workerName = assets.find(name => /^browser\.worker-.*\.js$/u.test(name))!;
-  const engineName = assets.find(name => /^drowse-web-llm-.*\.js$/u.test(name))!;
+  const engineName = assets.find(name => /^drowse-melatonin-.*\.js$/u.test(name))!;
+  const wasmName = assets.find(name => /^melatonin_wasm_bg-.*\.wasm$/u.test(name))!;
   expect(workerName).toBeTruthy();
   expect(engineName).toBeTruthy();
-  // What the worker imports for the engine: the engine chunk, or the re-export facade the bundler
-  // puts in front of it when the worker's graph holds a top-level await (check-hosted-build pins
-  // that shape). Importing it fetches the engine chunk either way.
+  expect(wasmName).toBeTruthy();
+  // What the worker imports for the engine: the lazy melatonin backend chunk, which imports
+  // melatonin's package chunk (check-hosted-build pins that shape). Importing it fetches both.
   const workerSource = await readFile(resolve("dist-hosted/assets", workerName), "utf8");
   const lazyImports = [...workerSource.matchAll(/import\(\s*(["'`])\.\/([^"'`]+)\1\s*\)/gu)].map(match => match[2]);
   const entryName = (await Promise.all(lazyImports.map(async name =>
-    name === engineName || (await readFile(resolve("dist-hosted/assets", name), "utf8")).includes(`./${engineName}`) ? name : null
+    (await readFile(resolve("dist-hosted/assets", name), "utf8")).includes(`./${engineName}`) ? name : null
   ))).find(name => name !== null)!;
   expect(entryName).toBeTruthy();
   const workerUrl = new URL(`/assets/${workerName}`, outageOrigin.url).href;
   const engineUrl = new URL(`/assets/${engineName}`, outageOrigin.url).href;
+  const wasmUrl = new URL(`/assets/${wasmName}`, outageOrigin.url).href;
   const entryUrl = new URL(`/assets/${entryName}`, outageOrigin.url).href;
   await page.goto(`${outageOrigin.url}/app`);
   const firstWorker = await startWorker(page);
@@ -29,6 +31,7 @@ test("first-visit model setup caches the engine for a fresh worker during an ori
     timeout: 120_000,
   }).toBe(true);
   expect(await page.evaluate(async url => Boolean(await caches.match(url)), engineUrl)).toBe(false);
+  expect(await page.evaluate(async url => Boolean(await caches.match(url)), wasmUrl)).toBe(false);
   const { outputText } = ts.transpileModule(
     await readFile(resolve("src/hosted/runtime/offlineRuntimeAssets.ts"), "utf8"),
     { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
@@ -47,17 +50,21 @@ test("first-visit model setup caches the engine for a fresh worker during an ori
     return started;
   }
 
+  // The backend imports, and the engine's wasm (which melatonin instantiates when a model loads)
+  // is served as wasm, from the network or, offline, from the cache.
   async function importEngine(worker: Worker) {
-    expect(await worker.evaluate(async url => {
-      const module = await import(url);
-      return typeof module.MLCEngine === "function" || Object.values(module).some(value =>
-        typeof (value as { MLCEngine?: unknown })?.MLCEngine === "function"
-      );
-    }, entryUrl)).toBe(true);
+    expect(await worker.evaluate(async ([entry, wasm]) => {
+      const module = await import(entry);
+      const response = await fetch(wasm);
+      return typeof module.MelatoninBackend === "function" && response.ok &&
+        /^application\/wasm\b/u.test(response.headers.get("content-type") ?? "");
+    }, [entryUrl, wasmUrl])).toBe(true);
   }
 
   await importEngine(firstWorker);
-  await expect.poll(() => page.evaluate(async url => Boolean(await caches.match(url, { ignoreVary: true })), engineUrl)).toBe(true);
+  for (const url of [engineUrl, wasmUrl]) {
+    await expect.poll(() => page.evaluate(async url => Boolean(await caches.match(url, { ignoreVary: true })), url)).toBe(true);
+  }
   await outageOrigin.disconnect();
   const offlinePage = await context.newPage();
   await offlinePage.goto(`${outageOrigin.url}/app?outage=1`, { waitUntil: "domcontentloaded" });
