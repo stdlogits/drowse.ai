@@ -16,6 +16,11 @@
 //                     reads.
 //   --perf ID=DIR     prefill and decode tokens per second and peak GPU memory, unsteered and under a
 //                     vector-plus-ablation program on every layer.
+//   --reuse ID=DIR    prefix reuse: a three-turn conversation's later turns with the session's
+//                     prefix kept and fresh, at each prefill chunk of --reuse-chunks (default
+//                     16,lock: "lock" is the runtime lock's), and turn 2 under the naive
+//                     longest-prefix rule (a finding); tokens and every forward's logits are
+//                     compared with the fresh run, bit for bit.
 //   --out FILE        the report as JSON (it is printed either way).
 //
 // ID names the runtime-lock model whose context and prefill chunk the run uses. The checkpoint is
@@ -42,7 +47,7 @@ const vite = await createViteServer({
   // prebundle would move away from.
   optimizeDeps: { exclude: ["@stdlogits/drowse", "@stdlogits/melatonin"] },
 });
-const directories = [...options.parity, ...options.perf, ...options.units].map((entry) => entry.directory);
+const directories = [...options.parity, ...options.perf, ...options.units, ...options.reuse].map((entry) => entry.directory);
 const server = createHttpServer(async (request, response) => {
   try {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
@@ -69,7 +74,7 @@ const browser = await launchReleaseToolContext({
   channel: options.channel,
   args: releaseToolGpuArgs(),
 });
-const report = { browser: browser.version(), parity: [], perf: [], units: [] };
+const report = { browser: browser.version(), parity: [], perf: [], units: [], reuse: [] };
 let failed = false;
 try {
   const page = browser.page;
@@ -134,6 +139,16 @@ try {
     ) {
       failed = true;
     }
+  }
+  for (const [index, entry] of options.reuse.entries()) {
+    const result = await run("reuse", options.parity.length + options.perf.length + options.units.length + index, {
+      contextTokens: profile(entry.id).contextTokens,
+      chunks: options.reuseChunks.map((chunk) => (chunk === "lock" ? profile(entry.id).prefillChunk : Number(chunk))),
+      maxTokens: options.reuseTokens,
+    });
+    report.reuse.push({ id: entry.id, ...result });
+    printReuse(entry.id, result);
+    if (result.variants.some((item) => item.turns.some((turn) => !turn.tokensMatch || !turn.logitsBitwise || turn.reuseStart <= 0))) failed = true;
   }
 } finally {
   await browser.close();
@@ -260,15 +275,31 @@ async function serveFile(request, response, path) {
   createReadStream(path).pipe(response);
 }
 
+function printReuse(id, result) {
+  console.log(`${id} prefix reuse (${result.adapter})`);
+  const logits = (item) => (item.logitsBitwise ? "bitwise =" : `rel ≤ ${item.maxLogitRel.toExponential(1)}`);
+  for (const item of result.variants) {
+    const turns = item.turns.map((turn) =>
+      `turn ${turn.turn} ${turn.prompt} (shares ${turn.sharedWithLast}, holds ${turn.held}) reused ${turn.reuseStart} → tokens ` +
+      `${turn.tokensMatch ? "=" : "≠"} (${turn.tokens}), logits ${logits(turn)}`).join("; ");
+    console.log(`  ${item.label.padEnd(9)} chunk ${item.chunk}: turn 1 ${item.turn1.prompt}+${item.turn1.tokens}; ${turns}`);
+    console.log(
+      `  ${"".padEnd(9)} naive turn 2 reused ${item.naive.reuseStart} (${item.naive.decodePositions} decode) → tokens ` +
+      `${item.naive.tokensMatch ? "=" : `≠ at ${item.naive.firstDivergence}`}, logits ${logits(item.naive)}`,
+    );
+  }
+}
+
 function parseArguments(argv) {
   const parsed = {
-    parity: [], perf: [], units: [], out: null, channel: "chromium", timeoutMs: 600_000,
+    parity: [], perf: [], units: [], reuse: [], out: null, channel: "chromium", timeoutMs: 600_000,
+    reuseChunks: ["16", "lock"], reuseTokens: 24,
     decodeTokens: 128, prefillTokens: 512, repeats: 3,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     const value = argv[index + 1];
-    if (flag === "--parity" || flag === "--perf" || flag === "--units") {
+    if (flag === "--parity" || flag === "--perf" || flag === "--units" || flag === "--reuse") {
       const [id, directory] = (value ?? "").split("=");
       if (!id || !directory) throw new Error(`${flag} takes ID=DIRECTORY`);
       parsed[flag.slice(2)].push({ id, directory: resolve(directory) });
@@ -277,11 +308,13 @@ function parseArguments(argv) {
     else if (flag === "--decode-tokens") parsed.decodeTokens = Number(value);
     else if (flag === "--prefill-tokens") parsed.prefillTokens = Number(value);
     else if (flag === "--repeats") parsed.repeats = Number(value);
+    else if (flag === "--reuse-chunks") parsed.reuseChunks = value.split(",");
+    else if (flag === "--reuse-tokens") parsed.reuseTokens = Number(value);
     else throw new Error(`unknown argument ${flag}`);
     index += 1;
   }
-  if (parsed.parity.length + parsed.perf.length + parsed.units.length === 0) {
-    throw new Error("nothing to check: pass --parity, --perf or --units");
+  if (parsed.parity.length + parsed.perf.length + parsed.units.length + parsed.reuse.length === 0) {
+    throw new Error("nothing to check: pass --parity, --perf, --units or --reuse");
   }
   return parsed;
 }
