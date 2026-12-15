@@ -14,7 +14,7 @@ import {
   type WeightDtype,
   type WeightSource,
 } from "@stdlogits/melatonin";
-import { loadDrowseCore } from "../drowseCore";
+import { loadDrowseCore, type DrowseCore } from "../drowseCore";
 import { melatoninFailure } from "./errors";
 import type {
   CompiledMelatoninSteering,
@@ -31,7 +31,14 @@ import {
   type PromptTokenizer,
   type RenderedPrompt,
 } from "./promptIds";
-import { PreparedSteering, type PreparedHooksPort, type SteeringModelPort } from "./steering";
+import {
+  PreparedSteering,
+  melatoninSites,
+  type PreparedHooksPort,
+  type SteeringModelPort,
+  type UnitGatePort,
+} from "./steering";
+import type { UnitRef } from "../units/unitReader";
 import type { WebLlmRuntimeCapabilities } from "../webLlmGeneration";
 
 /** The weight formats a melatonin variant names in its identity. */
@@ -192,7 +199,7 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     readonly maxSequence: number,
     readonly prefillChunkSize: number,
     readonly context: MelatoninContext,
-    private readonly renderer: PromptRenderer,
+    private readonly renderer: PromptRenderer & Pick<DrowseCore, "UnitGate">,
     baseModel: boolean,
   ) {
     this.vocabSize = model.info.vocab_size;
@@ -347,6 +354,52 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     return steering;
   }
 
+  /** Each unit gate's reading on this model (native `generation.melatonin.unit_gates`): a neuron's
+   *  tap over its pole scales; a head's write norm `sqrt(zᵀ G z)` over its scale, with `G = Oₕᵀ Oₕ`
+   *  its write matrix's gram, through the mixer's output norm when one follows it. */
+  async unitGates(
+    specs: ReadonlyMap<string, { readonly unit: UnitRef; readonly scale: readonly number[] }>,
+  ): Promise<Map<string, UnitGatePort>> {
+    const gates = new Map<string, UnitGatePort>();
+    if (specs.size === 0) return gates;
+    const sites = melatoninSites(this.model as unknown as SteeringModelPort);
+    for (const [name, { unit, scale }] of specs) {
+      if (unit.kind === "neuron") {
+        gates.set(name, new this.renderer.UnitGate("neuron", [...scale]));
+        continue;
+      }
+      // Native reads the head's write as the residual sees it (`head_write_matrix`): times the
+      // mixer's output-norm gain, which melatonin does not serve yet, and centred under LayerNorm.
+      if (sites.layers[unit.layer]?.attnProj === true) {
+        throw Object.assign(
+          new Error(`${name}: a head gate behind a normed attention output needs the norm's gain, which melatonin does not read yet`),
+          { code: "UnitsUnavailableError", status: 422, recoverable: false },
+        );
+      }
+      const weights = await this.model.headWeights(unit.layer, [unit.index]);
+      const { headDim, dModel } = weights;
+      const write = Float64Array.from(weights.o.subarray(0, headDim * dModel));
+      if (LAYER_NORM_FAMILIES.has(this.model.info.model_type)) {
+        for (let i = 0; i < headDim; i += 1) {
+          const row = write.subarray(i * dModel, (i + 1) * dModel);
+          const mean = row.reduce((sum, value) => sum + value, 0) / dModel;
+          for (let d = 0; d < dModel; d += 1) row[d] -= mean;
+        }
+      }
+      const gram = new Float64Array(headDim * headDim);
+      for (let i = 0; i < headDim; i += 1) {
+        for (let j = i; j < headDim; j += 1) {
+          let sum = 0;
+          for (let d = 0; d < dModel; d += 1) sum += write[i * dModel + d] * write[j * dModel + d];
+          gram[i * headDim + j] = sum;
+          gram[j * headDim + i] = sum;
+        }
+      }
+      gates.set(name, new this.renderer.UnitGate("head", [...scale], gram, null));
+    }
+    return gates;
+  }
+
   memoryStats(): MemoryStats {
     return this.model.memoryStats(this.session);
   }
@@ -382,6 +435,10 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     this.model.free();
   }
 }
+
+/** The families whose blocks read through LayerNorm, so a unit's write is centred as the
+ *  residual sees it (native `units._centred`). */
+const LAYER_NORM_FAMILIES = new Set(["gpt2", "gpt_neox"]);
 
 /** Whether `source` holds a published MLC q4f32_1 repository (melatonin's own test). */
 export async function isMlcRepository(source: WeightSource): Promise<boolean> {

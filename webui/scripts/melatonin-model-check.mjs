@@ -116,6 +116,7 @@ function printParity(id, result) {
       `  ${item.id.padEnd(9)} tokens ${item.tokensMatch ? "=" : `≠ at ${item.firstDivergence}`} (${item.tokens}) ` +
       `logits rel ≤ ${item.maxLogitRel.toExponential(1)} frames ${item.framesMatch ? "=" : "≠"} ` +
       `scores ${item.scoresCompared} ≤ ${item.maxScoreErr.toExponential(1)}` +
+      (item.nativeBoundGates?.length ? ` [native-bound ${item.nativeBoundGates.join(",")}]` : "") +
       (item.gatesFired === null ? "" : ` gates ${item.gatesFired}`),
     );
   }

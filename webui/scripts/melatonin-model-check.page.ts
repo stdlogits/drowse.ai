@@ -143,10 +143,25 @@ export async function parity(base: string, options: { prefillChunk: number; cont
     const cases = [];
     for (const entry of reference.cases) {
       const program = entry.calls.length === 0 ? null : buildProgram(core, entry.calls, whitener);
-      const units = new Map<string, UnitGatePort>(Object.entries(entry.unit_gates).map(([probe, gate]) => [
-        probe,
-        new core.UnitGate(gate.kind, gate.scale, gate.gram, gate.norm),
-      ]));
+      // The gates are bound as the backend binds them (`MelatoninRuntime.unitGates`: a head's gram
+      // from melatonin's head weights, its norm from the checkpoint), with native's scales; their
+      // scores are then checked against native's, which used native's own grams.
+      // A gate melatonin cannot bind yet (a head behind a normed mixer: no gain read) takes
+      // native's constructor arguments instead, and the case says so.
+      const units = new Map<string, UnitGatePort>();
+      const nativeBound: string[] = [];
+      for (const [probe, gate] of Object.entries(entry.unit_gates)) {
+        const match = /^(neuron|head)\/L(\d+)[nh](\d+)$/u.exec(probe);
+        if (match === null) throw new Error(`unparsed unit gate ${probe}`);
+        const unit = { kind: match[1] as "neuron" | "head", layer: Number(match[2]), index: Number(match[3]) };
+        try {
+          units.set(probe, (await runtime.unitGates(new Map([[probe, { unit, scale: gate.scale }]]))).get(probe)!);
+        } catch (error) {
+          if ((error as { code?: string }).code !== "UnitsUnavailableError") throw error;
+          units.set(probe, new core.UnitGate(gate.kind, gate.scale, gate.gram, gate.norm));
+          nativeBound.push(probe);
+        }
+      }
       const compiled: CompiledMelatoninSteering = { program, gates: { units } };
       const run = recordingEngine(runtime);
       const tokens: number[] = [];
@@ -194,6 +209,7 @@ export async function parity(base: string, options: { prefillChunk: number; cont
           : null,
         scoresCompared,
         maxScoreErr: scoreErr,
+        nativeBoundGates: nativeBound,
         text: result.text,
       });
       run.prepared?.free();
