@@ -367,16 +367,16 @@ class FixtureHostedController implements HostedController {
   }
 }
 
-/** Pythia's refusal in the runtime lock (`unitRefusal`, native's UnsupportedBlockError text): the
- *  base fixture model's library is residual, as Pythia's is. */
-const PYTHIA_UNIT_REFUSAL =
-  "layer 0: block has no softmax self-attention ('self_attn'; found attention, input_layernorm, mlp, post_attention_dropout, post_attention_layernorm, post_mlp_dropout)";
+/** Qwen3.5 base's refusal (`unitRefusal`, native's UnsupportedBlockError text): the base fixture
+ *  model stands for a model without unit sites, as Qwen3.5's hybrid stack is. */
+const QWEN35_UNIT_REFUSAL =
+  "layer 0: linear-attention layer ('linear_attn') in a hybrid stack; only softmax self-attention blocks are described";
 
 export function createFixtureHostedRuntime(withInstruments = false, baseModel = false): HostedRuntimeBundle {
   const controller = new FixtureHostedController(withInstruments);
   const runtime = new DeterministicFakeRuntime({
-    ...(baseModel ? { rootId: crypto.randomUUID(), tokenDelayMs: 150, unitRefusal: PYTHIA_UNIT_REFUSAL } : {}),
-    modelId: baseModel ? "fixture/pythia-70m-base" : VARIANT_ID,
+    ...(baseModel ? { rootId: crypto.randomUUID(), tokenDelayMs: 150, unitRefusal: QWEN35_UNIT_REFUSAL } : {}),
+    modelId: baseModel ? "fixture/qwen35-2b-base" : VARIANT_ID,
     ...(baseModel ? { sessionOverrides: { is_base_model: true, supports_thinking: false, scene_mode: false, role_substitution_supported: false, user_role_supported: false, default_user_role: null, default_assistant_role: null } } : {}),
     instrumentPacks: withInstruments ? [
       { id: "fixture-jlens", kind: "jlens", displayName: "Fixture R-lens" },
@@ -387,8 +387,8 @@ export function createFixtureHostedRuntime(withInstruments = false, baseModel = 
   return {
     controller,
     // The fake runtime serves the units members through the real host ports on the tiny
-    // fixture model (units/fixtureUnits.ts); the base model's library is residual, so there
-    // they answer Pythia's refusal.
+    // fixture model (units/fixtureUnits.ts); the base model has no unit sites, so there they
+    // answer Qwen3.5's refusal.
     runtime,
     async dispose() {
       if (disposed) return;

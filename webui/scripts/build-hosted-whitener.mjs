@@ -15,7 +15,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { createServer as createViteServer } from "vite";
 import { readCoreManifoldSource } from "./hosted-core-manifold-source.mjs";
-import { nativeFitModel } from "./hosted-native-models.mjs";
+import { nativeNeutralModel } from "./hosted-native-models.mjs";
 import { fitNativeNeutralWhitener, neutralWhitenerSidecar } from "./neutral-whitener-node.mjs";
 import { contextBindingSha256 } from "./hosted-runtime-identity.mjs";
 import {
@@ -39,7 +39,7 @@ if (options.help) {
     "                     repository), checked against the runtime lock and loaded on melatonin\n" +
     "  --manifold-source  one core concept source each (browser-runtime/release-inputs/core-manifolds/*)\n" +
     "  --neutral-statistics  the core/ directory build_hosted_packs.py wrote for this model (required for\n" +
-    "                        Gemma 3 and Qwen 3; the whitener is fitted from its native neutral rows)\n" +
+    "                        Gemma 3, Qwen 3, GPT-2 and Pythia; the whitener is fitted from its native neutral rows)\n" +
     "  --published-core  a published core pack of this model (a snapshot of its files): its native\n" +
     "                        whitener and neutral statistics are kept byte for byte and rebound to the\n" +
     "                        model identity, and only the manifolds are captured and fitted here\n" +
@@ -107,21 +107,22 @@ for (const source of options.manifoldSources) {
 if (new Set(manifolds.map((manifold) => `${manifold.namespace}/${manifold.name}`)).size !== manifolds.length) {
   throw new Error("the core concept sources repeat a manifold identity");
 }
-// A model drowse fits natively carries its neutral statistics, and its whitener is fitted from
-// the same native neutral rows the units pack's write norms were measured with.
-if (options.browserNeutralRows && !nativeFitModel(lock)) {
+// A model whose neutral pass drowse runs natively carries its neutral statistics, and its
+// whitener is fitted from the same native neutral rows the units pack's write norms were
+// measured with.
+if (options.browserNeutralRows && !nativeNeutralModel(lock)) {
   throw new Error(`${options.modelId} has no native neutral pass: its rows are always captured in the browser`);
 }
 if (
-  nativeFitModel(lock) && !options.browserNeutralRows &&
+  nativeNeutralModel(lock) && !options.browserNeutralRows &&
   options.neutralStatistics === null && options.publishedCore === null
 ) {
   throw new Error(
-    `${options.modelId} is fitted natively: --neutral-statistics (build_hosted_packs.py core/) ` +
+    `${options.modelId} has a native neutral pass: --neutral-statistics (build_hosted_packs.py core/) ` +
     "or --published-core (its published core pack) is required",
   );
 }
-if (!nativeFitModel(lock) && (options.neutralStatistics !== null || options.publishedCore !== null)) {
+if (!nativeNeutralModel(lock) && (options.neutralStatistics !== null || options.publishedCore !== null)) {
   throw new Error(`${options.modelId} has no native neutral pass: --neutral-statistics and --published-core do not apply`);
 }
 const publishedCore = options.publishedCore === null

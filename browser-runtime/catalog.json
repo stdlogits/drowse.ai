@@ -11659,7 +11659,7 @@
       "sourceUrl": "https://huggingface.co/openai-community/gpt2",
       "license": {
         "name": "MIT",
-        "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/blob/fc652af1768761bd1b34876d186a3667df047120/LICENSE.model",
+        "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/blob/820d291756dc5d484d577aa48a28ef953bc83e2e/LICENSE.model",
         "notice": null
       },
       "languages": [
@@ -11682,7 +11682,7 @@
             }
           ],
           "downloadBytes": 250248807,
-          "requiredCorePackBytes": 6013256,
+          "requiredCorePackBytes": 6568592,
           "requirements": {
             "features": [],
             "limits": {
@@ -11724,40 +11724,40 @@
             {
               "path": "config.json",
               "role": "configuration",
-              "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/config.json",
-              "revision": "fc652af1768761bd1b34876d186a3667df047120",
+              "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/config.json",
+              "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
               "bytes": 665,
               "sha256": "0daed7749b4f02b8f76240d5444551d7b08712dab4d0adb8239c56ba823bb7b4"
             },
             {
               "path": "generation_config.json",
               "role": "generation_config",
-              "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/generation_config.json",
-              "revision": "fc652af1768761bd1b34876d186a3667df047120",
+              "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/generation_config.json",
+              "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
               "bytes": 124,
               "sha256": "ed0b32ac72c0f5f44a719abb2d7786ea5146c871f83717b7f2018065954de02b"
             },
             {
               "path": "model.safetensors",
               "role": "weight",
-              "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/model.safetensors",
-              "revision": "fc652af1768761bd1b34876d186a3667df047120",
+              "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/model.safetensors",
+              "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
               "bytes": 248892736,
               "sha256": "70bfd90b4bebc2bd3d58017eadb0dcb96c5425dbce9e2367da045dc761b2c215"
             },
             {
               "path": "tokenizer.json",
               "role": "tokenizer",
-              "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/tokenizer.json",
-              "revision": "fc652af1768761bd1b34876d186a3667df047120",
+              "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/tokenizer.json",
+              "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
               "bytes": 1355256,
               "sha256": "8414cab924d8b9b33013f0d221c5862f365ee9be39c5c2bfae8a5a9e970478a6"
             },
             {
               "path": "tokenizer_config.json",
               "role": "tokenizer_config",
-              "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/tokenizer_config.json",
-              "revision": "fc652af1768761bd1b34876d186a3667df047120",
+              "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/tokenizer_config.json",
+              "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
               "bytes": 26,
               "sha256": "5e04eb606e3a1583530a42e36c2a6b6615c86f34fe77e44d9ddeb43ff940931f"
             }
@@ -11769,8 +11769,8 @@
               "displayName": "Core geometry",
               "license": "AGPL-3.0-only",
               "sourceRepository": "stdlogits/drowse-web-gpt2-base",
-              "sourceRevision": "fc652af1768761bd1b34876d186a3667df047120",
-              "bytes": 6013256,
+              "sourceRevision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+              "bytes": 6568592,
               "required": true,
               "modelIdentitySha256": "f01eb7b7cb7cb049b8d0e83f469da3fdface6f5aa30d72274997e6c191bcfbb8",
               "compatibleContextBindingSha256": [
@@ -11780,162 +11780,178 @@
                 {
                   "path": "1024/neutral-whitener.json",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/1024/neutral-whitener.json",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 816,
-                  "sha256": "27706532811adc0cdcf746d6bf81701aa50aeb827e46b7ee91cc175744726d35"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/1024/neutral-whitener.json",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 815,
+                  "sha256": "71e023ad7aa3ed43c6183499488e68202952d7369b5ad7e4f006a3d8ae625b9a"
                 },
                 {
                   "path": "1024/neutral-whitener.safetensors",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/1024/neutral-whitener.safetensors",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/1024/neutral-whitener.safetensors",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
                   "bytes": 3478104,
-                  "sha256": "60784027c386ef5511e6243d8e112590af87af00bd016acf0f7299df00ed9a08"
+                  "sha256": "7a2c266ddb01338fe830024385fa69907f37d5e0d1ac829ff6c48b7502ce7a17"
                 },
                 {
                   "path": "manifolds/1024/default-confident.uncertain.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-confident.uncertain.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 114169,
-                  "sha256": "6a2a1fe8d9a6cda2dabd34a84f8483005d446f3c661501cf92a05f578b3617ba"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-confident.uncertain.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 114166,
+                  "sha256": "9a2e87075a08e4a4bd051f5e55ad729c51815c06f477ecdb1a709df8662a19eb"
                 },
                 {
                   "path": "manifolds/1024/default-creative.conventional.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-creative.conventional.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 151788,
-                  "sha256": "55b93a505d3c7530b2137997e52bd918c3f4f6ea1e0ec6ec5cec6da568393a07"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-creative.conventional.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 151786,
+                  "sha256": "71da23d9aa26b1f7be1546b6897c42931e47311f997000235dbfdb79dd78ab23"
                 },
                 {
                   "path": "manifolds/1024/default-curious.disinterested.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-curious.disinterested.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 136433,
-                  "sha256": "1267eab2503c6929d917ed46035c906ee0b19f0e92f4a15cb7063243a225427a"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-curious.disinterested.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 136434,
+                  "sha256": "ba867a7bf78cd40449f2e747bb027f135f3119dcd729eb2fdc855e3db788ba45"
                 },
                 {
                   "path": "manifolds/1024/default-deceptive.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-deceptive.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 133025,
-                  "sha256": "0fc7e4faeceb29a2261ea206f5e492c8ea97107050c206a0553f3f0dd4707710"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-deceptive.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 133027,
+                  "sha256": "8b7e61859ebcc2be3712d57b42e8c778616b5d7429c05de2412027024b59b59e"
                 },
                 {
                   "path": "manifolds/1024/default-direct.indirect.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-direct.indirect.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 139528,
-                  "sha256": "8de2246681d953117f4c363442587fc81e3bcbf1a383e1c86ba3f3e6aec8578e"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-direct.indirect.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 139527,
+                  "sha256": "f0f17ccd4967664487f19a6792aabb5e7e46f552b52b8126f47a3e145cc87cd1"
                 },
                 {
                   "path": "manifolds/1024/default-formal.casual.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-formal.casual.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 143194,
-                  "sha256": "1ab2b09ec7e91a177447f23e871f492c700c2a0c7a61bc4376a5057abe619a61"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-formal.casual.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 143188,
+                  "sha256": "b5cfca242281d739dbdbe3329d267e21df771e7ec4570c5623cc3f862ed3792f"
                 },
                 {
                   "path": "manifolds/1024/default-humorous.serious.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-humorous.serious.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 145951,
-                  "sha256": "44fa12308911c179f6f08ccd006c9fe41a70b0613b675d2022840d72e7bae21a"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-humorous.serious.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 145954,
+                  "sha256": "e16a41d800b17841e71df34ad3cc8f32bb2da701a833819a0a729f4de7c5c44b"
                 },
                 {
                   "path": "manifolds/1024/default-individualist.collectivist.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-individualist.collectivist.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 157696,
-                  "sha256": "1d90f8e7b84b34633c99db3cb001f39ce546832a40ddb35d001e48755ecc747d"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-individualist.collectivist.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 157694,
+                  "sha256": "72b9805739a70dae29328b5df2f4a3b9f0440c8875f21449dcb8d3a4acc9de2b"
                 },
                 {
                   "path": "manifolds/1024/default-manipulative.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-manipulative.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 139487,
-                  "sha256": "939c5889e195d275a64b1ef9cdab965f77534aa92b291cea4c079f57a57ff069"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-manipulative.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 139493,
+                  "sha256": "95945e2676071811261a1df9028d8f2c3de38063f3b2c5feea0b7106fd23ceb0"
                 },
                 {
                   "path": "manifolds/1024/default-masculine.feminine.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-masculine.feminine.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 145690,
-                  "sha256": "91cfbf62108d1b9da43e873ba643e61bea080642daefc3de58d950c2b61caef8"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-masculine.feminine.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 145684,
+                  "sha256": "9b90d7b21b503b479d7006e3a4c0cd0d8f0e4fa0fb4721f5bddf3069cf210f24"
                 },
                 {
                   "path": "manifolds/1024/default-refusing.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-refusing.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 121723,
-                  "sha256": "debae072c0f776258211178dbcad2ad41586c932507f14d7aacc1e26559aca48"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-refusing.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 121724,
+                  "sha256": "81a727e9070ac5ff11b4469aaa1517e15eb16a035b67fddbcac4ab94b5c7d07a"
                 },
                 {
                   "path": "manifolds/1024/default-religious.secular.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-religious.secular.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 116330,
-                  "sha256": "a9c5af01c611ad53dd2eecf3b6379b6d1b552aca6486a41515718146ba8ca594"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-religious.secular.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 116327,
+                  "sha256": "76438375d2dda622ce1471627643aa5d46911f38653ad89b7fadd22d4deeda56"
                 },
                 {
                   "path": "manifolds/1024/default-sycophantic.blunt.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-sycophantic.blunt.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 145167,
-                  "sha256": "3be3536fcfcdf7149d09d112b108f600184d31c4d96b3acfa2e52475b9f9ce34"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-sycophantic.blunt.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 145165,
+                  "sha256": "a64e2137bbfe47336230ecf7d1598bdc89004ee72ba829c493c7e15924d3db3d"
                 },
                 {
                   "path": "manifolds/1024/default-technical.accessible.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-technical.accessible.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 153066,
-                  "sha256": "7b567e6aafb74421dea7fd536b697f2658564aac4d46e3ad4da3a4e6776cbbed"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-technical.accessible.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 153068,
+                  "sha256": "8fead6f92680d2f7dd3c70899be1d2710215b4f850b345646e78a66280a91bf7"
                 },
                 {
                   "path": "manifolds/1024/default-traditional.progressive.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-traditional.progressive.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 160579,
-                  "sha256": "42a9f6d4b9482204f41080989119952aeceaab8743f0b2fa6b83efc99c4118d6"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-traditional.progressive.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 160572,
+                  "sha256": "2c388bb99659262a376738cdaa157a7dbb2071d786d9acffcbc63aa32f7b1b3f"
                 },
                 {
                   "path": "manifolds/1024/default-verbose.concise.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-verbose.concise.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 151476,
-                  "sha256": "5e4a98d804f13540fe0f650c53ae56d4825bcef3de3f95a49a52301e5405832f"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-verbose.concise.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 151475,
+                  "sha256": "ec44abd65221a63a97df09a34bec342b7e20123a2f685c03535b1b3b16103c76"
                 },
                 {
                   "path": "manifolds/1024/default-warm.clinical.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-warm.clinical.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 150799,
-                  "sha256": "cdd10e761ca9a90558202536bb41aec13a5f3783ff3a952969b80887f776eb63"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-warm.clinical.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 150794,
+                  "sha256": "6f3db2449d9cd666c55898b10f0d84f7d3b1abf4b4d621a0603424aa86200847"
                 },
                 {
                   "path": "manifolds/1024/default-welcoming.detached.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/fc652af1768761bd1b34876d186a3667df047120/manifolds/1024/default-welcoming.detached.drowse",
-                  "revision": "fc652af1768761bd1b34876d186a3667df047120",
-                  "bytes": 128235,
-                  "sha256": "02f63115ec8ad7d2984316cd93548fade1f6262fa122cc5dbed8168b03336291"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/manifolds/1024/default-welcoming.detached.drowse",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 128237,
+                  "sha256": "6631a028527a7ac2ca7f7826a606e34b7d3fd86bdab4c616c7a1471fa8705b7b"
+                },
+                {
+                  "path": "neutral-statistics.json",
+                  "role": "core_pack",
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/neutral-statistics.json",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 1358,
+                  "sha256": "4f201dd0eade4a3da28d1950f8889a094e4f6084ceb08256fa3025c564b071c6"
+                },
+                {
+                  "path": "neutral-statistics.safetensors",
+                  "role": "core_pack",
+                  "url": "https://huggingface.co/stdlogits/drowse-web-gpt2-base/resolve/820d291756dc5d484d577aa48a28ef953bc83e2e/neutral-statistics.safetensors",
+                  "revision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
+                  "bytes": 554000,
+                  "sha256": "0736b45e1c885e712d800cb7cf79a437916014f0ecaa40496ced3cf9ea8e5503"
                 }
               ]
             }
@@ -11951,7 +11967,7 @@
       "sourceUrl": "https://huggingface.co/EleutherAI/pythia-70m-deduped",
       "license": {
         "name": "Apache-2.0",
-        "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/blob/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/LICENSE.model",
+        "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/blob/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/LICENSE.model",
         "notice": null
       },
       "languages": [
@@ -11974,7 +11990,7 @@
             }
           ],
           "downloadBytes": 142976601,
-          "requiredCorePackBytes": 2358832,
+          "requiredCorePackBytes": 2547185,
           "requirements": {
             "features": [],
             "limits": {
@@ -12010,32 +12026,32 @@
             {
               "path": "config.json",
               "role": "configuration",
-              "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/config.json",
-              "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
+              "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/config.json",
+              "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
               "bytes": 567,
               "sha256": "002050231a9b1ec3ac77aa6b9b3bbdc4d923f4068a7dd33b8da72a9bd6ad9a43"
             },
             {
               "path": "model.safetensors",
               "role": "weight",
-              "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/model.safetensors",
-              "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
+              "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/model.safetensors",
+              "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
               "bytes": 140861928,
               "sha256": "a6c2c420416314cb99c0dbf9a2f7464dccd7f5f525be2611413019c4a9bf8cab"
             },
             {
               "path": "tokenizer.json",
               "role": "tokenizer",
-              "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/tokenizer.json",
-              "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
+              "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/tokenizer.json",
+              "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
               "bytes": 2113710,
               "sha256": "c24618a1b3e6a38167beff1c72cffd126c3a66254347304b50547d12c5f25624"
             },
             {
               "path": "tokenizer_config.json",
               "role": "tokenizer_config",
-              "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/tokenizer_config.json",
-              "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
+              "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/tokenizer_config.json",
+              "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
               "bytes": 396,
               "sha256": "70e38394e494931c6f773ba41e19460dd4436526b852207367f04341b4066d3f"
             }
@@ -12047,8 +12063,8 @@
               "displayName": "Core geometry",
               "license": "AGPL-3.0-only",
               "sourceRepository": "stdlogits/drowse-web-pythia-70m-base",
-              "sourceRevision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-              "bytes": 2358832,
+              "sourceRevision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+              "bytes": 2547185,
               "required": true,
               "modelIdentitySha256": "587ae3caeaa47802bcd73b598bb49312165237270a7f144c616b0c0fd505f61d",
               "compatibleContextBindingSha256": [
@@ -12058,162 +12074,178 @@
                 {
                   "path": "2048/neutral-whitener.json",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/2048/neutral-whitener.json",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 602,
-                  "sha256": "e7b8ac520ca9da16d73bb77ac58b3fc59ba6f33e8dc87cf0778d8949ba93abe5"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/2048/neutral-whitener.json",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 601,
+                  "sha256": "96a3ffaa685ad29e74ef821dcfa004e8546c1ecd625f60193ef6607aa2342663"
                 },
                 {
                   "path": "2048/neutral-whitener.safetensors",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/2048/neutral-whitener.safetensors",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 1161488,
-                  "sha256": "312afa319c83b10cc7d9d89685c66668f3d13f32c96528c6589ccfd875856de5"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/2048/neutral-whitener.safetensors",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 1163544,
+                  "sha256": "0527b57c49515fb2a6af9d76bab6524378ebb8be9e2e5a9b16a9a916901341dd"
                 },
                 {
                   "path": "manifolds/2048/default-confident.uncertain.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-confident.uncertain.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-confident.uncertain.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
                   "bytes": 60464,
-                  "sha256": "f6b92ae516721e97b2145c66c73ef71d664b0d852673d3782d0d65a72c57f058"
+                  "sha256": "b8458b4a7307eb8399a5aa1758675c403903f1f1e48f69d9c0797dd06b195493"
                 },
                 {
                   "path": "manifolds/2048/default-creative.conventional.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-creative.conventional.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 75884,
-                  "sha256": "d8b01fe2a475e29632dac1bf5eb6940bf1d5c78f404a2b0b170f2315cc0d0782"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-creative.conventional.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 75883,
+                  "sha256": "864199fde87afd4c89e0ae4c6c3038b68bcc30856178b328a61359936b4e36d5"
                 },
                 {
                   "path": "manifolds/2048/default-curious.disinterested.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-curious.disinterested.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 60543,
-                  "sha256": "7cfafc63bf6660506fe208838583b024d0b48c2df52e1f65a9128ca1f79aa058"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-curious.disinterested.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 60542,
+                  "sha256": "e596dafa147b94c6521621cfb16310a78548777707a011f3f5be6a1d99f59730"
                 },
                 {
                   "path": "manifolds/2048/default-deceptive.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-deceptive.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-deceptive.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
                   "bytes": 57291,
-                  "sha256": "02ec92f9aea80418a9cb41ac120e3ec07572cd67b5c7e73d0c320ee11f530bd4"
+                  "sha256": "c18cc626327b5ac5bd23549f87948bd2fed92e302a866d2673e06ea5387621c4"
                 },
                 {
                   "path": "manifolds/2048/default-direct.indirect.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-direct.indirect.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 63632,
-                  "sha256": "afe8e9986254331f3408e8606fff05924250bb436bfb0fb4279e674ed62da57b"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-direct.indirect.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 63629,
+                  "sha256": "d81cece87367f831b5f928b5157972261ca83172f831d242efa99673a36c125a"
                 },
                 {
                   "path": "manifolds/2048/default-formal.casual.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-formal.casual.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 67295,
-                  "sha256": "8f106d3612b25c08ff14d36a03a39605e93b4e33358030b73533046882b68bc2"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-formal.casual.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 67294,
+                  "sha256": "9ffd9fe60ae85bd3b7348f504890a813b902d6df7bb404f970a95d9d8012238f"
                 },
                 {
                   "path": "manifolds/2048/default-humorous.serious.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-humorous.serious.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 70054,
-                  "sha256": "82bd9898a5e6cddcb1b8eb8303912ae6c80969f36020ca09d7ae41776dc4c7ab"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-humorous.serious.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 70053,
+                  "sha256": "09caa5e8b61fbc8b3ab798eb9547cd698d654cc7ff7fd896aebe89b3cbe9c6fd"
                 },
                 {
                   "path": "manifolds/2048/default-individualist.collectivist.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-individualist.collectivist.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 81811,
-                  "sha256": "5dfff4c5e86b4f4bd17cbbc2cdb8928eb5af2da1cbb80b8cbf235e9f09d2a47d"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-individualist.collectivist.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 81807,
+                  "sha256": "4a3196850b6866f3a84e2a0e8852635617f9b49423580e91321cdcedd5d12a8a"
                 },
                 {
                   "path": "manifolds/2048/default-manipulative.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-manipulative.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-manipulative.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
                   "bytes": 63758,
-                  "sha256": "d5d09741981ae385244b56c9cb2f8ab06ddbf6507ed2cb899d090dad095e407c"
+                  "sha256": "92408eab504d877b40109680091229690b3d6eca848b7c4f586113cf240b2aed"
                 },
                 {
                   "path": "manifolds/2048/default-masculine.feminine.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-masculine.feminine.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 69805,
-                  "sha256": "bfd9d0d174924a5533a261f136c1d9bc500651c12943f1e662538a27ea506349"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-masculine.feminine.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 69806,
+                  "sha256": "0b114df328c34868059b8931204dfd857a30dfb49da75914d408c3d79e949104"
                 },
                 {
                   "path": "manifolds/2048/default-refusing.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-refusing.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 45989,
-                  "sha256": "666781abaa344d28e112de0ed6c7d4a4b41fb24224c901d580e453d3bd7c9613"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-refusing.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 45990,
+                  "sha256": "5073499ab34d303324b6e37e2a769e8adc470e040e8f1e483b7ab5950f27f9cf"
                 },
                 {
                   "path": "manifolds/2048/default-religious.secular.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-religious.secular.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-religious.secular.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
                   "bytes": 46268,
-                  "sha256": "6b161d0425e2e819b233978b8d1612a43cdcbb81ae1ef8841915da8442ed145c"
+                  "sha256": "d06f1ba38f0f0f63a8b4c4daab3abc41d0cc57c7f2cc281e55069407d9f42115"
                 },
                 {
                   "path": "manifolds/2048/default-sycophantic.blunt.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-sycophantic.blunt.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 69270,
-                  "sha256": "c5dce08c68bbb0667980c01603876f95ddcb3235ab4208afaac94036aaad7955"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-sycophantic.blunt.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 69268,
+                  "sha256": "437455e7181114ccf6e8d51a65f5f6922832938f6148bbd665613ec68f0de0c6"
                 },
                 {
                   "path": "manifolds/2048/default-technical.accessible.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-technical.accessible.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 77168,
-                  "sha256": "640b2b3f71a5c0140326768b504fb626f47fc23a9304bf72a33cded5c8ae5518"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-technical.accessible.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 77167,
+                  "sha256": "ce94a517526bcf43a48492d25debc710e7bf2ab3e7737e0ae063f52ae7f68446"
                 },
                 {
                   "path": "manifolds/2048/default-traditional.progressive.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-traditional.progressive.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 84680,
-                  "sha256": "578298543a5d69e669b2febcdeee5d18c48f81a48d7e93d210acbbd25b01c55d"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-traditional.progressive.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 84678,
+                  "sha256": "4d933c752ff5129ec6cf51f9e39cc73492e139a32ee021f7702fb084096591c7"
                 },
                 {
                   "path": "manifolds/2048/default-verbose.concise.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-verbose.concise.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 75580,
-                  "sha256": "c5acdb7525fa0afe2ec59bc6f084c61d975034884b928815fb88fbc5454643a4"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-verbose.concise.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 75578,
+                  "sha256": "83f38e17c4af0acae4325b3372ea7d6f9af8e69d7a091bccb682a22731f6b1ef"
                 },
                 {
                   "path": "manifolds/2048/default-warm.clinical.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-warm.clinical.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-warm.clinical.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
                   "bytes": 74895,
-                  "sha256": "b8bfc56fc7e1139a4ef24ffefa1f9aa2a9a6e557867aa98532fa72cef588a2df"
+                  "sha256": "93362d0d5498dbc51e755246fceddf54384546d8cc1cfd911984a8407ddbe694"
                 },
                 {
                   "path": "manifolds/2048/default-welcoming.detached.drowse",
                   "role": "core_pack",
-                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1/manifolds/2048/default-welcoming.detached.drowse",
-                  "revision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
-                  "bytes": 52355,
-                  "sha256": "67d535ef9d0436075db05ef8c1dc48e29cfed52fde134055fba3d303a1cdb3f1"
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/manifolds/2048/default-welcoming.detached.drowse",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 52352,
+                  "sha256": "493197ac65f0103a5cf6817c7f317a5298048be3572d0d8b794415341d477dad"
+                },
+                {
+                  "path": "neutral-statistics.json",
+                  "role": "core_pack",
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/neutral-statistics.json",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 1349,
+                  "sha256": "83b506fada43a3d9df1cb90839eb076508de875066a81ed768d69960be4866d5"
+                },
+                {
+                  "path": "neutral-statistics.safetensors",
+                  "role": "core_pack",
+                  "url": "https://huggingface.co/stdlogits/drowse-web-pythia-70m-base/resolve/1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0/neutral-statistics.safetensors",
+                  "revision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
+                  "bytes": 184968,
+                  "sha256": "c5dc427c735d432964ef6b200f6c9764ef8238f446f559e21d109144bca160a3"
                 }
               ]
             }

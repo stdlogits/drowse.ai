@@ -13,6 +13,10 @@
 //   so they read each site before the program writes it), and the session's state slot is read
 //   back once at the end.
 // - Head write grams run drowse-core's gram kernel (`packHeadGram`) once per layer on the GPU.
+// - Layers read through native's anatomy conventions (`model/units.py`): under LayerNorms
+//   (GPT-2, GPT-NeoX) writes, read rows and cotangents are centred over `d`, an ungated MLP's
+//   neuron reads one row (its second is zero), and a parallel block's `mid` is its input plus
+//   the attention write.
 // - Static reads are host fp32/f64 over melatonin's weight reads (`neuronWeights`,
 //   `headWeights`, `normWeights`, `embedRows`, `unembedRows`), with the large products on the
 //   GPU through a tiled custom-WGSL product (`ctx.runCustomWgsl`). Products with the units'
@@ -23,7 +27,8 @@
 //   with one runs on melatonin's `lensTransport`, many matrices in one submission.
 // - Full-vocabulary logits run a forward over placeholder tokens whose final norm output is
 //   patched (alpha 1, exact) with the rows: `lm_head` itself, so `W_U · x` for every token.
-//   This needs tied embeddings for the `E`-side products (every model with unit sites has them).
+// - S-lens footprints rank the input embedding on the GPU (melatonin's `sLensFootprint`), so
+//   only each row's top `k` comes back.
 import type { MelatoninContext, MelatoninLensMatrix, MelatoninModel, MelatoninSession, PreparedHookProgram, TensorRead } from "@stdlogits/melatonin";
 import {
   activityStateLayout,
@@ -71,7 +76,7 @@ export type BlockSitesModelPort = Pick<
   MelatoninModel,
   | "info" | "sites" | "normSites" | "normWeights" | "neuronWeights" | "neuronWriteDots" | "headWeights" | "headWriteDots"
   | "embedRows" | "unembedRows" | "forward" | "newSession" | "prepareHooksFromWire" | "lensRead" | "createLensMatrix"
-  | "lensTransport"
+  | "lensTransport" | "sLensFootprint"
 >;
 
 /** A replay's program as the melatonin loom compiled it: the controls a replay segments on,
@@ -94,20 +99,22 @@ export function melatoninReplayProgram(compiled: CompiledMelatoninSteering | nul
 
 // ------------------------------------------------------------------ block spec ---
 
-/** The block spec units read on `model` (gemma3_text and qwen3: RMSNorm, gated MLP, softmax
- *  attention), or the refusal native gives a model without unit sites. */
+/** The families whose layers units read: softmax attention and a dense MLP, under RMSNorms
+ *  (gemma3_text, qwen3) or LayerNorms (gpt2, gpt_neox, whose blocks run in parallel). */
+const UNIT_FAMILIES: ReadonlySet<string> = new Set(["gemma3_text", "gemma3", "qwen3", "gpt2", "gpt_neox"]);
+
+/** The block spec units read on `model` (native `model/anatomy.py`: softmax attention and a
+ *  dense MLP, RMSNorm or LayerNorm, sequential or parallel), or the refusal native gives a model
+ *  without unit sites. */
 export async function melatoninBlockSpec(
   model: Pick<MelatoninModel, "info" | "sites" | "normSites" | "normWeights">,
   config: Record<string, unknown>,
 ): Promise<{ spec: BlockSpec | null; refusal: string | null }> {
   const family = model.info.model_type;
-  if (family !== "gemma3_text" && family !== "gemma3" && family !== "qwen3") {
-    return { spec: null, refusal: UNIT_REFUSALS[family] ?? `${family} blocks are not described: units read RoPE softmax-attention blocks with a gated MLP` };
+  if (!UNIT_FAMILIES.has(family)) {
+    return { spec: null, refusal: UNIT_REFUSALS[family] ?? `${family} blocks are not described: units read softmax-attention blocks with a dense MLP` };
   }
   const c = flatConfig(config);
-  if (c.tie_word_embeddings === false) {
-    return { spec: null, refusal: `unit reads need tied embeddings; this ${family} checkpoint unties them` };
-  }
   const sites = new Map(model.sites().map((site) => [site.name, site]));
   const z = sites.get("blocks.0.attn.z");
   const act = sites.get("blocks.0.mlp.act");
@@ -118,9 +125,10 @@ export async function melatoninBlockSpec(
     return { spec: null, refusal: `melatonin describes no head and neuron sites on this ${family} model` };
   }
   const norms = new Set(model.normSites());
-  const gemma = family !== "qwen3";
+  const gemma = family === "gemma3_text" || family === "gemma3";
   const d = model.info.hidden_size;
-  const eps = (await model.normWeights("blocks.0.ln2")).eps;
+  const blockNorm = await model.normWeights("blocks.0.ln2");
+  const eps = blockNorm.eps;
   const windowSize = numberOr(c.sliding_window ?? c.sliding_window_size, null);
   const layerTypes = Array.isArray(c.layer_types) ? c.layer_types as string[] : null;
   const pattern = layerTypes !== null
@@ -132,15 +140,19 @@ export async function melatoninBlockSpec(
     nKvHeads: width(kRot.shape) / headDim,
     headDim,
     sandwich: norms.has("blocks.0.attn.post_norm") && norms.has("blocks.0.mlp.post_norm"),
+    centred: blockNorm.kind === "layer_norm",
+    // melatonin taps no `resid_mid` where both sublayers read the block's input.
+    parallel: !sites.has("blocks.0.resid_mid"),
+    gated: sites.has("blocks.0.mlp.gate"),
     normOffset: gemma ? 1 : 0,
-    activation: gemma ? "gelu_tanh" : "silu",
+    activation: gemma ? "gelu_tanh" : family === "qwen3" ? "silu" : geluKind(family, c),
     embedScale: gemma ? Math.sqrt(d) : 1,
     rmsEps: eps,
     qkNorm: norms.has("blocks.0.attn.q_norm"),
     attnScaling: gemma ? numberOr(c.query_pre_attn_scalar, headDim)! ** -0.5 : headDim ** -0.5,
     attnLogitSoftcap: numberOr(c.attn_logit_softcapping, null),
     finalLogitSoftcap: numberOr(c.final_logit_softcapping, null),
-    ropeTheta: numberOr(c.rope_theta ?? c.position_embedding_base, 10000)!,
+    ropeTheta: numberOr(c.rope_theta ?? c.position_embedding_base ?? c.rotary_emb_base, 10000)!,
     ropeLocalTheta: gemma ? numberOr(c.rope_local_base_freq, null) : null,
     ropeGlobalScale: 1 / numberOr((c.rope_scaling as { factor?: unknown } | null)?.factor, 1)!,
     ropeInGraph: gemma,
@@ -156,11 +168,25 @@ export async function melatoninBlockSpec(
 /** Native `model_spec`'s refusal of each family without unit sites (the runtime lock's text on
  *  main). */
 const UNIT_REFUSALS: Readonly<Record<string, string>> = {
-  gpt2: "no rotary embedding beside the block list ('rotary_emb'); a dense block here is RoPE attention",
-  gpt_neox: "layer 0: block has no softmax self-attention ('self_attn'; found attention, input_layernorm, mlp, post_attention_dropout, post_attention_layernorm, post_mlp_dropout)",
   qwen3_5: "layer 0: linear-attention layer ('linear_attn') in a hybrid stack; only softmax self-attention blocks are described",
   qwen3_5_text: "layer 0: linear-attention layer ('linear_attn') in a hybrid stack; only softmax self-attention blocks are described",
 };
+
+/** Native `model_spec`'s refusal of the unit families its dense RoPE `BlockSpec` does not
+ *  describe: a head's OV and input reads, which model a whole attention block, still raise it
+ *  there (422); every other unit read runs on the layers' anatomy. */
+const HEAD_READ_REFUSALS: Readonly<Record<string, string>> = {
+  gpt2: "no rotary embedding beside the block list ('rotary_emb'); a dense block here is RoPE attention",
+  gpt_neox: "layer 0: block has no softmax self-attention ('self_attn'; found attention, input_layernorm, mlp, post_attention_dropout, post_attention_layernorm, post_mlp_dropout)",
+};
+
+/** An ungated MLP's activation as melatonin runs it: GPT-2 `gelu_new` (tanh) unless `gelu`;
+ *  GPT-NeoX `gelu` (erf) unless a tanh variant. */
+function geluKind(family: string, c: Record<string, unknown>): BlockSpec["activation"] {
+  const tanh = ["gelu_new", "gelu_pytorch_tanh", "gelu_fast"];
+  if (family === "gpt2") return c.activation_function === "gelu" ? "gelu" : "gelu_tanh";
+  return tanh.includes(String(c.hidden_act ?? "gelu")) ? "gelu_tanh" : "gelu";
+}
 
 /** An HF config, or an MLC chat config's `model_config` (and its `text_config` and `kwargs`),
  *  as one flat record. */
@@ -241,7 +267,12 @@ interface StoredLens {
 interface StoredStatistics {
   readonly meanE: Float32Array;
   readonly sigmaE: Float32Array;
+  /** `Σ_E` on the GPU too, for the footprints' `uᵀ Σ_E u` (freed on release). */
+  readonly sigma: MelatoninLensMatrix;
   readonly keep: Uint8Array;
+  /** The ids the mask drops (the footprint's `−∞`), and how many it keeps. */
+  readonly dropped: Uint32Array;
+  readonly kept: number;
 }
 
 interface StoredPatterns {
@@ -293,6 +324,8 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
   };
   const siteNames = new Set(model.sites().map((site) => site.name));
   const normNames = new Set(model.normSites());
+  /** Native still refuses a head's OV and input reads on these families (`model_spec`). */
+  const headReadRefusal = HEAD_READ_REFUSALS[model.info.model_type] ?? null;
 
   // ---- residents (lens matrices on the GPU; the rest host-held, each a few d×d at most)
   const residents = new Map<string, { handle: BlockSitesResident; data: unknown }>();
@@ -312,12 +345,12 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
   const lens = (handle: BlockSitesLensLayer) => stored<StoredLens>(handle, "lens_layer");
 
   // ---- weights
-  const gains = new Map<string, Promise<{ weight: Float32Array; eps: number } | null>>();
+  const gains = new Map<string, Promise<NormGain | null>>();
   const gain = (site: string) => {
     let entry = gains.get(site);
     if (!entry) {
       entry = normNames.has(site)
-        ? model.normWeights(site).then((norm) => ({ weight: norm.weight, eps: norm.eps }))
+        ? model.normWeights(site).then((norm) => ({ weight: norm.weight, bias: norm.bias, eps: norm.eps, centred: norm.kind === "layer_norm" }))
         : Promise.resolve(null);
       gains.set(site, entry);
     }
@@ -373,10 +406,9 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
     }
   };
   const gramCache = new Map<number, Promise<Float32Array>>();
-  /** LayerNorm models centre each head's write over `d` (drowse-core's gram kernel `centred`). */
-  let centred: Promise<boolean> | null = null;
   /** Every head's write gram at `layer`, `[H, hd, hd]`: drowse-core's gram kernel over `W_O`'s
-   *  rows `[H·hd, d]`, `γ_ao` applied on a sandwich block. */
+   *  rows `[H·hd, d]`, `γ_ao` applied on a sandwich block, each write centred over `d` under
+   *  LayerNorms. */
   const layerGrams = (layer: number): Promise<Float32Array> => {
     let entry = gramCache.get(layer);
     if (!entry) {
@@ -385,12 +417,9 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
         checkLayer(layer);
         const hd = s.headDim;
         const size = s.nHeads * hd * hd;
-        centred ??= normNames.has("blocks.0.ln1")
-          ? model.normWeights("blocks.0.ln1").then((norm) => norm.kind === "layer_norm")
-          : Promise.resolve(false);
         const o = (await model.headWeights(layer, allIds(s.nHeads))).o;
         const gamma = s.sandwich ? (await attnOutGain(layer))?.weight ?? null : null;
-        const kernel = options.core.packHeadGram(s.nHeads, hd, d, { gamma, centred: await centred });
+        const kernel = options.core.packHeadGram(s.nHeads, hd, d, { gamma, centred: s.centred });
         try {
           const [x, y, z] = kernel.workgroups;
           const result = await options.context.runCustomWgsl(kernel.source, o, {
@@ -441,10 +470,9 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
     }
     return out;
   }
-  /** `W_U · x` of every token for each row of `rows [n, d]`, the rows taken as the final norm's
-   *  output (`normed`) or as residuals it normalizes first → `[n, V]`. */
-  async function vocabLogits(rows: Float32Array, n: number, normed: boolean): Promise<Float32Array> {
-    const x = normed ? rows : await finalNormRows(rows, n);
+  /** `W_U · N_f(x)` of every token for each residual row of `rows [n, d]` → `[n, V]`. */
+  async function vocabLogits(rows: Float32Array, n: number): Promise<Float32Array> {
+    const x = await finalNormRows(rows, n);
     const out = new Float32Array(n * V);
     for (let first = 0; first < n; first += VOCAB_FORWARD_ROWS) {
       const count = Math.min(VOCAB_FORWARD_ROWS, n - first);
@@ -465,13 +493,15 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
     }
     return out;
   }
-  /** `N_f(rows)`: the final RMSNorm with its effective gain. */
+  /** `N_f(rows)`: the final norm with its effective gain (a LayerNorm centres first and adds
+   *  its bias). */
   async function finalNormRows(rows: Float32Array, n: number): Promise<Float32Array> {
-    const { weight, eps } = await finalGain();
+    const { weight, bias, eps, centred } = await finalGain();
     const out = new Float32Array(n * d);
     for (let r = 0; r < n; r += 1) {
-      const scale = rmsScale(rows, r * d, d, eps);
-      for (let i = 0; i < d; i += 1) out[r * d + i] = rows[r * d + i] * scale * weight[i];
+      const mean = centred ? rowMean(rows, r * d, d) : 0;
+      const scale = normScale(rows, r * d, d, eps, centred);
+      for (let i = 0; i < d; i += 1) out[r * d + i] = (rows[r * d + i] - mean) * scale * weight[i] + (bias === null ? 0 : bias[i]);
     }
     return out;
   }
@@ -541,8 +571,9 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
     if (p !== null) {
       actions.push({ op: "read", site: site(0, "resid_pre"), tag: "anatomy.in", positions: at(p) });
       for (let layer = 0; layer < L; layer += 1) {
+        // A parallel block taps no `mid`: it is the block's input plus the attention write.
+        if (!s.parallel) actions.push({ op: "read", site: site(layer, "resid_mid"), tag: `anatomy.${layer}.mid`, positions: at(p) });
         actions.push(
-          { op: "read", site: site(layer, "resid_mid"), tag: `anatomy.${layer}.mid`, positions: at(p) },
           { op: "read", site: site(layer, "resid_post"), tag: `anatomy.${layer}.out_pre`, positions: at(p), before_writes: true },
           { op: "read", site: site(layer, "resid_post"), tag: `anatomy.${layer}.out`, positions: at(p) },
           { op: "read", site: site(layer, "mlp.act"), tag: `anatomy.${layer}.act`, positions: at(p) },
@@ -646,13 +677,17 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
         put(0, layout.blockIn, "anatomy.in", d);
         for (let layer = 0; layer < L; layer += 1) {
           if (layer > 0) anatomy.set(take(reads, `anatomy.${layer - 1}.out`, d)!, layer * layout.stride + layout.blockIn);
-          put(layer, layout.mid, `anatomy.${layer}.mid`, d);
+          if (!s.parallel) put(layer, layout.mid, `anatomy.${layer}.mid`, d);
           put(layer, layout.outPre, `anatomy.${layer}.out_pre`, d);
           put(layer, layout.out, `anatomy.${layer}.out`, d);
           put(layer, layout.act, `anatomy.${layer}.act`, s.dFF);
           put(layer, layout.mlpO, `anatomy.${layer}.mlp_o`, d);
           put(layer, layout.z, `anatomy.${layer}.z`, H * hd);
           put(layer, layout.attnO, `anatomy.${layer}.attn_o`, d);
+          if (s.parallel) {
+            const base = layer * layout.stride;
+            for (let i = 0; i < d; i += 1) anatomy[base + layout.mid + i] = anatomy[base + layout.blockIn + i] + anatomy[base + layout.attnO + i];
+          }
         }
         for (const layer of patternLayers) {
           const q = take(reads, `pattern.${layer}.q`, H * hd);
@@ -778,13 +813,29 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       requireTensorShape(value.sigmaE, "f32", [d, d], "Σ_E");
       requireTensorShape(value.mask, "u32", [Math.ceil(V / 32)], "token mask");
       const keep = Uint8Array.from({ length: V }, (_, v) => (value.mask.data[v >>> 5] >>> (v & 31)) & 1);
-      return resident("embedding_statistics", [d + d * d], { meanE: Float32Array.from(value.meanE.data), sigmaE: Float32Array.from(value.sigmaE.data), keep } satisfies StoredStatistics);
+      const dropped: number[] = [];
+      keep.forEach((bit, v) => { if (bit === 0) dropped.push(v); });
+      let sigma: MelatoninLensMatrix;
+      try {
+        sigma = model.createLensMatrix(value.sigmaE.data);
+      } catch (error) {
+        throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+      }
+      return resident("embedding_statistics", [d + d * d], {
+        meanE: Float32Array.from(value.meanE.data),
+        sigmaE: Float32Array.from(value.sigmaE.data),
+        sigma,
+        keep,
+        dropped: Uint32Array.from(dropped),
+        kept: V - dropped.length,
+      } satisfies StoredStatistics);
     },
     async release(handle) {
       if (handle.kind === "head_grams") return;
       const entry = residents.get(handle.id);
       residents.delete(handle.id);
       if (entry?.handle.kind === "lens_layer") (entry.data as StoredLens).matrix.free();
+      if (entry?.handle.kind === "embedding_statistics") (entry.data as StoredStatistics).sigma.free();
     },
 
     openReplay,
@@ -835,24 +886,24 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
           const weights = await model.neuronWeights(unit.layer, Uint32Array.of(unit.index));
           if (kind === "neuron_write") {
             const g = s.sandwich ? (await mlpOutGain(unit.layer))?.weight ?? null : null;
-            for (let i = 0; i < d; i += 1) out[base + i] = weights.down[i] * (g === null ? 1 : g[i]);
+            const mean = s.centred ? rowMean(weights.down, 0, d) : 0;
+            for (let i = 0; i < d; i += 1) out[base + i] = (weights.down[i] - mean) * (g === null ? 1 : g[i]);
           } else {
             const g = (await mlpInGain(unit.layer))!.weight;
-            [weights.gate!, weights.up].forEach((row, part) => {
-              let norm = 0;
-              for (let i = 0; i < d; i += 1) norm += (g[i] * row[i]) ** 2;
-              norm = Math.max(Math.sqrt(norm), 1e-12);
-              for (let i = 0; i < d; i += 1) out[base + part * d + i] = (g[i] * row[i]) / norm;
-            });
+            // `(â, b̂)`; an ungated MLP reads one row, its `b̂` zero.
+            const rows = s.gated ? [weights.gate!, weights.up] : [weights.up];
+            rows.forEach((row, part) => out.set(readRow(row, 0, g, s.centred), base + part * d));
           }
           continue;
         }
         if (!(Number.isSafeInteger(unit.index) && unit.index >= 0 && unit.index < s.nHeads)) throw new RangeError(`head ${unit.index} is outside the layer`);
+        if (kind === "head_read" && headReadRefusal !== null) throw new UnsupportedBlockError(headReadRefusal);
         const weights = await model.headWeights(unit.layer, Uint32Array.of(unit.index));
         if (kind === "head_write") {
           const g = s.sandwich ? (await attnOutGain(unit.layer))?.weight ?? null : null;
-          for (let i = 0; i < d; i += 1) {
-            for (let j = 0; j < hd; j += 1) out[base + i * hd + j] = (g === null ? 1 : g[i]) * weights.o[j * d + i];
+          for (let j = 0; j < hd; j += 1) {
+            const mean = s.centred ? rowMean(weights.o, j * d, d) : 0;
+            for (let i = 0; i < d; i += 1) out[base + i * hd + j] = (g === null ? 1 : g[i]) * (weights.o[j * d + i] - mean);
           }
         } else {
           const g = (await attnInGain(unit.layer))!.weight;
@@ -885,9 +936,12 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       for (let l = 0; l < c; l += 1) {
         checkLayer(layers[l]);
         const g = s.sandwich ? (await mlpOutGain(layers[l]))?.weight ?? null : null;
-        // vectors [m, d]: γ_mo ⊙ x_r as row r.
+        // vectors [m, d]: γ_mo ⊙ x_r as row r, centred under LayerNorms (`x · centred(w)`).
         const vectors = new Float32Array(m * d);
-        for (let r = 0; r < m; r += 1) for (let i = 0; i < d; i += 1) vectors[r * d + i] = x.data[(l * m + r) * d + i] * (g === null ? 1 : g[i]);
+        for (let r = 0; r < m; r += 1) {
+          for (let i = 0; i < d; i += 1) vectors[r * d + i] = x.data[(l * m + r) * d + i] * (g === null ? 1 : g[i]);
+          if (s.centred) centre(vectors, r * d, d);
+        }
         out.set(await writeDots(layers[l], vectors), l * m * F);
       }
       return f32Tensor(out, [c, m, F]);
@@ -905,14 +959,10 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
         for (let r = 0; r < m; r += 1) for (let i = 0; i < d; i += 1) factor[i * m + r] = x.data[(l * m + r) * d + i];
         for await (const { first, weights } of neuronChunks(layers[l])) {
           const count = weights.up.length / d;
-          for (const [part, rows] of [weights.gate!, weights.up].entries()) {
+          // An ungated MLP's second read row is zero, and so are its scores.
+          for (const [part, rows] of (s.gated ? [weights.gate!, weights.up] : [weights.up]).entries()) {
             const unit = new Float32Array(count * d);
-            for (let n = 0; n < count; n += 1) {
-              let norm = 0;
-              for (let i = 0; i < d; i += 1) norm += (g[i] * rows[n * d + i]) ** 2;
-              norm = Math.max(Math.sqrt(norm), 1e-12);
-              for (let i = 0; i < d; i += 1) unit[n * d + i] = (g[i] * rows[n * d + i]) / norm;
-            }
+            for (let n = 0; n < count; n += 1) unit.set(readRow(rows, n * d, g, s.centred), n * d);
             const scores = await product(unit, count, d, factor, m);
             for (let n = 0; n < count; n += 1) for (let r = 0; r < m; r += 1) out[((l * 2 + part) * m + r) * F + first + n] = scores[n * m + r];
           }
@@ -928,8 +978,8 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       for (let l = 0; l < c; l += 1) {
         checkLayer(layers[l]);
         const gm = s.sandwich ? (await mlpOutGain(layers[l]))?.weight ?? null : null;
-        const r = s.sandwich ? rmsScale(mlpO.data, l * d, d, s.rmsEps) : 1;
-        const factor = Float32Array.from({ length: d }, (_, i) => g.data[l * d + i] * (gm === null ? 1 : gm[i]));
+        const r = s.sandwich ? normScale(mlpO.data, l * d, d, s.rmsEps, s.centred) : 1;
+        const factor = writeCotangent(g.data, l * d, d, gm, s.centred);
         const dots = await writeDots(layers[l], factor);
         for (let n = 0; n < F; n += 1) out[l * F + n] = act.data[l * F + n] * dots[n] * r;
       }
@@ -944,9 +994,9 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       for (let l = 0; l < c; l += 1) {
         checkLayer(layers[l]);
         const ga = s.sandwich ? (await attnOutGain(layers[l]))?.weight ?? null : null;
-        const r = s.sandwich ? rmsScale(attnO.data, l * d, d, s.rmsEps) : 1;
+        const r = s.sandwich ? normScale(attnO.data, l * d, d, s.rmsEps, s.centred) : 1;
         // ((g ⊙ γ_ao)ᵀ W_O)[h·hd + j] for every head's columns.
-        const factor = Float32Array.from({ length: d }, (_, i) => g.data[l * d + i] * (ga === null ? 1 : ga[i]));
+        const factor = writeCotangent(g.data, l * d, d, ga, s.centred);
         const dots = await headDots(layers[l], factor);
         for (let h = 0; h < H; h += 1) {
           let total = 0;
@@ -965,7 +1015,7 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       for (let l = 0; l < c; l += 1) {
         checkLayer(layers[l]);
         const G = await layerGrams(layers[l]);
-        const r = s.sandwich ? rmsScale(attnO.data, l * d, d, s.rmsEps) : 1;
+        const r = s.sandwich ? normScale(attnO.data, l * d, d, s.rmsEps, s.centred) : 1;
         for (let h = 0; h < H; h += 1) {
           let q = 0;
           for (let a = 0; a < hd; a += 1) {
@@ -1013,7 +1063,7 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
     async vocabTokenLogits(rows, ids) {
       const n = rows.shape[0];
       const j = ids.shape[1];
-      const all = await vocabLogits(rows.data, n, false);
+      const all = await vocabLogits(rows.data, n);
       const out = new Float32Array(n * j);
       const lse = new Float32Array(n);
       for (let r = 0; r < n; r += 1) {
@@ -1025,7 +1075,7 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
     async vocabLogitMoments(rows, statsHandle) {
       const n = rows.shape[0];
       const keep = statsHandle ? statistics(statsHandle).keep : null;
-      const all = await vocabLogits(rows.data, n, false);
+      const all = await vocabLogits(rows.data, n);
       const out = new Float32Array(2 * n);
       for (let r = 0; r < n; r += 1) {
         let count = 0;
@@ -1052,34 +1102,47 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       checkK(k);
       const stats = statistics(handle);
       const n = u.shape[0];
-      const kept = stats.keep.reduce((a, b) => a + b, 0);
-      const width = Math.min(k, kept);
-      // `u · E[v]` for every token: `W_U = E` (tied), so lm_head over `u` as the normed row.
-      const raw = await vocabLogits(u.data, n, true);
-      const s = embedScale();
+      requireTensorShape(u, "f32", [n, d], "footprint rows");
+      const width = Math.min(k, stats.kept);
+      if (n === 0 || width === 0) return { ids: i32Tensor(new Int32Array(0), [n, 0]), z: f32Tensor(new Float32Array(0), [n, 0]) };
+      // `z(v) = (s_E·(u · E[v]) − u · mean_E) / sqrt(uᵀ Σ_E u)` over the input embedding, the
+      // dropped ids at `−∞`, ranked on the GPU: only the top `width` per row come back. `Σ_E u`
+      // runs on the GPU too (`Σ_E` is symmetric), leaving the host `n·d` products.
+      let read;
+      try {
+        const sigmaU = await model.lensTransport(u.data, [stats.sigma], { transpose: false });
+        const varU = new Float32Array(n);
+        for (let r = 0; r < n; r += 1) {
+          let total = 0;
+          for (let i = 0; i < d; i += 1) total += u.data[r * d + i] * sigmaU[r * d + i];
+          varU[r] = total;
+        }
+        read = await model.sLensFootprint(u.data, stats.meanE, { nRows: n, varU, maskIds: stats.dropped, topK: width });
+      } catch (error) {
+        throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+      }
       const ids = new Int32Array(n * width);
       const z = new Float32Array(n * width);
       for (let r = 0; r < n; r += 1) {
-        const scale = Math.sqrt(Math.max(variance(stats, u.data, r * d), SCALE_EPS));
-        let offset = 0;
-        for (let i = 0; i < d; i += 1) offset += u.data[r * d + i] * stats.meanE[i];
-        const all = new Float64Array(V);
-        for (let v = 0; v < V; v += 1) all[v] = stats.keep[v] ? (raw[r * V + v] * s - offset) / scale : -Infinity;
-        topIndices(all, width).forEach((v, j) => {
+        for (let j = 0; j < width; j += 1) {
+          const v = read.topIds[r * read.topK + j];
+          if (!(v < V && stats.keep[v])) throw new Error(`the footprint ranked token ${v}, which the mask drops or the vocabulary lacks`);
           ids[r * width + j] = v;
-          z[r * width + j] = all[v];
-        });
+          z[r * width + j] = read.topScores[r * read.topK + j];
+        }
       }
       return { ids: i32Tensor(ids, [n, width]), z: f32Tensor(z, [n, width]) };
     },
     async unembedCotangent(hFinal, ids) {
       const n = ids.length;
-      const { weight, eps } = await finalGain();
+      const { weight, eps, centred } = await finalGain();
       const rows = await model.unembedRows(Uint32Array.from(ids));
       const out = new Float32Array(n * d);
+      // `u = r · γ ⊙ W_U[v]`, centred under a LayerNorm final norm (native `unembed_cotangent`).
       for (let r = 0; r < n; r += 1) {
-        const scale = rmsScale(hFinal.data, r * d, d, eps);
+        const scale = normScale(hFinal.data, r * d, d, eps, centred);
         for (let i = 0; i < d; i += 1) out[r * d + i] = scale * weight[i] * rows[r * d + i];
+        if (centred) centre(out, r * d, d);
       }
       return f32Tensor(out, [n, d]);
     },
@@ -1201,11 +1264,53 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
   return backend;
 }
 
-/** `1 / sqrt(mean(x²) + ε)` of the row at `offset`. */
-function rmsScale(x: ArrayLike<number>, offset: number, width: number, eps: number): number {
+/** A norm's effective gain, bias and ε, and whether it centres (a LayerNorm). */
+interface NormGain {
+  readonly weight: Float32Array;
+  readonly bias: Float32Array | null;
+  readonly eps: number;
+  readonly centred: boolean;
+}
+
+function rowMean(x: ArrayLike<number>, offset: number, width: number): number {
   let sum = 0;
-  for (let i = 0; i < width; i += 1) sum += x[offset + i] ** 2;
+  for (let i = 0; i < width; i += 1) sum += x[offset + i];
+  return sum / width;
+}
+
+/** Subtract the row's mean in place. */
+function centre(x: Float32Array, offset: number, width: number): void {
+  const mean = rowMean(x, offset, width);
+  for (let i = 0; i < width; i += 1) x[offset + i] -= mean;
+}
+
+/** A norm's per-row scale `rsqrt(mean(x²) + ε)`, over `x − mean(x)` for a LayerNorm (native
+ *  `Norm.rscale`). */
+function normScale(x: ArrayLike<number>, offset: number, width: number, eps: number, centred: boolean): number {
+  const mean = centred ? rowMean(x, offset, width) : 0;
+  let sum = 0;
+  for (let i = 0; i < width; i += 1) sum += (x[offset + i] - mean) ** 2;
   return 1 / Math.sqrt(sum / width + eps);
+}
+
+/** A cotangent as it reads a write through an output norm's gain, centred under LayerNorms
+ *  (native `_write_cotangent`). */
+function writeCotangent(g: ArrayLike<number>, offset: number, width: number, gain: Float32Array | null, centred: boolean): Float32Array {
+  const row = Float32Array.from({ length: width }, (_, i) => g[offset + i] * (gain === null ? 1 : gain[i]));
+  if (centred) centre(row, 0, width);
+  return row;
+}
+
+/** A read row at a norm's input: times its gain, centred under LayerNorms, unit length (native
+ *  `_as_read` then `_unit`). */
+function readRow(rows: ArrayLike<number>, offset: number, gain: Float32Array, centred: boolean): Float32Array {
+  const row = Float32Array.from({ length: gain.length }, (_, i) => gain[i] * rows[offset + i]);
+  if (centred) centre(row, 0, row.length);
+  let norm = 0;
+  for (let i = 0; i < row.length; i += 1) norm += row[i] ** 2;
+  norm = Math.max(Math.sqrt(norm), 1e-12);
+  for (let i = 0; i < row.length; i += 1) row[i] /= norm;
+  return row;
 }
 
 /** Top `k` of `values` by value desc, index asc, skipping `−∞`. */

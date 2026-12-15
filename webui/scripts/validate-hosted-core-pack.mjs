@@ -8,7 +8,7 @@ import { createServer } from "vite";
 import { readRuntimeLock } from "./runtime-lock-document.mjs";
 import { collectPackArtifacts } from "./assemble-hosted-pack.mjs";
 import { readCoreManifoldSource } from "./hosted-core-manifold-source.mjs";
-import { nativeFitModel } from "./hosted-native-models.mjs";
+import { nativeNeutralModel } from "./hosted-native-models.mjs";
 import { fitNativeNeutralWhitener } from "./neutral-whitener-node.mjs";
 import { lockPackBinding } from "./hosted-pack-binding.mjs";
 
@@ -168,8 +168,9 @@ try {
     assert.deepEqual([...identities].sort(), [...roster].sort(), `context ${context} does not carry the core roster`);
   }
   // The neutral statistics (`build_hosted_packs.py` core/): unit statistics and the out and mid
-  // means of the neutral pass. A model drowse fits natively must carry them (units read them),
-  // with its whitener fitted from the same pass's rows in every context; a refused model has none.
+  // means of the neutral pass. A model whose neutral pass drowse runs natively must carry them
+  // (units read them), with its whitener fitted from the same pass's rows in every context; a
+  // refused model has none.
   let neutralStatistics = null;
   let recordBytes = null;
   try {
@@ -177,9 +178,9 @@ try {
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
   }
-  assert.equal(recordBytes !== null, nativeFitModel(lock),
-    nativeFitModel(lock)
-      ? `${modelId} is fitted natively: its core pack must carry neutral-statistics.json`
+  assert.equal(recordBytes !== null, nativeNeutralModel(lock),
+    nativeNeutralModel(lock)
+      ? `${modelId} has a native neutral pass: its core pack must carry neutral-statistics.json`
       : `${modelId} has no native neutral pass: its core pack carries no neutral statistics`);
   if (recordBytes !== null) {
     const record = JSON.parse(recordBytes.toString("utf8"));

@@ -69,7 +69,7 @@ export const htmlGuides = [
       },
       {
         heading: "Steer words, features, neurons and heads",
-        paragraphs: ["A lens word steers toward the model saying a token (its R-lens direction, jlens/) or toward having read it (its S-lens footprint, slens/). A compatible sparse autoencoder exposes learned feature directions to steer along. These controls share the workbench with concept steering, but their strengths and readout units differ. A feature description is an interpretation of that feature, not a guarantee about the resulting text.", "On Gemma 3 and Qwen3 models you can also steer a single unit: push a neuron along what it writes, or silence a neuron or an attention head by replacing its activity with its mean. GPT-2, Pythia and Qwen 3.5 2B Base don't support unit steering."],
+        paragraphs: ["A lens word steers toward the model saying a token (its R-lens direction, jlens/) or toward having read it (its S-lens footprint, slens/). A compatible sparse autoencoder exposes learned feature directions to steer along. These controls share the workbench with concept steering, but their strengths and readout units differ. A feature description is an interpretation of that feature, not a guarantee about the resulting text.", "On Gemma 3, Qwen3, GPT-2 and Pythia models you can also steer a single unit: push a neuron along what it writes, or silence a neuron or an attention head by replacing its activity with its mean. Qwen 3.5 2B Base doesn't support unit steering."],
         links: [{ label: "Understand the instruments", href: "/learn/interpretability" }, { label: "Neurons and heads", href: source("README.md#neurons-and-heads") }],
       },
       {
@@ -103,7 +103,7 @@ export const htmlGuides = [
       },
       {
         heading: "Neurons and heads",
-        paragraphs: ["On Gemma 3 and Qwen3 models, every MLP neuron and attention head is something you can read, probe and steer. A token's anatomy lists the units that pushed it; a neuron is one push or silence away, a head one silence. The Units room shows the strongest units at a token or over the reply, a whole layer at once, and a chosen unit's activity, what it writes through the lenses, and what it reads. GPT-2, Pythia and Qwen 3.5 2B Base are built differently and don't offer units.", "A unit's reading comes from its weights and its activity on your text. A label is a summary of that evidence, not proof of what the unit does in every context."],
+        paragraphs: ["On Gemma 3 and Qwen3 models, every MLP neuron and attention head is something you can read, probe and steer. A token's anatomy lists the units that pushed it; a neuron is one push or silence away, a head one silence. The Units room shows the strongest units at a token or over the reply, a whole layer at once, and a chosen unit's activity, what it writes through the lenses, and what it reads. On GPT-2 and Pythia you can probe and steer units and follow each unit's activity, but they ship no lens packs, so a token's anatomy doesn't list the units that pushed it and a unit's writes and reads aren't available. Qwen 3.5 2B Base is built differently and doesn't offer units.", "A unit's reading comes from its weights and its activity on your text. A label is a summary of that evidence, not proof of what the unit does in every context."],
         links: [{ label: "Neurons and heads", href: source("README.md#neurons-and-heads") }, { label: "Neuron Lens", href: "https://neuron-lens.com" }],
       },
       {
