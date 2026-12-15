@@ -159,10 +159,14 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
   };
 
   const base = session.is_base_model === true;
+  // Every case starts its own conversation under the tree's root: a submit continues the active
+  // node otherwise, and case k's prompt would carry the k earlier exchanges.
+  const rootId = (await ask("tree", "get") as { root_id: string }).root_id;
   const submit = async (steering: string | null) => {
     const events: WSServerMessage[] = [];
     const body: WSSubmitRequest = {
       type: "submit",
+      parent_node_id: rootId,
       text: settings.prompt,
       authored_role: "user",
       generated_role: "assistant",
