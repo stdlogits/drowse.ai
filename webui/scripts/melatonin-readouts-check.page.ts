@@ -344,7 +344,7 @@ export async function readouts(base: string, options: { prefillChunk: number; co
         jlens: reference.lens === null ? null : { source: "parity-r", layers: fitted },
         sae: sae === null ? null : { source: "parity-sae", layer: sae.layer },
       }),
-      instrumentRegistry: () => ({ saeFeature: (value: string) => feature(Number(value)), saeFeatureMetadata: () => ({}) }),
+      instrumentRegistry: () => ({ lensSource: () => null, saeFeature: (value: string) => feature(Number(value)), saeFeatureMetadata: () => ({}) }),
     } as unknown as InstrumentFamilyContext["compiler"];
     const instruments = { lensLiveEnabled: () => true, lensLiveLayers: () => null, saeLiveEnabled: () => true } as unknown as InstrumentFamilyContext["instruments"];
     const measurements = await generationMeasurements(
