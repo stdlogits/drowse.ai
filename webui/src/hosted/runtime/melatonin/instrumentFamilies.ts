@@ -1,7 +1,7 @@
 // Which instruments one generation on melatonin measures, from the session's state when it
 // starts: the attached probes, each family's live switch and the installed packs. Each family's
-// reads live beside this file (`geometryReads.ts`, `rlensReads.ts`, `saeReads.ts`,
-// `unitReads.ts`, …);
+// reads live beside this file (`geometryReads.ts`, `rlensReads.ts`, `slensReads.ts`,
+// `saeReads.ts`, `unitReads.ts`, …);
 // `instrumentReads.ts` drives them.
 
 import type { MelatoninModel } from "@stdlogits/melatonin";
@@ -13,6 +13,7 @@ import type { MelatoninGenerationPlan } from "./melatoninGeneration";
 import type { ResidentReadouts } from "./residentReadouts";
 import { jlensGate, rlensFamily } from "./rlensReads";
 import { saeFamily, saeGate } from "./saeReads";
+import { compilerSlensReader, slensGatePort, slensProbes, slensReads } from "./slensReads";
 import { melatoninSites, type ResidualGatePort, type SteeringModelPort, type UnitGatePort } from "./steering";
 import { rawUnitGateSpecs, unitReads } from "./unitReads";
 import type { UnitRef } from "../units/unitReader";
@@ -52,6 +53,14 @@ const geometryFamily: InstrumentFamilyFactory = ({ compiler, plan }) =>
     nLayers: compiler.layerCount(),
   });
 
+/** The `slens/` probes: per token while the lens family is live, else once for the aggregate. */
+const slensFamily: InstrumentFamilyFactory = ({ compiler, instruments, model }) => {
+  const probes = slensProbes(compiler.listProbes());
+  if (probes.size === 0) return null;
+  const reader = compilerSlensReader(compiler, model);
+  return reader === null ? null : slensReads(probes, reader, { live: instruments?.lensLiveEnabled() ?? false });
+};
+
 /** Each loaded model's scale-1 unit gates (a head's gram is read off the device once), by unit. */
 const rawUnitGates = new WeakMap<object, Map<string, Promise<UnitGatePort | undefined>>>();
 
@@ -85,7 +94,9 @@ const unitsFamily: InstrumentFamilyFactory = async ({ compiler, instruments, mod
 };
 
 /** The families every generation consults, in envelope order. */
-export const INSTRUMENT_FAMILIES: readonly InstrumentFamilyFactory[] = [geometryFamily, rlensFamily, saeFamily, unitsFamily];
+export const INSTRUMENT_FAMILIES: readonly InstrumentFamilyFactory[] = [
+  geometryFamily, rlensFamily, slensFamily, saeFamily, unitsFamily,
+];
 
 /** What a probe gate's reading is built from. */
 export interface ProbeGateContext {
@@ -101,9 +112,16 @@ type GatedProbe = Parameters<BrowserProbeGateSource>[0];
 /** A family's gate reading of one attached probe, or null when the family does not read it. */
 export type ProbeGateFactory = (probe: GatedProbe, context: ProbeGateContext) => ResidualGatePort | null;
 
+/** An `slens/` probe's value from the S lens on the host. */
+const slensGate: ProbeGateFactory = (probe, context) => {
+  if (probe.family !== "lens" || probe.namespace !== "slens" || probe.token_id === null) return null;
+  const reader = compilerSlensReader(context.compiler(), context.model);
+  return reader === null ? null : slensGatePort(probe.name, probe.token_id, reader);
+};
+
 /** The families whose attached probes a gate can read (beyond geometry and units, which the
  *  compiler binds itself). */
-export const PROBE_GATES: readonly ProbeGateFactory[] = [jlensGate, saeGate];
+export const PROBE_GATES: readonly ProbeGateFactory[] = [jlensGate, slensGate, saeGate];
 
 /** The compiler's probe gates (`setProbeGates`): the first family that reads the probe. */
 export function probeGateSource(
@@ -135,7 +153,7 @@ export async function generationMeasurements(
   const descriptor = compiler.instrumentDescriptor();
   const bindings: MeasurementBindings = {
     steering: plan.steeringExpression ?? null,
-    lensSources: { R: descriptor.jlens?.source ?? null },
+    lensSources: { R: descriptor.jlens?.source ?? null, S: compiler.instrumentRegistry().lensSource("S") },
     sae: { source: descriptor.sae?.source ?? null, layer: descriptor.sae?.layer ?? null },
   };
   const measurements = new GenerationMeasurements(families, {

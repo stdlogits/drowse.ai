@@ -119,6 +119,7 @@ function scriptedCompiler(core) {
     steeringDelta: (parent, child) => `${parent ?? "none"}->${child ?? "none"}`,
     steeringManifolds: () => [],
     // No attached probes: a generation measures nothing.
+    listProbes: () => [],
     unitProbeTaps: () => new Map(),
     geometryReadPorts: () => new Map(),
     geometryLiveEnabled: () => false,
@@ -334,7 +335,8 @@ try {
   assert.equal(quiet.context.lost.size + quiet.context.oom.size, 0);
 
   // The unit source: dimensions off the neutral statistics, a neuron push's write centred under
-  // LayerNorm and times the MLP output norm's gain, slens/ refused, no statistics refused.
+  // LayerNorm and times the MLP output norm's gain, slens/ refused without the S-lens pack (its
+  // atoms are melatonin-units-slens.test.mjs's), no statistics refused.
   const { melatoninUnitSource } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/unitSource.ts");
   const { parseSteeringExpression } = await server.ssrLoadModule("/src/hosted/runtime/steeringExpression.ts");
   const unitModel = (modelType, sites) => ({

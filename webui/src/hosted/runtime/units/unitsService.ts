@@ -71,6 +71,8 @@ export interface UnitsPackSource {
     meanE: Float32Array;
     sigmaE: Float32Array;
     mask: Uint32Array;
+    /** `s_E`, the factor the model applies to an embedding row on lookup. */
+    embeddingScale?: number;
     source: string;
     detail: string;
     /** Native `LensInstrument._mask_digest()`: the first 16 hex of sha256 over the counts

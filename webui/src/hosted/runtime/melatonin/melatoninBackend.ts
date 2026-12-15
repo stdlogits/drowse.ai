@@ -169,7 +169,16 @@ export class MelatoninBackend implements BrowserModelBackend {
       // it below on a model with unit sites.
       if (instruments !== undefined && runtime.model !== undefined) {
         compiler.setUnitSource(
-          await melatoninUnitSource(runtime.model, instruments.unitsPackSource(request.model.id, request.signal)),
+          await melatoninUnitSource(runtime.model, instruments.unitsPackSource(request.model.id, request.signal), {
+            modelId: request.model.id,
+            resolveToken: sTokenResolver(
+              {
+                tokenizeText: async (text) => runtime.tokenize(text),
+                tokenTexts: async (tokenIds) => tokenIds.map((id) => runtime.decode([id])),
+              },
+              () => runtime.vocabSize,
+            ),
+          }),
         );
         throwIfAborted(request.signal);
       }
