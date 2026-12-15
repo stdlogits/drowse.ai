@@ -259,14 +259,18 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     const mlc = await isMlcRepository(source);
     const config = await source.readText(mlc ? "mlc-chat-config.json" : "config.json");
     if (!mlc) assertAdapterLimits(context, config, options.weightDtype ?? "f16");
+    const tokenizerJson = await source.readText("tokenizer.json");
+    const tokenizerConfig = await optional("tokenizer_config.json");
     const settings = tokenizerSettings(
-      await source.readText("tokenizer.json"),
-      await optional("tokenizer_config.json"),
+      tokenizerJson,
+      tokenizerConfig,
       config,
       mlc ? null : await optional("generation_config.json"),
       await optional("chat_template.jinja"),
     );
-    const tokenizer = Tokenizer.fromJson(await source.readText("tokenizer.json"));
+    // The config's added_tokens_decoder joins tokenizer.json's added tokens, as AutoTokenizer
+    // merges them (Qwen3.5's tokenizer.json lists 22 of its 33).
+    const tokenizer = Tokenizer.fromJson(tokenizerJson, tokenizerConfig ?? undefined);
     const core = await loadDrowseCore();
     options.signal?.throwIfAborted();
     let model: MelatoninModel;

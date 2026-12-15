@@ -38,7 +38,7 @@ try {
     await optional("generation_config.json"),
     await optional("chat_template.jinja"),
   );
-  const tokenizer = Tokenizer.fromJson(tokenizerJson);
+  const tokenizer = Tokenizer.fromJson(tokenizerJson, (await optional("tokenizer_config.json")) ?? undefined);
   const grammar = core.builtinGrammar(goldens.grammar);
   assert.ok(grammar, `drowse-core has no ${goldens.grammar} grammar`);
   const promptTokenizer = {
