@@ -944,7 +944,7 @@ async function authoredFittingCheck(
           plans,
           onPlan(plan) {
             assert.deepEqual(plan.request.node_coords, [[-1], [0], [1]]);
-            assert.deepEqual(plan.request.domain, { type: "custom", embed_dim: 1, bounds: null });
+            assert.deepEqual(plan.request.domain, { type: "custom", embed_dim: 1, bounds: [[-2, 2]] });
             assert.equal(plan.request.max_subspace_dim, 2);
             assert.equal(plan.request.feature_space, useSae ? "sae-local:test" : "raw");
             assert.equal(plan.fitSigma, !useSae);
@@ -987,6 +987,12 @@ async function authoredFittingCheck(
       await readVerifiedDrowseArchiveFile(verified, artifact.sidecarPath),
     ));
     assert.equal(sidecar.fit_mode, "authored");
+    // The manifest spells its domain and coordinates as Python floats, so native reading it back
+    // hashes the nodes_sha256 the sidecar records.
+    const manifest = new TextDecoder().decode(await readVerifiedDrowseArchiveFile(verified, "manifolds/local/authored/manifold.json"));
+    assert.match(manifest, /"bounds":\[\[-2\.0,2\.0\]\]/u);
+    assert.match(manifest, /"coords":\[-1\.0\]/u);
+    assert.deepEqual(JSON.parse(manifest).domain, source.domain);
     assert.equal(sidecar.method, useSae ? "manifold_sae" : "manifold_pca");
     assert.deepEqual(sidecar.domain, source.domain);
     assert.equal(sidecar.feature_space, useSae ? "sae-local:test" : "raw");
@@ -1016,7 +1022,7 @@ function authoredManifold() {
     template_ref: null,
     fit_mode: "authored",
     is_discover: false,
-    domain: { type: "custom", embed_dim: 1, bounds: null },
+    domain: { type: "custom", embed_dim: 1, bounds: [[-2, 2]] },
     domain_label: "custom(1d)",
     intrinsic_dim: 1,
     min_nodes: 3,
