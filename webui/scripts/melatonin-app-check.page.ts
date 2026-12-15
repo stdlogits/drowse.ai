@@ -367,9 +367,10 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
   // attention patterns, unit activity on drowse-core's replay reducers, the unit reads; a unit
   // read needs an S-lens pack, which a catalog may not carry).
   const firstSteered = steered.find((item) => (item as { ok?: boolean }).ok && (item as { nodeId?: string }).nodeId);
-  const anatomyIndex = Math.min(2, Math.max(0, unsteeredIds.length - 1));
-  const anatomy = async (nodeId: string, steeredReplay: boolean) => {
-    const outcome = await attempt("instruments", "tokenAnatomy", [nodeId, anatomyIndex, { k: 4, units: 4, patterns: 2, steered: steeredReplay }]);
+  // The third generated token, or the reply's last when it is shorter (a steered reply can be).
+  const anatomyIndex = (ids: number[]) => Math.min(2, Math.max(0, ids.length - 1));
+  const anatomy = async (nodeId: string, ids: number[], steeredReplay: boolean) => {
+    const outcome = await attempt("instruments", "tokenAnatomy", [nodeId, anatomyIndex(ids), { k: 4, units: 4, patterns: 2, steered: steeredReplay }]);
     if (!outcome.ok) return outcome;
     const record = (outcome.value as { measurements: { anatomy: Record<string, unknown> } }).measurements.anatomy;
     const layers = record.layers as { reads_as: { tokens?: { token: string }[] } | null; neurons: unknown[]; heads: unknown[] }[];
@@ -401,8 +402,9 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
     };
   };
   report.units = {
-    anatomy: await anatomy(lastNode, false),
-    anatomySteered: firstSteered === undefined ? null : await anatomy((firstSteered as { nodeId: string }).nodeId, true),
+    anatomy: await anatomy(lastNode, unsteeredIds, false),
+    anatomySteered: firstSteered === undefined ? null : await anatomy(
+      (firstSteered as { nodeId: string }).nodeId, (firstSteered as { ids?: number[] }).ids ?? [], true),
     top: await attempt("instruments", "unitTop", ["sea", { k: 4 }]),
     read: await attempt("instruments", "unitRead", ["neuron/L0n0", { k: 4 }]),
     activity: await activity(lastNode),
