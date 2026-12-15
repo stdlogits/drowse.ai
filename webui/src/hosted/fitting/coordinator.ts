@@ -169,7 +169,8 @@ export class BrowserFittingCoordinator {
       }, {
         signal,
         transferOwnership: [
-          offsets,
+          // The offsets travel only with a σ-field fit: a transfer outside the job is refused.
+          ...(plan.fitSigma ? [offsets] : []),
           ...layers.flatMap((entry) => [entry.centroids, ...whitenerTransferViews(entry.whitener)]),
         ],
         onProgress: (workerStage) => options.onProgress?.({
