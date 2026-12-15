@@ -63,11 +63,12 @@ try {
     assert.deepEqual(calls[0].options, { traces: true, subspace: false, nLayers: 4 });
     assert.deepEqual(first.token.geometry.flat.coords, [1]);
     assert.deepEqual(third.token.geometry.curve.coords_per_layer, { 1: [3.0999999046325684] });
-    assert.equal(third.token.geometry.flat.subspace_coords_per_layer, undefined);
+    // Native serializes the inspector's trail on every reading, empty unless it was asked for.
+    assert.deepEqual(third.token.geometry.flat.subspace_coords_per_layer, {});
     // Native `ProbeReading.to_dict`'s fields, layer keys as strings in ascending order.
     assert.deepEqual(Object.keys(first.token.geometry.flat), [
       "fraction", "nearest", "coords", "residual", "fraction_per_layer", "coords_per_layer",
-      "residual_per_layer", "assignment", "membership", "depth_com", "depth_spread",
+      "residual_per_layer", "assignment", "membership", "depth_com", "depth_spread", "subspace_coords_per_layer",
     ]);
     assert.deepEqual(Object.keys(first.token.geometry.flat.coords_per_layer), ["0", "2"]);
 

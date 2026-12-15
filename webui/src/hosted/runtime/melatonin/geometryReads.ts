@@ -115,9 +115,10 @@ export function probeReadingJson(reading: GeometryReading, subspace: boolean): P
     membership: reading.membership,
     depth_com: [...reading.depth_com],
     depth_spread: [...reading.depth_spread],
-    ...(subspace && reading.subspace_coords_per_layer !== undefined
-      ? { subspace_coords_per_layer: layerKeyed(reading.subspace_coords_per_layer, (coords) => [...coords]) }
-      : {}),
+    // Native serializes the inspector's trail always, empty unless it was asked for.
+    subspace_coords_per_layer: subspace && reading.subspace_coords_per_layer !== undefined
+      ? layerKeyed(reading.subspace_coords_per_layer, (coords) => [...coords])
+      : {},
   };
 }
 
