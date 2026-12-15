@@ -4,8 +4,10 @@
 // drowse-core's wasm throws an `Error` carrying `kind` (its `ErrorKind`), and the status is the one
 // native drowse's error class answers (`drowse/errors.py`): a malformed request or expression 400,
 // a well-formed steering that cannot compose or execute 422, an unknown label 404. melatonin throws
-// plain errors; a lost or exhausted device is told apart by its text, since melatonin exposes no
-// device-loss promise.
+// `MelatoninGpuError` for a lost device or exhausted memory (`code` DEVICE_LOST / OUT_OF_MEMORY);
+// an older or wrapped error is still told apart by its text.
+
+import { MelatoninGpuError } from "@stdlogits/melatonin";
 
 export interface RuntimeFailure extends Error {
   code: string;
@@ -87,6 +89,8 @@ export function melatoninFailure(error: unknown, fallback: string): unknown {
   const message = error instanceof Error ? error.message : String(error);
   const failure = (code: string, status: number, recoverable: boolean): RuntimeFailure =>
     Object.assign(new Error(message), { code, status, recoverable, cause: error });
+  if (MelatoninGpuError.isDeviceLost(error)) return failure("WEBGPU_DEVICE_LOST", 503, false);
+  if (MelatoninGpuError.isOutOfMemory(error)) return failure("WEBGPU_OUT_OF_MEMORY", 507, false);
   if (DEVICE_LOST.test(message)) return failure("WEBGPU_DEVICE_LOST", 503, false);
   if (OUT_OF_MEMORY.test(message)) return failure("WEBGPU_OUT_OF_MEMORY", 507, false);
   return failure(fallback, 500, false);

@@ -11,7 +11,7 @@ new HostedRuntimeWorker(
   {
     artifactService: artifacts,
     modelBackend: createLazyBrowserModelBackend(
-      () => import("@drowse/web-llm"),
+      () => import("./melatonin/melatoninBackend"),
       artifacts,
     ),
   },

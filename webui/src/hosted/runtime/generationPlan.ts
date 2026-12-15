@@ -1,7 +1,7 @@
 // The generation surface every browser engine shares: a generation's plan, its tokens and
 // result, the replay and capability shapes, and the validation, stop and thinking helpers the
 // generation loops run. It knows no engine; `P` in a plan is the compiled steering the engine
-// runs (melatonin's prepared program, MLC's structured hook buffers).
+// runs (melatonin's prepared program; a fixture's empty one).
 
 import type {
   FinishReason,
@@ -29,8 +29,8 @@ export type GenerationInput =
     }
   | { kind: "raw"; prompt: string };
 
-/** One generation: `P` is the compiled steering the engine runs, `I` its live instruments. */
-export interface GenerationPlan<P = unknown, I = unknown> extends SteeringPositionSelection {
+/** One generation: `P` is the compiled steering the engine runs. */
+export interface GenerationPlan<P = unknown> extends SteeringPositionSelection {
   input: GenerationInput;
   sampling?: WSSampling | null;
   thinking?: boolean | null;
@@ -41,9 +41,6 @@ export interface GenerationPlan<P = unknown, I = unknown> extends SteeringPositi
   readoutTopK?: number;
   steeringExpression?: string | null;
   hookProgram?: P | null;
-  /** The units channel and the post-forward `slens/` reads, when the program has unit taps or
-   *  `slens/` probes. */
-  liveInstruments?: I | null;
   measurementSpecialTokenIds?: readonly number[];
   measurementTargetRawIndex?: number;
   measurementStartRawIndex?: number;

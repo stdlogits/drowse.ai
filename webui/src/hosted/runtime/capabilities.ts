@@ -8,7 +8,6 @@ import {
   BROWSER_RUNTIME_LOCK,
   BROWSER_RUNTIME_RELEASE_VERIFIED,
 } from "./runtimeLock";
-import { resolveStructuredHookProfile } from "./structuredHookProfile";
 import { HOSTED_DISTRIBUTION_CONFIG } from "./distributionConfig";
 import {
   requestPersistentStorage as requestBrowserPersistentStorage,
@@ -372,7 +371,7 @@ export class BrowserCapabilityChecker {
         calibrationScore,
       },
       deviceSignature,
-      runtimeVersion: BROWSER_RUNTIME_LOCK.runtimeAbi,
+      runtimeVersion: browserRuntimeVersion(),
       issues,
       operations,
       limits: {
@@ -466,11 +465,18 @@ async function requestHardwareAdapter(
   return null;
 }
 
+/** The engine build, as the local runtime drawer shows it. */
+export function browserRuntimeVersion(): string {
+  const { melatoninVersion, drowseCoreVersion } = BROWSER_RUNTIME_LOCK.engine;
+  return `melatonin ${melatoninVersion} · drowse-core ${drowseCoreVersion}`;
+}
+
+/** melatonin's curved geometry kernel fits and reads manifolds of up to four intrinsic
+ *  dimensions on every model it loads. */
+export const MELATONIN_MAX_INTRINSIC_DIM = 4;
+
 function browserManifoldFitMaxIntrinsicDim(): number | null {
-  const limits = BROWSER_RUNTIME_LOCK.models.map((model) =>
-    resolveStructuredHookProfile(model.structuredHookProfile).maxIntrinsicDim
-  );
-  return limits.length === 0 ? null : Math.min(...limits);
+  return BROWSER_RUNTIME_LOCK.models.length === 0 ? null : MELATONIN_MAX_INTRINSIC_DIM;
 }
 
 export async function storageEstimate(
@@ -646,21 +652,10 @@ function operationAvailability(
   const generation = generationIssue === null
     ? { available: hardFailures.length === 0, reasons: [...hardFailures] }
     : { available: false, reasons: [...hardFailures, generationIssue] };
-  const geometryProfilesReady = structuredHookProfilesSupportSubspaceTrails(
-    BROWSER_RUNTIME_LOCK.models.map((model) => model.structuredHookProfile),
-  );
-  const probeSubspaceTrails = geometryProfilesReady
-    ? { available: generation.available, reasons: [...generation.reasons] }
-    : {
-        available: false,
-        reasons: [
-          ...generation.reasons,
-          hard(
-            "HOSTED_SUBSPACE_COORDINATES_UNAVAILABLE",
-            "The locked browser model profiles do not expose the exact geometry distances required for subspace trails",
-          ),
-        ],
-      };
+  // Subspace trails read exact geometry distances through melatonin's curved kernel, which takes
+  // up to MELATONIN_MAX_INTRINSIC_DIM intrinsic dimensions on every locked model: they are
+  // available wherever generation is.
+  const probeSubspaceTrails = { available: generation.available, reasons: [...generation.reasons] };
   const fittingReady = browserAuthoringAvailableForChannel({
     runtimeIntegrated: BROWSER_AUTHORING_RUNTIME_INTEGRATED,
     modelBackendIntegrated: BROWSER_MODEL_BACKEND_INTEGRATED,
@@ -709,39 +704,20 @@ function operationAvailability(
   };
 }
 
-export function structuredHookProfilesSupportSubspaceTrails(
-  profileIds: readonly unknown[],
-): boolean {
-  if (profileIds.length === 0) return false;
-  return profileIds.every((profileId) => {
-    let profile;
-    try {
-      profile = resolveStructuredHookProfile(profileId);
-    } catch {
-      return false;
-    }
-    return profile.maxGeometryProbes > 0 &&
-      profile.maxRank > 0 &&
-      profile.maxGeometryCandidates >= profile.maxRank + 1 &&
-      profile.geometryOutputStride >=
-        4 + profile.maxIntrinsicDim + profile.maxGeometryCandidates;
-  });
-}
-
 export function generationReleaseIssue(
   runtimeVerified: boolean,
   backendIntegrated: boolean,
 ): CapabilityIssue | null {
   if (!runtimeVerified) {
     return hard(
-      "CUSTOM_MLC_BACKEND_UNAVAILABLE",
+      "BROWSER_BACKEND_UNAVAILABLE",
       "The selected Drowse browser runtime has not been published yet",
     );
   }
   if (!backendIntegrated) {
     return hard(
-      "CUSTOM_MLC_BACKEND_UNINTEGRATED",
-      "The published Drowse MLC runtime has not been integrated into this browser build",
+      "BROWSER_BACKEND_UNINTEGRATED",
+      "The published melatonin runtime has not been integrated into this browser build",
     );
   }
   return null;

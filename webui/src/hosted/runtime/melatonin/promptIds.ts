@@ -12,9 +12,9 @@ import type { Prompt, Scene, TurnGrammar } from "@stdlogits/drowse/core";
 import {
   type GenerationInput,
 } from "../generationPlan";
-import type { WebLlmGenerationPlan } from "../webLlmGeneration";
+import type { GenerationPlan } from "../generationPlan";
 
-export type PromptPlan = Pick<WebLlmGenerationPlan, "input" | "thinking" | "generationSeat" | "generationRoleName">;
+export type PromptPlan = Pick<GenerationPlan, "input" | "thinking" | "generationSeat" | "generationRoleName">;
 
 export interface PromptRenderer {
   builtinGrammar(name: string): TurnGrammar | null;

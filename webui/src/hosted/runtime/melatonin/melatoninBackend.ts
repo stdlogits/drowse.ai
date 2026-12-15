@@ -6,8 +6,12 @@
 // Fitting (manifold authoring) runs through `authoringRequest` with this runtime as its port:
 // capture as melatonin `read` actions, generation through the host loop, steering bound here.
 //
+// The session's instruments (profiles, probes, manifolds, instrument packs read on the CPU) serve
+// through a `BrowserInstrumentRuntime` over the same compiler. A lost device or an uncaptured
+// out-of-memory error reaches the worker through the load request's `onDeviceLost`.
+//
 // Not served yet, and refused in their own words: the block-sites surface (unit members'
-// replays), lens and SAE instruments, measurement envelopes, forced replay and replay scoring
+// replays), live lens and SAE readouts, measurement envelopes, forced replay and replay scoring
 // (so fitting's template scoring), and position-targeted steering.
 
 import type { RuntimeProgressEvent, RuntimeServiceRequest } from "@stdlogits/drowse/webui/lib/runtime/contracts";
@@ -28,6 +32,8 @@ import {
 import { BrowserLoomRuntime, type BrowserGenerationPort } from "../browserLoom";
 import type { BrowserManifoldFittingContext } from "../browserManifoldFitting";
 import type { BrowserFeasibilityCorePackCompiler, BrowserMelatoninSteering } from "../browserCorePack";
+import type { BrowserInstrumentRuntime } from "../browserInstrumentRuntime";
+import type { BrowserJlensRuntimeResolver } from "../browserInstrumentPacks";
 import {
   backendCleanupError,
   backendError,
@@ -44,7 +50,8 @@ export type MelatoninBackendRuntime = Pick<
   | "vocabSize" | "maxSequence" | "prefillChunkSize" | "stopTokenIds" | "specialTokenIds" | "baseModel"
   | "renderPrompt" | "stopStrings" | "decode" | "tokenize" | "resetSession" | "forward" | "prepareSteering"
   | "capabilities" | "thinkingProfile" | "unitGates" | "prepareCaptureRows" | "capturePreparedRow" | "free"
->;
+  | "unembeddingRows"
+> & Partial<Pick<MelatoninRuntime, "context">>;
 
 /** A fitting request's context on melatonin. */
 export type MelatoninAuthoringContext = BrowserManifoldFittingContext<CompiledMelatoninSteering>;
@@ -53,14 +60,22 @@ export interface MelatoninBackendOptions {
   drowseVersion: string;
   /** The session's core pack compiler, its installed manifolds included. */
   compilerFor(request: BrowserModelLoadRequest): Promise<BrowserFeasibilityCorePackCompiler>;
-  /** Reinstall the session's manifolds after the local repository changed. */
-  refreshManifolds?(request: BrowserModelLoadRequest, signal: AbortSignal): Promise<void>;
+  /** The session's instruments over `compiler` (profiles, probes, manifolds, instrument packs);
+   *  without it the loom serves none. `resolver` reads tokens and unembedding rows off the model. */
+  instrumentsFor?(
+    request: BrowserModelLoadRequest,
+    compiler: BrowserFeasibilityCorePackCompiler,
+    resolver: BrowserJlensRuntimeResolver,
+  ): BrowserInstrumentRuntime;
+  /** Reinstall the session's manifolds after the local repository changed: the compiler that
+   *  now serves the session (its instruments already moved onto it). */
+  refreshManifolds?(request: BrowserModelLoadRequest, signal: AbortSignal): Promise<BrowserFeasibilityCorePackCompiler>;
   /** Load the request's model (default: its verified files as a `BlobWeightSource`). */
   loadRuntime?(request: BrowserModelLoadRequest): Promise<MelatoninBackendRuntime>;
   /** Serve a fitting request (manifold authoring); without it fitting refuses. */
   authoringRequest?(context: MelatoninAuthoringContext): Promise<unknown>;
-  /** After a fitting request: reinstall what it changed. */
-  refreshAfterAuthoring?(context: MelatoninAuthoringContext): Promise<void>;
+  /** After a fitting request: reinstall what it changed (the new compiler, when it did). */
+  refreshAfterAuthoring?(context: MelatoninAuthoringContext): Promise<BrowserFeasibilityCorePackCompiler | void>;
   onUnload?(): void;
   now?: () => number;
   createId?: (kind: "generation" | "node") => string;
@@ -72,6 +87,7 @@ export class MelatoninBackend implements BrowserModelBackend {
   private compiler: BrowserFeasibilityCorePackCompiler | null = null;
   private loadRequest: BrowserModelLoadRequest | null = null;
   private stopRequested = false;
+  private releaseDevice: (() => void) | null = null;
   private performance: BrowserGenerationPerformance = { prefillTokensPerSecond: null, decodeTokensPerSecond: null };
   private readonly bound = new WeakMap<BrowserMelatoninSteering, Promise<CompiledMelatoninSteering>>();
   private readonly unavailableBlockSites = rejectingBlockSitesBackend(
@@ -94,6 +110,12 @@ export class MelatoninBackend implements BrowserModelBackend {
       throwIfAborted(request.signal);
       reportLoadProgress(request, "core_pack_ready", "Response controls ready");
       const capabilities = runtime.capabilities(runtime.baseModel);
+      const instruments = this.options.instrumentsFor?.(request, compiler, {
+        tokenizeText: async (text) => runtime.tokenize(text),
+        vocabularySize: () => runtime.vocabSize,
+        decodeTokens: async (tokenIds) => runtime.decode(tokenIds),
+        unembeddingRows: (tokenIds) => runtime.unembeddingRows(tokenIds),
+      });
       this.loom = new BrowserLoomRuntime<CompiledMelatoninSteering>({
         session: browserSession(request, this.options.now?.(), undefined, capabilities, runtime.thinkingProfile()),
         generation: this.generationPort(runtime),
@@ -101,14 +123,17 @@ export class MelatoninBackend implements BrowserModelBackend {
         now: this.options.now,
         createId: this.options.createId,
         maxOutputTokens: outputTokenLimitForRuntime(request.runtimeClass, request.contextTokens),
+        // Through `this.compiler`: a manifold refresh replaces the session's compiler.
         compileSteering: (expression, probeRequests) =>
-          this.bind(runtime, compiler.compileMelatonin(expression, probeRequests)),
-        steeringDelta: (parent, child) => compiler.steeringDelta(parent, child),
-        steeringManifolds: () => compiler.steeringManifolds(),
+          this.bind(runtime, this.requireCompiler().compileMelatonin(expression, probeRequests)),
+        steeringDelta: (parent, child) => this.requireCompiler().steeringDelta(parent, child),
+        steeringManifolds: () => this.requireCompiler().steeringManifolds(),
+        ...(instruments === undefined ? {} : { instruments }),
       });
       this.runtime = runtime;
       this.compiler = compiler;
       this.loadRequest = request;
+      this.releaseDevice = watchDevice(runtime, request);
       return { prefillTokensPerSecond: null, decodeTokensPerSecond: null };
     } catch (error) {
       try {
@@ -122,14 +147,16 @@ export class MelatoninBackend implements BrowserModelBackend {
   }
 
   async unload(): Promise<void> {
+    this.releaseDevice?.();
     this.runtime?.free();
     this.clearLoadedState();
   }
 
   async refreshManifolds(signal: AbortSignal): Promise<void> {
     throwIfAborted(signal);
-    await this.options.refreshManifolds?.(this.requireLoadRequest(), signal);
+    const compiler = await this.options.refreshManifolds?.(this.requireLoadRequest(), signal);
     throwIfAborted(signal);
+    if (compiler !== undefined) this.compiler = compiler;
     this.requireLoom().refreshInstrumentSession();
   }
 
@@ -148,7 +175,8 @@ export class MelatoninBackend implements BrowserModelBackend {
       }
       const context = this.authoringContext(request, onProgress, signal);
       result = await this.options.authoringRequest(context);
-      await this.options.refreshAfterAuthoring?.(context);
+      const compiler = await this.options.refreshAfterAuthoring?.(context);
+      if (compiler) this.compiler = compiler;
       this.requireLoom().refreshInstrumentSession();
     } else {
       result = await this.requireLoom().request(request, onProgress);
@@ -196,8 +224,7 @@ export class MelatoninBackend implements BrowserModelBackend {
     signal: AbortSignal,
   ): MelatoninAuthoringContext {
     const runtime = this.runtime;
-    const compiler = this.compiler;
-    if (runtime === null || compiler === null) throw backendError("MODEL_NOT_LOADED", "No browser model session is loaded");
+    if (runtime === null || this.compiler === null) throw backendError("MODEL_NOT_LOADED", "No browser model session is loaded");
     const generation = this.generationPort(runtime);
     return {
       request,
@@ -210,7 +237,7 @@ export class MelatoninBackend implements BrowserModelBackend {
       },
       onProgress,
       signal,
-      compileSteering: (expression) => this.bind(runtime, compiler.compileMelatonin(expression)),
+      compileSteering: (expression) => this.bind(runtime, this.requireCompiler().compileMelatonin(expression)),
     };
   }
 
@@ -256,6 +283,7 @@ export class MelatoninBackend implements BrowserModelBackend {
   }
 
   private clearLoadedState(): void {
+    this.releaseDevice = null;
     this.runtime = null;
     this.compiler = null;
     this.loom = null;
@@ -268,10 +296,41 @@ export class MelatoninBackend implements BrowserModelBackend {
     return this.loom;
   }
 
+  private requireCompiler(): BrowserFeasibilityCorePackCompiler {
+    if (this.compiler === null) throw backendError("MODEL_NOT_LOADED", "No browser model session is loaded");
+    return this.compiler;
+  }
+
   private requireLoadRequest(): BrowserModelLoadRequest {
     if (this.loadRequest === null) throw backendError("MODEL_NOT_LOADED", "No browser model session is loaded");
     return this.loadRequest;
   }
+}
+
+/** Report the session's device ending to the worker, once: a lost device (the worker reloads),
+ *  or an uncaptured out-of-memory error (confirmed OOM: the worker records it and refuses the
+ *  context rather than retrying). Returns the unsubscribe. */
+function watchDevice(runtime: MelatoninBackendRuntime, request: BrowserModelLoadRequest): () => void {
+  const context = runtime.context;
+  if (context === undefined) return () => undefined;
+  let reported = false;
+  const report = (code: string, message: string, confirmedOom: boolean) => {
+    if (reported) return;
+    reported = true;
+    request.onDeviceLost({ code, message, confirmedOom });
+  };
+  const offLost = context.onDeviceLost((info) =>
+    report(
+      "WEBGPU_DEVICE_LOST",
+      info.message || `The WebGPU device was lost (${info.reason})`,
+      context.lastOomError !== null,
+    )
+  );
+  const offOom = context.onOutOfMemory((error) => report("WEBGPU_OUT_OF_MEMORY", error.message, true));
+  return () => {
+    offLost();
+    offOom();
+  };
 }
 
 /** The request's verified files, by catalog path, as melatonin's weight source. */
@@ -279,6 +338,8 @@ async function loadFromArtifacts(request: BrowserModelLoadRequest): Promise<Mela
   const files = new Map<string, Blob>();
   for (const artifact of request.artifacts) files.set(artifact.manifest.path, artifact.file);
   return MelatoninRuntime.load(new BlobWeightSource(files), {
+    // The catalog's word on a base model (Qwen3.5-2B-Base ships a chat template).
+    baseModel: request.model.modelType === "base" ? true : undefined,
     maxSequence: request.contextTokens,
     prefillChunkSize: request.prefillChunkSize ?? 512,
     signal: request.signal,

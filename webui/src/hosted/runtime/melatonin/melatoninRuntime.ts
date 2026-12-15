@@ -201,8 +201,12 @@ export interface MelatoninLoadOptions {
 let sharedContext: Promise<MelatoninContext> | null = null;
 
 /** The page's one melatonin context (wasm plus a WebGPU device). */
-export function melatoninContext(): Promise<MelatoninContext> {
-  sharedContext ??= initMelatonin().catch((error: unknown) => {
+export async function melatoninContext(): Promise<MelatoninContext> {
+  // A lost device ends its context for good: the next load (the worker's device-loss reload)
+  // requests a fresh adapter and device.
+  const current = sharedContext === null ? null : await sharedContext.catch(() => null);
+  if (current !== null && !current.isDeviceLost) return current;
+  sharedContext = initMelatonin().catch((error: unknown) => {
     sharedContext = null;
     throw melatoninFailure(error, "WEBGPU_UNAVAILABLE");
   });
@@ -505,23 +509,23 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
         gates.set(name, new this.renderer.UnitGate("neuron", [...scale]));
         continue;
       }
-      // Native reads the head's write as the residual sees it (`head_write_matrix`): times the
-      // mixer's output-norm gain, which melatonin does not serve yet, and centred under LayerNorm.
-      if (sites.layers[unit.layer]?.attnProj === true) {
-        throw Object.assign(
-          new Error(`${name}: a head gate behind a normed attention output needs the norm's gain, which melatonin does not read yet`),
-          { code: "UnitsUnavailableError", status: 422, recoverable: false },
-        );
-      }
+      // Native reads the head's write as the residual sees it (`head_write_matrix`): centred
+      // under LayerNorm, then times the mixer's output-norm gain where a norm sits between o_proj
+      // and the residual add (Gemma 3's post-attention norm, its effective `1 + w`).
+      const gain = sites.layers[unit.layer]?.attnProj === true
+        ? (await this.model.normWeights(`blocks.${unit.layer}.attn.post_norm`)).weight
+        : null;
       const weights = await this.model.headWeights(unit.layer, [unit.index]);
       const { headDim, dModel } = weights;
       const write = Float64Array.from(weights.o.subarray(0, headDim * dModel));
-      if (LAYER_NORM_FAMILIES.has(this.model.info.model_type)) {
-        for (let i = 0; i < headDim; i += 1) {
-          const row = write.subarray(i * dModel, (i + 1) * dModel);
+      const centred = LAYER_NORM_FAMILIES.has(this.model.info.model_type);
+      for (let i = 0; i < headDim; i += 1) {
+        const row = write.subarray(i * dModel, (i + 1) * dModel);
+        if (centred) {
           const mean = row.reduce((sum, value) => sum + value, 0) / dModel;
           for (let d = 0; d < dModel; d += 1) row[d] -= mean;
         }
+        if (gain !== null) for (let d = 0; d < dModel; d += 1) row[d] *= gain[d];
       }
       const gram = new Float64Array(headDim * headDim);
       for (let i = 0; i < headDim; i += 1) {
@@ -535,6 +539,12 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
       gates.set(name, new this.renderer.UnitGate("head", [...scale], gram, null));
     }
     return gates;
+  }
+
+  /** The unembedding rows `W_U[id]`, `[ids.length, hidden]` row-major, over the weights melatonin
+   *  holds (a `jlens/` token's direction reads its row through each layer's R lens). */
+  async unembeddingRows(tokenIds: readonly number[]): Promise<Float32Array> {
+    return this.model.unembedRows(Uint32Array.from(tokenIds));
   }
 
   memoryStats(): MemoryStats {

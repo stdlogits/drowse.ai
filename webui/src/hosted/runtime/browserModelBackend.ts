@@ -9,13 +9,14 @@ import type {
 } from "./browserManifoldFitting";
 import { BrowserManifoldFitting } from "./browserManifoldFitting";
 import { BrowserFeasibilityCorePackCompiler } from "./browserCorePack";
-import { DrowseWebLlmBackend } from "./drowseWebLlmBackend";
-import { DrowseWebLlmRuntime, type DrowseWebLlmModule } from "./webLlmEngine";
 import { BrowserInstrumentRuntime } from "./browserInstrumentRuntime";
 import { browserArtifactProducer } from "./buildProvenance";
 import type { LensBand } from "./units/lensReads";
 
 export { BROWSER_MODEL_BACKEND_INTEGRATED } from "./integrationFlags";
+
+/** The melatonin backend's module, loaded lazily: it carries melatonin's package and wasm. */
+export type MelatoninBackendModule = typeof import("./melatonin/melatoninBackend");
 
 export function compilerBackedFittingDependencies(
   compilerFor: (
@@ -35,67 +36,8 @@ export function compilerBackedFittingDependencies(
   };
 }
 
-export async function prepareBrowserInstrumentDictionaries(
-  request: BrowserModelLoadRequest,
-  compiler: Pick<
-    BrowserFeasibilityCorePackCompiler,
-    "saeGpuDictionary" | "jlensGpuDictionary"
-  >,
-  runtime: Pick<
-    DrowseWebLlmRuntime,
-    | "setSaeDictionary"
-    | "setJlensDictionary"
-    | "warmSaeDictionary"
-    | "warmJlensDictionary"
-  >,
-): Promise<void> {
-  request.signal.throwIfAborted();
-  const saeDictionary = compiler.saeGpuDictionary();
-  const jlensDictionary = compiler.jlensGpuDictionary();
-  const hasDictionaries = saeDictionary !== null || jlensDictionary !== null;
-  if (hasDictionaries) {
-    reportLoadProgress(
-      request,
-      "instrument_dictionaries_staging",
-      "Preparing insight data for the GPU",
-    );
-  }
-  await runtime.setSaeDictionary(saeDictionary);
-  request.signal.throwIfAborted();
-  await runtime.setJlensDictionary(jlensDictionary);
-  request.signal.throwIfAborted();
-  if (hasDictionaries) {
-    reportLoadProgress(
-      request,
-      "instrument_dictionaries_staged",
-      "Insight data prepared",
-    );
-  }
-  if (request.runtimeClass === "apple-mobile-webkit") return;
-  if (saeDictionary !== null) {
-    reportLoadProgress(
-      request,
-      "sae_dictionary_uploading",
-      "Loading SAE features onto the GPU",
-    );
-    await runtime.warmSaeDictionary();
-    request.signal.throwIfAborted();
-    reportLoadProgress(request, "sae_dictionary_ready", "SAE features ready");
-  }
-  if (jlensDictionary !== null) {
-    reportLoadProgress(
-      request,
-      "jlens_dictionary_uploading",
-      "Loading the R lens onto the GPU",
-    );
-    await runtime.warmJlensDictionary();
-    request.signal.throwIfAborted();
-    reportLoadProgress(request, "jlens_dictionary_ready", "R lens ready");
-  }
-}
-
 export function createLazyBrowserModelBackend(
-  loadModule: () => Promise<DrowseWebLlmModule>,
+  loadModule: () => Promise<MelatoninBackendModule>,
   artifacts: BrowserManifoldArtifactPort,
   options: BrowserModelBackendOptions = {},
 ): BrowserModelBackend {
@@ -106,7 +48,7 @@ export function createLazyBrowserModelBackend(
     if (pending !== null) return pending;
     pending = loadModule()
       .then((module) => {
-        backend = createDrowseBrowserModelBackend(module, artifacts, options);
+        backend = createMelatoninBrowserModelBackend(module, artifacts, options);
         return backend;
       })
       .catch((error) => {
@@ -156,13 +98,15 @@ export interface BrowserModelBackendOptions {
   readonly lensBand?: LensBand;
 }
 
-export function createDrowseBrowserModelBackend(
-  module: DrowseWebLlmModule,
+/** The app's backend: melatonin running the model, the session's core pack compiler (its
+ *  installed manifolds included) compiling steering and serving the instruments, fitting
+ *  writing to the local manifold repository. */
+export function createMelatoninBrowserModelBackend(
+  module: MelatoninBackendModule,
   artifacts: BrowserManifoldArtifactPort,
   options: BrowserModelBackendOptions = {},
 ): BrowserModelBackend {
   const producer = browserArtifactProducer();
-  const runtime = new DrowseWebLlmRuntime(module);
   type CompilerEntry = {
     artifactSignature: string;
     compiler: BrowserFeasibilityCorePackCompiler;
@@ -202,27 +146,11 @@ export function createDrowseBrowserModelBackend(
   ): Promise<BrowserFeasibilityCorePackCompiler> => {
     return (await compilerEntryFor(loadRequest)).compiler;
   };
-  /** The compiler a loaded session already holds, for the loom's synchronous reads. */
-  const loadedCompiler = (
-    loadRequest: BrowserModelLoadRequest,
-  ): BrowserFeasibilityCorePackCompiler => {
-    const cached = loadRequest === activeLoadRequest ? activeCompiler : compilers.get(loadRequest);
-    if (!cached) {
-      throw backendError(
-        "STEERING_COMPILER_UNAVAILABLE",
-        "The verified core pack has not been loaded for this browser session",
-      );
-    }
-    return cached.compiler;
-  };
   const refreshCompiler = async (
     loadRequest: BrowserModelLoadRequest,
     signal: AbortSignal,
-  ): Promise<void> => {
-    if (
-      loadRequest !== activeLoadRequest || activeCompiler === null ||
-      activeInstruments === null
-    ) {
+  ): Promise<BrowserFeasibilityCorePackCompiler> => {
+    if (loadRequest !== activeLoadRequest || activeCompiler === null) {
       throw backendError(
         "STEERING_COMPILER_UNAVAILABLE",
         "The verified core pack has not been loaded for this browser session",
@@ -235,37 +163,30 @@ export function createDrowseBrowserModelBackend(
       compiler: await compiler.withInstalledManifolds(archives, signal),
     }));
     signal.throwIfAborted();
-    await activeInstruments.replaceCompiler(next.compiler);
+    await activeInstruments?.replaceCompiler(next.compiler);
     activeCompiler = next;
     compilers.set(loadRequest, next);
+    return next.compiler;
   };
   let fitting: BrowserManifoldFitting | null = null;
-  return new DrowseWebLlmBackend(module, {
+  return new module.MelatoninBackend({
     drowseVersion: producer.drowseVersion,
-    runtime,
-    async prepareLoad(loadRequest) {
-      reportLoadProgress(
-        loadRequest,
-        "core_pack_preparing",
-        "Preparing response controls and insight files",
-      );
+    async compilerFor(loadRequest) {
       const entry = await compilerEntryFor(loadRequest);
-      loadRequest.signal.throwIfAborted();
-      reportLoadProgress(loadRequest, "core_pack_ready", "Response controls ready");
-      await prepareBrowserInstrumentDictionaries(loadRequest, entry.compiler, runtime);
-      const instruments = new BrowserInstrumentRuntime(
-        entry.compiler,
-        runtime,
+      activeLoadRequest = loadRequest;
+      activeCompiler = entry;
+      return entry.compiler;
+    },
+    instrumentsFor(loadRequest, compiler, resolver) {
+      activeInstruments = new BrowserInstrumentRuntime(
+        compiler,
+        resolver,
         loadRequest.variant.contextProfiles.find(
           (profile) => profile.contextTokens === loadRequest.contextTokens,
         )?.bindingSha256 ?? null,
-        false,
         options.lensBand,
       );
-      activeLoadRequest = loadRequest;
-      activeCompiler = entry;
-      activeInstruments = instruments;
-      return instruments;
+      return activeInstruments;
     },
     onUnload() {
       fitting?.dispose();
@@ -273,30 +194,6 @@ export function createDrowseBrowserModelBackend(
       activeLoadRequest = null;
       activeCompiler = null;
       activeInstruments = null;
-    },
-    async compileSteering({ expression, loadRequest, probeRequests }) {
-      const compiler = await compilerFor(loadRequest);
-      // What the synchronous compile reads off the device first: `jlens/` words, and through the
-      // unit source each `neuron/` push's write and each `slens/` atom (and probe) direction.
-      await compiler.prepareJlensSelectors(expression, runtime);
-      await compiler.prepareUnitSelectors(expression);
-      if (probeRequests !== undefined) {
-        const words = probeRequests.flatMap((request) => {
-          const selector = request.selector.trim();
-          return selector.startsWith("jlens/")
-            ? [selector.slice("jlens/".length)]
-            : [];
-        });
-        await compiler.prepareJlensWords(words, runtime);
-        for (const request of probeRequests) await compiler.prepareUnitProbe(request.selector);
-      }
-      return compiler.compileForGeneration(expression, probeRequests);
-    },
-    steeringDelta({ parent, child, loadRequest }) {
-      return loadedCompiler(loadRequest).steeringDelta(parent, child);
-    },
-    steeringManifolds(loadRequest) {
-      return loadedCompiler(loadRequest).steeringManifolds();
     },
     authoringRequest(context) {
       fitting ??= new BrowserManifoldFitting(artifacts, producer, {
@@ -307,20 +204,9 @@ export function createDrowseBrowserModelBackend(
     },
     async refreshAfterAuthoring(context) {
       if (!refreshesInstalledManifolds(context.request)) return;
-      await refreshCompiler(context.loadRequest, context.signal);
+      return refreshCompiler(context.loadRequest, context.signal);
     },
     refreshManifolds: refreshCompiler,
-  });
-}
-
-function reportLoadProgress(
-  request: BrowserModelLoadRequest,
-  phase: string,
-  message: string,
-): void {
-  request.onProgress?.({
-    event: "progress",
-    data: { kind: "model_load", phase, message },
   });
 }
 

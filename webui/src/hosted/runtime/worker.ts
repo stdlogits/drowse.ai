@@ -32,7 +32,7 @@ import { assessModelVariant } from "../../lib/runtime/recommendation";
 import { outputTokenLimitForSignals } from "@stdlogits/drowse/webui/lib/runtime/outputTokenPolicy";
 import {
   CatalogValidationError,
-  lockedLibraryContract,
+  lockedModelContract,
   type CatalogRuntimeLockModel,
 } from "../../lib/runtime/catalog";
 import { BrowserCapabilityChecker, requestPersistentStorage, storageEstimate } from "./capabilities";
@@ -2188,7 +2188,7 @@ export class HostedRuntimeWorker {
       if (
         !pack || pack.kind !== previousPack.pack.kind || pack.required ||
         pack.kind === "core" ||
-        pack.runtimeIdentitySha256 !== current.variant.runtimeIdentitySha256 ||
+        pack.modelIdentitySha256 !== current.variant.modelIdentitySha256 ||
         !pack.compatibleContextBindingSha256.includes(currentContext.bindingSha256) ||
         !sameObjectHashes(pack.files.map((file) => file.sha256), previousHashes)
       ) {
@@ -2412,7 +2412,7 @@ export class HostedRuntimeWorker {
   }
 
   private async loadModelBackend(
-    request: Omit<BrowserModelLoadRequest, "signal">,
+    request: Omit<BrowserModelLoadRequest, "signal" | "prefillChunkSize" | "legacyRuntimeIdentitySha256">,
   ): Promise<BrowserModelLoadResult> {
     if (this.activeBackendLoadController !== null) {
       throw runtimeFailure(
@@ -2427,11 +2427,11 @@ export class HostedRuntimeWorker {
     this.activeBackendLoadController = controller;
     this.activeBackendLoadSettled = settled.promise;
     try {
-      // A v5 library attests the lock's block spec and prefill chunk (or answers with its unit
-      // refusal).
+      // The lock's prefill chunk, and the pre-melatonin identity the model's published packs are
+      // bound to (accepted as this model's by the pack loaders).
       return await this.modelBackend.load({
         ...request,
-        ...lockedLibraryContract(this.runtimeLockModels, request.variant),
+        ...lockedModelContract(this.runtimeLockModels, request.variant),
         signal: controller.signal,
       });
     } finally {
@@ -2951,7 +2951,8 @@ function sessionIdentityFor(
 ): HostedSessionRuntimeIdentity {
   return {
     modelVariantId: selection.variant.id,
-    runtimeIdentitySha256: selection.variant.runtimeIdentitySha256,
+    // The model identity (contracts.ts): a saved session outlives engine releases.
+    runtimeIdentitySha256: selection.variant.modelIdentitySha256,
     contextTokens: selection.contextTokens,
     ownerEpoch: randomUuid(),
   };
@@ -3126,8 +3127,8 @@ function operationUnavailableFallback(
   switch (operation) {
     case "generation":
       return {
-        code: "CUSTOM_MLC_BACKEND_UNAVAILABLE",
-        message: "The pinned Drowse MLC runtime has not passed the feasibility gate",
+        code: "BROWSER_BACKEND_UNAVAILABLE",
+        message: "The pinned melatonin runtime has not passed the feasibility gate",
       };
     case "fitting":
       return {

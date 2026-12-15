@@ -23,7 +23,7 @@ export function browserSession(
     id: "default",
     model_id: request.model.id,
     device: "WebGPU",
-    dtype: request.variant.runtimeIdentity.quantization,
+    dtype: request.variant.runtimeIdentity.model.weightFormat,
     created: created ?? Date.now() / 1_000,
     config: {
       temperature: 1,

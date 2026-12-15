@@ -118,7 +118,7 @@ function scriptedCompiler(core) {
 function loadRequest(overrides = {}) {
   return {
     model: { id: "fixture-model", displayName: "Fixture", description: "fixture", sourceUrl: "https://example.test/model", license: "Apache-2.0", languages: ["en"], variants: [] },
-    variant: { id: "fixture-f16", thinkingProfile: null, runtimeIdentity: { quantization: "f16" } },
+    variant: { id: "fixture-f16", thinkingProfile: null, runtimeIdentity: { model: { weightFormat: "safetensors-f16" } } },
     requiredCorePack: { id: "fixture-core" },
     contextTokens: 64,
     adapter: {},
@@ -260,6 +260,62 @@ try {
   });
   await assert.rejects(failing.load(loadRequest()), (error) => error.code === "CORE_PACK_MISSING");
   assert.equal(orphan.freed, true);
+
+  // A manifold refresh replaces the session's compiler: the next steering compiles on the new one,
+  // and the instruments built at load saw the model through the resolver.
+  const first = scriptedCompiler(core);
+  const second = scriptedCompiler(core);
+  const resolvers = [];
+  const refreshing = new MelatoninBackend({
+    drowseVersion: "0.0.0-test",
+    compilerFor: async () => first,
+    loadRuntime: async () => new ScriptedRuntime(),
+    instrumentsFor: (_request, compiler, resolver) => {
+      resolvers.push({ compiler, resolver });
+      return undefined;
+    },
+    refreshManifolds: async () => second,
+  });
+  await refreshing.load(loadRequest());
+  assert.equal(resolvers.length, 1);
+  assert.equal(resolvers[0].compiler, first);
+  assert.equal(resolvers[0].resolver.vocabularySize(), TEXT.length);
+  assert.deepEqual(await resolvers[0].resolver.tokenizeText("ab"), [0, 0]);
+  await refreshing.refreshManifolds(new AbortController().signal);
+  await refreshing.generate(
+    { type: "submit", text: "hi", authored_role: "user", generated_role: "assistant", steering: "0.25 x", sampling: { temperature: 0, max_tokens: 4 } },
+    () => {},
+  );
+  assert.deepEqual(first.compiled, []);
+  assert.deepEqual(second.compiled, ["0.25 x"]);
+  assert.equal(refreshing.steeringManifolds !== undefined, true);
+
+  // The device: a lost device reaches the worker once (an earlier OOM marks it confirmed), an
+  // uncaptured OOM alone is a confirmed OOM, and unloading stops listening.
+  class ScriptedContext {
+    constructor() { this.lost = new Set(); this.oom = new Set(); this.lastOomError = null; }
+    onDeviceLost(cb) { this.lost.add(cb); return () => this.lost.delete(cb); }
+    onOutOfMemory(cb) { this.oom.add(cb); return () => this.oom.delete(cb); }
+  }
+  const watched = async () => {
+    const context = new ScriptedContext();
+    const runtime = Object.assign(new ScriptedRuntime(), { context });
+    const reports = [];
+    const watching = new MelatoninBackend({ drowseVersion: "0.0.0-test", compilerFor: async () => compiler, loadRuntime: async () => runtime });
+    await watching.load(loadRequest({ onDeviceLost: (failure) => reports.push(failure) }));
+    return { context, reports, watching };
+  };
+  const lost = await watched();
+  lost.context.lastOomError = "out of memory";
+  for (const cb of lost.context.lost) cb({ reason: "unknown", message: "" });
+  for (const cb of lost.context.lost) cb({ reason: "unknown", message: "again" });
+  assert.deepEqual(lost.reports, [{ code: "WEBGPU_DEVICE_LOST", message: "The WebGPU device was lost (unknown)", confirmedOom: true }]);
+  const oom = await watched();
+  for (const cb of oom.context.oom) cb(new Error("allocation failed"));
+  assert.deepEqual(oom.reports, [{ code: "WEBGPU_OUT_OF_MEMORY", message: "allocation failed", confirmedOom: true }]);
+  const quiet = await watched();
+  await quiet.watching.unload();
+  assert.equal(quiet.context.lost.size + quiet.context.oom.size, 0);
 
   console.log("melatonin backend: ok");
 } finally {
