@@ -21,11 +21,6 @@ import {
   type BrowserSaeFeature,
 } from "./browserInstrumentPacks";
 import type { SerializedMahalanobisWhitener } from "../fitting/workerContracts";
-import {
-  leaceProject,
-  applySerializedInverse,
-  mahalanobisNorm,
-} from "../fitting/mahalanobis";
 import type {
   CorrelationData,
   GeometryProbeInfo,
@@ -4535,6 +4530,76 @@ function orthogonalizeAffineGroup(
     return inherited;
   });
   return { ...group, basis, read, target, kappa };
+}
+
+// The compiler's read-side algebra on the neutral whitener's factors: `Σ⁻¹ u` (native
+// `LayerWhitener.apply_inv`), the Mahalanobis norm, and LEACE projection. drowse-core's `Whitener`
+// holds the same; these retire when the compiler lowers steering through drowse-core.
+function applySerializedInverse(
+  whitener: SerializedMahalanobisWhitener,
+  values: ArrayLike<number>,
+  rows = 1,
+): Float64Array {
+  if (values.length !== rows * whitener.columns) {
+    throw new TypeError("Mahalanobis input does not match the whitener dimensions");
+  }
+  const output = Float64Array.from(values, (value) => value / whitener.ridge);
+  for (let row = 0; row < rows; row += 1) {
+    for (let component = 0; component < whitener.rank; component += 1) {
+      let coordinate = 0;
+      for (let column = 0; column < whitener.columns; column += 1) {
+        coordinate += values[row * whitener.columns + column] *
+          whitener.basis[component * whitener.columns + column];
+      }
+      const correction = coordinate * (
+        1 / (whitener.eigenvalues[component] + whitener.ridge) - 1 / whitener.ridge
+      );
+      for (let column = 0; column < whitener.columns; column += 1) {
+        output[row * whitener.columns + column] += correction *
+          whitener.basis[component * whitener.columns + column];
+      }
+    }
+  }
+  return output;
+}
+
+function mahalanobisDot(
+  whitener: SerializedMahalanobisWhitener,
+  left: ArrayLike<number>,
+  right: ArrayLike<number>,
+): number {
+  const inverseRight = applySerializedInverse(whitener, right);
+  let result = 0;
+  for (let index = 0; index < whitener.columns; index += 1) {
+    result += left[index] * inverseRight[index];
+  }
+  return result;
+}
+
+function mahalanobisNorm(
+  whitener: SerializedMahalanobisWhitener,
+  value: ArrayLike<number>,
+): number {
+  return Math.sqrt(Math.max(mahalanobisDot(whitener, value, value), 0));
+}
+
+function leaceProject(
+  whitener: SerializedMahalanobisWhitener,
+  base: ArrayLike<number>,
+  onto: ArrayLike<number>,
+  operator: "~" | "|",
+): Float64Array {
+  const denominator = mahalanobisDot(whitener, onto, onto);
+  if (denominator < 1e-12) {
+    return operator === "|"
+      ? Float64Array.from(base)
+      : new Float64Array(whitener.columns);
+  }
+  const coefficient = mahalanobisDot(whitener, base, onto) / denominator;
+  return Float64Array.from(base, (value, index) => {
+    const projected = coefficient * onto[index];
+    return operator === "~" ? projected : value - projected;
+  });
 }
 
 /** `Σ u` for the neutral whitener's regularized covariance `Σ = λI + V diag(e) Vᵀ` (native
