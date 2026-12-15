@@ -14,7 +14,9 @@ import type {
   RuntimeServiceRequest,
 } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import type { WSGenerateRequest, WSServerMessage, WSSubmitRequest } from "@stdlogits/drowse/webui/lib/types";
-import type { ActivationSpool } from "../src/hosted/fitting/activationSpool";
+import type { ManifoldInfo } from "@stdlogits/drowse/webui/lib/types.gen";
+import { BrowserActivationSpool, type ActivationSpool } from "../src/hosted/fitting/activationSpool";
+import { readVerifiedDrowseArchiveFile, validateDrowseArchive } from "../src/hosted/artifacts/drowseArchive";
 import { createMelatoninBrowserModelBackend } from "../src/hosted/runtime/browserModelBackend";
 import type { BrowserManifoldArtifactPort } from "../src/hosted/runtime/browserManifoldFitting";
 import type { BrowserModelArtifact, BrowserModelLoadRequest } from "../src/hosted/runtime/modelBackend";
@@ -50,6 +52,36 @@ const emptyRepository: BrowserManifoldArtifactPort = {
     });
   },
 };
+
+/** A local manifold repository holding one manifold, `detail`, and whatever fit of it the backend
+ *  installs. */
+function fitRepository(detail: ManifoldInfo): BrowserManifoldArtifactPort & { installed: Blob | null } {
+  const id = `manifolds/${detail.namespace}/${detail.name}`;
+  const repository = {
+    installed: null as Blob | null,
+    async request(request: RuntimeServiceRequest) {
+      if (request.service === "manifolds" && request.method === "drowseArchiveList") {
+        return { packs: repository.installed === null ? [] : [{ id, installedAt: 1 }] };
+      }
+      if (request.service === "manifolds" && request.method === "get") return detail;
+      if (request.service === "manifolds" && request.method === "drowseArchiveInstall") {
+        repository.installed = request.args[0] as Blob;
+        return { installed: true };
+      }
+      throw Object.assign(new Error(`app check repository: ${request.service}.${request.method}`), {
+        code: "ARTIFACT_REPOSITORY_INVALID", status: 409, recoverable: true,
+      });
+    },
+    async withDrowseArchiveArchives<T>(
+      ids: readonly string[],
+      _signal: AbortSignal,
+      consumer: (archives: readonly Blob[]) => Promise<T>,
+    ): Promise<T> {
+      return consumer(ids.map(() => repository.installed!));
+    },
+  };
+  return repository;
+}
 
 async function fetchArtifact(base: string, kind: string, manifest: CatalogFile): Promise<BrowserModelArtifact> {
   const response = await fetch(`${base}/${kind}/${manifest.path}`);
@@ -345,6 +377,78 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
   await backend.unload();
   report.afterUnload = await attempt("sessions", "get", ["default"]);
   return report;
+}
+
+/** The in-app fit of one manifold, `detail` (a native folder's corpus, read by the driver), on
+ *  the loaded model: the backend's own `manifolds.fit` over a real activation spool and fitting
+ *  worker, as the UI's Fit button runs it. Returns the installed archive and its fitted sidecar's
+ *  identity fields, for native drowse to check the capture against (`--fit` in the driver). */
+export async function fit(settings: AppCheckSettings & { detail: ManifoldInfo }): Promise<Record<string, unknown>> {
+  const variant: ModelVariant = settings.model.variants[0];
+  const contextTokens = variant.contextProfiles[0].contextTokens;
+  const core = variant.packs.find((pack) => pack.kind === "core" && pack.required)!;
+  const artifacts: BrowserModelArtifact[] = [];
+  for (const manifest of variant.files) artifacts.push(await fetchArtifact(settings.base, "model", manifest));
+  for (const manifest of core.files) artifacts.push(await fetchArtifact(settings.base, "core", manifest));
+  const melatonin = await import("../src/hosted/runtime/melatonin/melatoninBackend");
+  const repository = fitRepository(settings.detail);
+  const backend = createMelatoninBrowserModelBackend(melatonin, repository);
+  await backend.load({
+    model: settings.model,
+    variant,
+    requiredCorePack: core,
+    contextTokens,
+    adapter: null,
+    artifacts,
+    optionalPacks: [],
+    activationSpool: new BrowserActivationSpool(),
+    signal: new AbortController().signal,
+    prefillChunkSize: settings.prefillChunkSize,
+    legacyRuntimeIdentitySha256: settings.legacyRuntimeIdentitySha256,
+    onDeviceLost: () => undefined,
+  });
+  const started = performance.now();
+  const stages: string[] = [];
+  try {
+    await backend.request(
+      { service: "manifolds", method: "fit", args: [settings.detail.namespace, settings.detail.name, {}] } as RuntimeServiceRequest,
+      (event) => {
+        const stage = (event as { data?: { stage?: string } }).data?.stage;
+        if (stage && stages.at(-1) !== stage) stages.push(stage);
+      },
+      new AbortController().signal,
+    );
+  } catch (error) {
+    // The fit installs its archive before the backend refreshes its compiler with it; a refresh
+    // failure is reported, and the archive is still what the capture check reads.
+    if (repository.installed === null) throw error;
+    stages.push(`after install: ${failure(error).message}`);
+  }
+  const fitMs = Math.round(performance.now() - started);
+  await backend.unload();
+  const archive = repository.installed!;
+  const verified = await validateDrowseArchive(archive);
+  const fitted = verified.fittedArtifacts[0];
+  const sidecar = JSON.parse(new TextDecoder().decode(
+    await readVerifiedDrowseArchiveFile(verified, fitted.sidecarPath, new AbortController().signal),
+  )) as Record<string, unknown>;
+  const bytes = new Uint8Array(await archive.arrayBuffer());
+  let binary = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  }
+  return {
+    model: settings.model.id,
+    manifold: `${settings.detail.namespace}/${settings.detail.name}`,
+    fitMs,
+    stages,
+    modelIdentitySha256: variant.modelIdentitySha256,
+    sidecar: Object.fromEntries([
+      "capture_version", "capture_render_sha256", "capture_sha256", "baseline_prompts_sha256",
+      "model_fingerprint", "context_binding_sha256", "nodes_sha256", "fitted_layers", "fit_policy_version",
+    ].map((key) => [key, sidecar[key]])),
+    archiveBase64: btoa(binary),
+  };
 }
 
 /** The attached probe's reading on the last generated token, if the done event carries one. */

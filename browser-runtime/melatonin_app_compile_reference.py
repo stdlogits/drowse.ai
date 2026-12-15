@@ -1,7 +1,7 @@
 """Native drowse composing the app check's steering over a hosted core pack.
 
     python browser-runtime/melatonin_app_compile_reference.py --repo MODEL_DIR --core CORE_PACK_DIR \
-        --context 2048 --fingerprint LEGACY_RUNTIME_IDENTITY --out OUT.json [--chat] EXPR...
+        --context 2048 --fingerprint PACK_MODEL_FINGERPRINT --out OUT.json [--chat] EXPR...
 
 The app (webui/scripts/melatonin-app-check.mjs --compile) composes each expression with the
 browser's core-pack compiler; this script composes the same expressions with native drowse over
@@ -13,8 +13,22 @@ the same inputs, so the two Program JSON documents can be compared:
   means exactly as drowse-core's ``Whitener::from_low_rank`` builds it (pseudo rows
   ``sqrt(rank * eigenvalue) * basis`` in fp32, the pack's ridge);
 * the model is the ``mlc_q4_torch`` fp32 oracle over the same q4 weights, its loaded-weights
-  fingerprint set to the lock's legacy runtime identity (the identity the pack's fits were
-  stamped with), so the fits load as current.
+  fingerprint set to ``--fingerprint``, the ``model_fingerprint`` the pack's fits record (the
+  variant's ``modelIdentitySha256`` for a fit the current browser fitter or pack builder made; the
+  lock's legacy runtime identity for one MLC made).
+
+Why the fingerprint is overridden and nothing else: a fit's capture identity is drowse-core's
+(capture version 4), the render of its rows (each row's token ids and pool index, in the fit's
+node partition) bound to the ``model_fingerprint`` it records, so a browser fit and a native one
+over the same corpus and tokenizer differ only in that fingerprint. The browser records its model
+identity (it runs the q4 or f16 weights the catalog lists); native records the loaded weights'
+fingerprint (``loaded_model_fingerprint``), which differs for any weights, the oracle's included.
+That difference is real, and it is the one thing this script papers over: with the oracle
+claiming the pack's fingerprint, native's own load check (``CaptureIdentity.matches``) recomputes
+the capture from the extracted corpus and the tokenizer and accepts each fit as current, or
+refuses it ("capture inputs changed"), which a case then records as its error. A fit the browser
+wrote before version 4 records the browser's old digests, which native cannot reproduce: such a
+pack is refused here until it is refit.
 
 Each expression is then composed (``session.steering``) and, unless ``--no-decode``, decoded
 greedily on the oracle, beside one unsteered decode. Nothing here writes outside --home.
@@ -174,28 +188,30 @@ session._neutral.__class__ = PackNeutral
 session._geometry_instrument._ensure_whitener = lambda: whitener
 session._geometry_instrument.adopt_whitener(whitener)
 
-# The pack's fits were captured by the browser fitter, whose capture render (and so capture_sha256)
-# is its own; the composer is what is compared here, so a fit's recorded capture stands.
-import dataclasses  # noqa: E402
+# The pack's fits load through native's own capture check (see the module docstring): each
+# extracted fit's recorded capture identity beside the one native computes for it.
+from drowse.fit.pipeline import prepare_manifold_capture_identity  # noqa: E402
+from drowse.store.manifold_folder import ManifoldFolder  # noqa: E402
 
-import drowse.fit.pipeline as pipeline_module  # noqa: E402
-
-pack_captures = {}
-for pair in (args.home / "manifolds").glob("*/*/_z*.json"):
-    pack_captures[pair.parent.name] = json.loads(pair.read_text())["capture_sha256"]
-native_capture_identity = pipeline_module.prepare_manifold_capture_identity
-
-
-def pack_capture_identity(binding, folder, live_fingerprint, *rest, **kwargs):
-    native = native_capture_identity(binding, folder, live_fingerprint, *rest, **kwargs)
-    recorded = pack_captures.get(folder.name)
-    if recorded is not None and recorded != native.capture_sha256:
-        report.setdefault("capture_overrides", {})[folder.name] = native.capture_sha256
-        return dataclasses.replace(native, capture_sha256=recorded)
-    return native
-
-
-pipeline_module.prepare_manifold_capture_identity = pack_capture_identity
+report["captures"] = {}
+for pair in sorted((args.home / "manifolds").glob("*/*/_z*.json")):
+    recorded = json.loads(pair.read_text())
+    if recorded.get("model_fingerprint") != args.fingerprint:
+        continue
+    native = prepare_manifold_capture_identity(
+        session._registry._binding, ManifoldFolder.load(pair.parent), args.fingerprint,
+    )
+    report["captures"][f"{pair.parent.parent.name}/{pair.parent.name}"] = {
+        "capture_version": recorded.get("capture_version"),
+        "recorded": {key: recorded.get(key) for key in (
+            "capture_render_sha256", "capture_sha256", "baseline_prompts_sha256")},
+        "native": {
+            "capture_render_sha256": native.capture_render_sha256,
+            "capture_sha256": native.capture_sha256,
+            "baseline_prompts_sha256": native.baseline_prompts_sha256,
+        },
+        "current": native.matches(recorded.get("capture_version"), recorded.get("capture_sha256")),
+    }
 report |= {"model_id": model_id, "fingerprint": args.fingerprint, "build_s": round(time.time() - started, 1), "cases": []}
 if args.probe:
     selector, name = args.probe.split(":")

@@ -13,10 +13,18 @@
 // submits, a token fork, a position-spanned submit, the units room (token anatomy and unit
 // activity, unsteered and steered; unit top and read), and the requests melatonin refuses (live
 // lens). Needs the models on disk and a WebGPU adapter; it is not part of CI.
+//
+// --fit FOLDER --fit-out DIR fits a native manifold folder's corpus (FOLDER/manifold.json and its
+// nodes/*.json, e.g. a bundled concept of the pinned drowse package) in the app instead: the
+// backend's `manifolds.fit` as local/NAME over a real activation spool, writing each model's
+// fitted archive to DIR/MODEL_ID/manifolds/CONTEXT/NAME.drowse and its sidecar's capture identity
+// to the report. browser-runtime/melatonin_app_compile_reference.py then loads that archive in
+// native drowse (its --core beside the model's core pack files) under the archive's
+// model_fingerprint, and reports native's capture identity for it beside the recorded one.
 
 import { generateKeyPairSync, sign } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { dirname, extname, resolve, sep } from "node:path";
 import { createServer as createViteServer } from "vite";
@@ -29,6 +37,7 @@ const options = parseArguments(process.argv.slice(2));
 const spec = JSON.parse(await readFile(options.spec, "utf8"));
 const specDirectory = dirname(options.spec);
 const exactBytes = await readFile(options.catalog);
+const fitDetail = options.fit === null ? null : await nativeManifoldDetail(options.fit);
 
 // The provenance the app's backend stamps fitted artifacts with, as a preview build injects it.
 const drowseVersion = JSON.parse(
@@ -130,6 +139,37 @@ try {
     // A fresh document per model: the previous model's heap and device go with it.
     await page.goto(origin, { waitUntil: "load" });
     let result;
+    if (fitDetail !== null) {
+      try {
+        result = await page.evaluate(async (settings) => {
+          await import("/@vite/env");
+          const module = await import("/scripts/melatonin-app-check.page.ts");
+          return module.fit(settings);
+        }, {
+          model,
+          base: `${origin}/m/${index}`,
+          prefillChunkSize: contract.prefillChunkSize,
+          legacyRuntimeIdentitySha256: contract.legacyRuntimeIdentitySha256,
+          maxTokens: options.maxTokens,
+          prompt: options.prompt,
+          expressions: [],
+          detail: fitDetail,
+        });
+        const context = model.variants[0].contextProfiles[0].contextTokens;
+        const directory = resolve(options.fitOut, model.id, "manifolds", String(context));
+        await mkdir(directory, { recursive: true });
+        result.archive = resolve(directory, `${fitDetail.name}.drowse`);
+        await writeFile(result.archive, Buffer.from(result.archiveBase64, "base64"));
+        delete result.archiveBase64;
+        console.log(`${model.id}: fitted ${result.manifold} in ${result.fitMs} ms (${result.stages.join(" > ")}); ${JSON.stringify(result.sidecar)}`);
+      } catch (error) {
+        result = { model: model.id, error: String(error?.message ?? error).slice(0, 600) };
+        console.log(`${model.id}: FIT ERROR ${result.error}`);
+        failed = true;
+      }
+      report.models.push(result);
+      continue;
+    }
     if (options.compile) {
       // Compile only: the browser compiler's Program JSON per expression (no model, no device).
       result = await page.evaluate(async (settings) => {
@@ -236,6 +276,47 @@ function print(result) {
   }
 }
 
+/** A native manifold folder as the app's manifold service details it, in the local namespace:
+ *  what `manifolds.get` hands the fitter (its nodes' statements, roles and kinds, fit mode and
+ *  hyperparameters, template reference). */
+async function nativeManifoldDetail(folder) {
+  const manifest = JSON.parse(await readFile(resolve(folder, "manifold.json"), "utf8"));
+  const files = (await readdir(resolve(folder, "nodes"))).filter((name) => name.endsWith(".json")).sort();
+  if (files.length !== manifest.nodes.length) throw new Error(`${folder}: ${files.length} node files for ${manifest.nodes.length} nodes`);
+  const statements = await Promise.all(files.map(async (name) => JSON.parse(await readFile(resolve(folder, "nodes", name), "utf8"))));
+  return {
+    namespace: "local",
+    name: manifest.name,
+    description: manifest.description,
+    source: "local",
+    tags: manifest.tags ?? [],
+    template_ref: manifest.template_ref ?? null,
+    fit_mode: manifest.fit_mode,
+    is_discover: manifest.fit_mode !== "authored",
+    domain: manifest.domain ?? {},
+    domain_label: "",
+    intrinsic_dim: 0,
+    min_nodes: null,
+    node_count: manifest.nodes.length,
+    node_labels: manifest.nodes.map((node) => node.label),
+    node_coords: [],
+    node_roles: manifest.nodes.map((node) => node.role ?? null),
+    node_kinds: manifest.nodes.map((node) => node.kind ?? null),
+    hyperparams: manifest.hyperparams ?? {},
+    fitted_models: [],
+    tensor_variants: {},
+    fitted_for_session: false,
+    stale: false,
+    resolved_fit_mode: null,
+    nodes: manifest.nodes.map((node, index) => ({
+      label: node.label,
+      coords: node.coords ?? null,
+      statements: statements[index],
+      role: node.role ?? null,
+    })),
+  };
+}
+
 async function serveFile(request, response, path) {
   let size;
   try {
@@ -265,6 +346,7 @@ async function serveFile(request, response, path) {
 function parseArguments(argv) {
   const parsed = {
     spec: null, catalog: null, models: [], expressions: [], out: null, channel: "chromium", compile: false, only: false, probe: null,
+    fit: null, fitOut: null,
     timeoutMs: 1_200_000, maxTokens: 24, prompt: "Write one sentence about the sea.",
   };
   for (let index = 0; index < argv.length; index += 1) {
@@ -285,6 +367,8 @@ function parseArguments(argv) {
       parsed.probe = { selector, name: name ?? selector };
     }
     else if (flag === "--out") parsed.out = resolve(value);
+    else if (flag === "--fit") parsed.fit = resolve(value);
+    else if (flag === "--fit-out") parsed.fitOut = resolve(value);
     else if (flag === "--channel") parsed.channel = value;
     else if (flag === "--max-tokens") parsed.maxTokens = Number(value);
     else if (flag === "--prompt") parsed.prompt = value;
@@ -292,6 +376,7 @@ function parseArguments(argv) {
     else throw new Error(`unknown argument ${flag}`);
     index += 1;
   }
+  if ((parsed.fit === null) !== (parsed.fitOut === null)) throw new Error("--fit and --fit-out go together");
   if (!parsed.spec || !parsed.catalog) {
     throw new Error("usage: melatonin-app-check.mjs --spec RELEASE_SPEC.json --catalog CATALOG.json [--model ID]... [--expression EXPR]... [--out FILE]");
   }
