@@ -1321,6 +1321,8 @@ export class BrowserLoomRuntime<P extends LoomSteeringProgram = LoomSteeringProg
         ),
         sampling: settings.sampling,
         readoutTopK: request.options.topK,
+        readoutFamily: request.family === "units" ? undefined : request.family,
+        ...(request.layers === undefined ? {} : { readoutLayers: request.layers }),
         thinking: settings.thinking,
         generationSeat: this.session.is_base_model || request.options.raw ? null : node.role as ChatRole,
         generationRoleName: this.session.is_base_model || request.options.raw ? null : node.role_label,

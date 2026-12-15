@@ -14,7 +14,9 @@ import { MAX_OUTPUT_TOKEN_COUNT } from "@stdlogits/drowse/webui/lib/runtime/outp
 import { isRoleSlug } from "@stdlogits/drowse/webui/lib/roleSlug";
 import { type SteeringPositionSelection } from "@stdlogits/drowse/webui/lib/runtime/steeringPositions";
 
-export const BROWSER_EXACT_READOUT_TOP_K_CAPACITY = 8;
+/** The widest lens or SAE readout a token readout asks for (native's `top_k` in `[1, 256]`;
+ *  melatonin's lens read and SAE top-k are exact up to 256). */
+export const BROWSER_EXACT_READOUT_TOP_K_CAPACITY = 256;
 
 export type ChatRole = "system" | "user" | "assistant";
 
@@ -39,6 +41,10 @@ export interface GenerationPlan<P = unknown> extends SteeringPositionSelection {
   generationRoleName?: string | null;
   replay?: ReplayRequest | null;
   readoutTopK?: number;
+  /** A token readout's replay: the family whose readout the target token carries, live or not. */
+  readoutFamily?: "geometry" | "lens" | "sae";
+  /** That readout's R-lens layers (every fitted layer when absent). */
+  readoutLayers?: readonly number[];
   steeringExpression?: string | null;
   hookProgram?: P | null;
   measurementSpecialTokenIds?: readonly number[];

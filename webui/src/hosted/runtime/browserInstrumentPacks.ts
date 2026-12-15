@@ -69,6 +69,24 @@ export interface BrowserSaeFeature {
   readonly featureBias: number;
 }
 
+/** An installed SAE's weights, as `BrowserInstrumentRegistry.saeWeights` shares them. */
+export interface BrowserSaeWeights {
+  readonly source: string;
+  readonly layer: number;
+  readonly hiddenSize: number;
+  readonly featureCount: number;
+  readonly activation: "relu" | "jump_relu";
+  /** `[hidden, features]`, row-major. */
+  readonly encoder: Float32Array;
+  /** `[features, hidden]`, row-major. */
+  readonly decoder: Float32Array;
+  readonly encoderBias: Float32Array;
+  /** JumpReLU thresholds (zeros for a ReLU SAE). */
+  readonly threshold: Float32Array;
+  readonly decoderBias: Float32Array;
+  readonly subtractDecoderBias: boolean;
+}
+
 export interface BrowserJlensToken {
   readonly key: string;
   readonly word: string;
@@ -743,6 +761,27 @@ export class BrowserInstrumentRegistry {
     jlens.pinnedTokenIds.clear();
     for (const tokenId of pinned) jlens.pinnedTokenIds.add(tokenId);
     trimJlensDirectionCache(jlens);
+  }
+
+  /** The installed SAE's tensors as the pack holds them (`W_enc [d, d_sae]`, `W_dec [d_sae, d]`,
+   *  shared, not copied) for the live readout's resident encoder, or null without an SAE pack.
+   *  `subtractDecoderBias` is the pack's `apply_b_dec_to_input` (off for Gemma Scope 2). */
+  saeWeights(): BrowserSaeWeights | null {
+    const sae = this.sae;
+    if (sae === null) return null;
+    return {
+      source: sae.source,
+      layer: sae.layer,
+      hiddenSize: sae.hiddenSize,
+      featureCount: sae.featureCount,
+      activation: sae.activation,
+      encoder: sae.encoder,
+      decoder: sae.decoder,
+      encoderBias: sae.encoderBias,
+      threshold: sae.encoderThreshold,
+      decoderBias: sae.decoderBias,
+      subtractDecoderBias: sae.encoderInputBias === sae.decoderBias,
+    };
   }
 
   saeFeatureMetadata(): Record<string, { label: string | null; maxAct: number | null }> {

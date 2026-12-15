@@ -1002,7 +1002,7 @@ try {
         provenance: "captured",
         instruments: {
           ...(replayLive.geometry ? { geometry: { readings: {} } } : {}),
-          ...(replayLive.lens ? {
+          ...(replayLive.lens || plan.readoutFamily === "lens" ? {
             lens: {
               binding: { sources: { R: "fixture-jlens" }, steering: plan.steeringExpression ?? null },
               readings: {
@@ -1028,7 +1028,7 @@ try {
               },
             },
           } : {}),
-          ...(replayLive.sae ? {
+          ...(replayLive.sae || plan.readoutFamily === "sae" ? {
             sae: {
               binding: { source: "fixture-sae", steering: plan.steeringExpression ?? null, layer: 1 },
               readings: {
@@ -1047,8 +1047,8 @@ try {
           } : {}),
         },
         scores: {
-          ...(replayLive.lens ? { "jlens/yes": 0.8 } : {}),
-          ...(replayLive.sae ? { "sae/1": 2 } : {}),
+          ...(replayLive.lens || plan.readoutFamily === "lens" ? { "jlens/yes": 0.8 } : {}),
+          ...(replayLive.sae || plan.readoutFamily === "sae" ? { "sae/1": 2 } : {}),
         },
       });
       for (const [rawIndex, tokenId] of emitted.entries()) {
@@ -1107,8 +1107,9 @@ try {
   const replaySession = await exactReplayRuntime.request({
     service: "sessions", method: "get", args: [],
   });
-  // Lens and SAE token readouts replay the node with the family live, which melatonin does not
-  // serve yet: their rows say so, and a readout refuses before any replay runs.
+  // Lens and SAE token readouts replay the node with the family's readout on, which an engine
+  // without resident lens and SAE readouts cannot: their rows say so, and a readout refuses
+  // before any replay runs.
   assert.deepEqual(
     replaySession.instruments.filter((row) => row.capabilities.token_readout).map((row) => row.family),
     replaySession.instruments.map((row) => row.family).filter((family) => family !== "lens" && family !== "sae"),
@@ -1122,6 +1123,30 @@ try {
   }
   assert.equal(exactReplayEngine.plans.length, 0);
   assert.deepEqual(replayLive, { geometry: false, lens: false, sae: false });
+  // An engine that reads them (melatonin's resident readouts): the readout replays the node and
+  // asks the target token for the family's readout, over the resolved layers and width.
+  replayInstruments.configureReadouts({ lens: true, sae: true, release() {} });
+  {
+    assert.ok(replayInstruments.blocks().every((row) => row.capabilities.token_readout));
+    for (const family of ["lens", "sae"]) {
+      const readout = await exactReplayRuntime.request({
+        service: "instruments",
+        method: "tokenReadout",
+        args: [family, branchA.id, 0, { topK: 1, steered: false, raw: false, ...(family === "lens" ? { layers: "1" } : {}) }],
+      }, () => undefined);
+      assert.equal(readout.measurements.scope, "replay");
+      assert.equal(readout.measurements.provenance, "replayed");
+      assert.deepEqual(Object.keys(readout.measurements.instruments), [family]);
+      assert.deepEqual(Object.keys(readout.measurements.scores), [family === "lens" ? "jlens/yes" : "sae/1"]);
+      const plan = exactReplayEngine.plans.at(-1);
+      assert.equal(plan.readoutFamily, family);
+      assert.equal(plan.readoutTopK, 1);
+      assert.equal(plan.measurementTargetRawIndex, 0);
+      assert.deepEqual(plan.readoutLayers, family === "lens" ? [1] : undefined);
+    }
+  }
+  replayInstruments.configureReadouts(null);
+  exactReplayEngine.plans.length = 0;
   // Without the family's pack a readout answers native's not-installed refusal (404) before it
   // looks at layers: no R lens is `LensNotFittedError`, no SAE `SaeNotLoadedError`.
   {

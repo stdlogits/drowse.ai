@@ -20,7 +20,8 @@
 // attached probes' readings per token and in the reply's aggregate, as drowse's measurement
 // envelopes.
 //
-// Not served yet, and refused in their own words: live lens and SAE readouts.
+// The live R-lens and SAE readouts run on the loaded model's resident lens matrices and SAE
+// encoder (`residentReadouts.ts`), freed with the model.
 
 import type { RuntimeProgressEvent, RuntimeServiceRequest } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import type { WSGenerateRequest, WSServerMessage, WSSubmitRequest } from "@stdlogits/drowse/webui/lib/types";
@@ -62,6 +63,7 @@ import { sTokenResolver } from "../units/packSource";
 import { scoreSequences, type SequenceScoringRequest } from "./sequenceScoring";
 import { loadDrowseCore } from "../drowseCore";
 import { generationMeasurements, probeGateSource } from "./instrumentFamilies";
+import { ResidentReadouts } from "./residentReadouts";
 import type { ProbeRequest } from "@stdlogits/drowse/webui/lib/types";
 
 /** The slice of a `MelatoninRuntime` the backend drives (a test hands in a scripted one). */
@@ -110,6 +112,7 @@ export class MelatoninBackend implements BrowserModelBackend {
   private releaseDevice: (() => void) | null = null;
   private resolver: BrowserJlensRuntimeResolver | null = null;
   private instruments: BrowserInstrumentRuntime | null = null;
+  private readouts: ResidentReadouts | null = null;
   private performance: BrowserGenerationPerformance = { prefillTokensPerSecond: null, decodeTokensPerSecond: null };
   private readonly bound = new WeakMap<BrowserMelatoninSteering, Promise<CompiledMelatoninSteering>>();
   private readonly unavailableBlockSites = rejectingBlockSitesBackend(
@@ -146,10 +149,20 @@ export class MelatoninBackend implements BrowserModelBackend {
         : null;
       throwIfAborted(request.signal);
       this.blockSitesBackend = blockSites;
+      const readouts = runtime.model === undefined
+        ? null
+        : new ResidentReadouts(runtime.model, () => (this.compiler ?? compiler).instrumentRegistry());
+      this.readouts = readouts;
+      instruments?.configureReadouts(readouts === null ? null : {
+        lens: true,
+        sae: true,
+        release: (family) => readouts.release(family),
+      });
       // Gates on attached lens and SAE probes read them through their families on this model.
       compiler.setProbeGates(probeGateSource({
         compiler: () => this.compiler ?? compiler,
         model: runtime.model ?? null,
+        readouts: () => this.readouts,
       }));
       // Unit atoms compile from the core pack's neutral unit statistics and the loaded weights
       // (the compiler carries the source across manifold refreshes); the units service replaces
@@ -187,6 +200,7 @@ export class MelatoninBackend implements BrowserModelBackend {
       return { prefillTokensPerSecond: null, decodeTokensPerSecond: null };
     } catch (error) {
       try {
+        this.readouts?.free();
         runtime.free();
         this.clearLoadedState();
       } catch (cleanupError) {
@@ -198,6 +212,7 @@ export class MelatoninBackend implements BrowserModelBackend {
 
   async unload(): Promise<void> {
     this.releaseDevice?.();
+    this.readouts?.free();
     this.runtime?.free();
     this.clearLoadedState();
   }
@@ -346,7 +361,14 @@ export class MelatoninBackend implements BrowserModelBackend {
       streamGeneration: async (plan, onToken) => {
         this.stopRequested = false;
         const measurements = this.compiler === null ? null : await generationMeasurements(
-          { compiler: this.compiler, instruments: this.instruments, model: runtime.model ?? null, plan },
+          {
+            compiler: this.compiler,
+            instruments: this.instruments,
+            model: runtime.model ?? null,
+            plan,
+            readouts: this.readouts,
+            tokenText: (id) => runtime.decode([id]),
+          },
           runtime.specialTokenIds,
         );
         const result = await streamMelatoninGeneration(runtime, plan, onToken, () => this.stopRequested, measurements);
@@ -410,6 +432,7 @@ export class MelatoninBackend implements BrowserModelBackend {
     this.releaseDevice = null;
     this.resolver = null;
     this.instruments = null;
+    this.readouts = null;
     this.runtime = null;
     this.compiler = null;
     this.loom = null;
