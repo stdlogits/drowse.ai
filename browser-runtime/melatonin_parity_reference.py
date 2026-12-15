@@ -15,11 +15,18 @@ drowse-core Program from them in wasm), the program native ran as drowse-core's 
 browser runs exactly that program, and checks its own rebuild against it), the unit gates'
 constructor arguments, the tokens, and each forward's fed ids, gen_step, frame, gate scores and
 last-position logits. The neutral activations the whitener is fitted from go beside them, so wasm
-refits the same whitener.
+refits the same whitener. On a chat model, native restricted-choice scores (`score_choices`) under
+the off, vector and vector-prompt cases' steering join the reference.
 
-Usage: melatonin_parity_reference.py OUT_DIR [MODEL_ID ...]   (default: gpt2-base pythia-70m-base)
+With ``--units``, on a model with unit sites (gemma3, qwen3): native ``tap_token`` at the end of the
+off, vector and units cases' replies under their steering at rest, with the attention rows, the
+final token's logit cotangent and every layer's neuron and head attributions through it
+(``units-{taps,patterns,contrib}-ID.bin``), then the weight and vocabulary reads on fixed units
+and rows (``units-static-*.bin``), described by ``units.json``.
+
+Usage: melatonin_parity_reference.py OUT_DIR [MODEL_ID ...] [--units]   (default: gpt2-base pythia-70m-base)
 Then:  node webui/scripts/melatonin-model-check.mjs --parity pythia-70m-base=OUT_DIR/model-pythia-70m-base \
-           --parity pythia-70m-base=OUT_DIR/model-pythia-70m-base-source ...
+           --parity pythia-70m-base=OUT_DIR/model-pythia-70m-base-source --units ID=OUT_DIR/model-ID ...
 """
 
 from __future__ import annotations
@@ -39,6 +46,10 @@ ARGS.add_argument(
     "--program-cases", type=pathlib.Path, default=None,
     help="a JSON file whose `cases` carry `expr` and `program_json` (melatonin_app_compile_reference's "
     "output): run those programs as given, instead of the built-in cases, with thinking off",
+)
+ARGS.add_argument(
+    "--units", action="store_true",
+    help="also write the block-sites references (units.json and its .bin files) on a model with unit sites",
 )
 ARGS.add_argument("--prompt", default=None)
 ARGS.add_argument("--max-tokens", type=int, default=None)
@@ -100,6 +111,9 @@ CASES = [
     # Gemma 3 block the head's write reaches the residual through the post-attention norm, so the
     # gate's gram carries that norm's gain (native head_write_matrix; melatonin's normWeights).
     ("head-gated", "!head/L2h0@when:head/L1h1>0.5 + 2 c@when:head/L2h1<=1"),
+    # The browser runs `vector`'s program under position spans covering the prompt only, which
+    # fires exactly where `@prompt` does (native has no position spans).
+    ("vector-prompt", "4 a@prompt"),
 ]
 #: Curved `%` writes on an authored three-node open curve (drowse's tests/melatonin fixture: a
 #: periodic loop sits near its cut locus on a small model and is ill-conditioned in both
@@ -453,6 +467,160 @@ def run_case(
     }
 
 
+#: The block-sites references (`--units`): the replays whose anatomy taps, attention rows and
+#: unit contributions the browser's block-sites surface reproduces, and its static reads.
+UNIT_CASES = ("off", "vector", "units")
+
+
+def units_reference(session, model_dir: pathlib.Path, cases: list[dict]) -> dict | None:
+    """Native `tap_token` at the last position of each case's prompt and greedy reply (bar its
+    last token) under the case's steering, with eager attention for the patterns; the logit
+    cotangent of the reply's last token; each layer's neuron and head contributions through it
+    and the head write norms. Then the static reads on fixed units, rows and ids. Written beside
+    the reference as `units-*.bin`, described by `units.json`."""
+    from contextlib import nullcontext
+
+    from drowse.loom.node_replay import (
+        eager_attention, head_contributions, head_write_norms, neuron_contributions, tap_token,
+        unembed_cotangent,
+    )
+    from drowse.model.anatomy import layer_anatomy
+    from drowse.model.blocks import model_spec
+    from drowse.model.units import head_write_matrix
+
+    model = session.model
+    if model.config.model_type not in ("gemma3_text", "qwen3"):
+        return None
+    spec = model_spec(model)
+    n = spec.n_layers
+    by_id = {case["id"]: case for case in cases}
+    out: dict = {"cases": []}
+
+    def save(name: str, tensors) -> None:
+        np.concatenate([np.asarray(t.detach().float().cpu().numpy() if isinstance(t, torch.Tensor) else t, np.float32).reshape(-1) for t in tensors]).astype(np.float32).tofile(model_dir / f"units-{name}.bin")
+
+    for case_id in UNIT_CASES:
+        case = by_id.get(case_id)
+        if case is None:
+            continue
+        ids = list(case["ids"][0]) + list(case["tokens"][:-1])
+        position = len(ids) - 1
+        target = int(case["tokens"][-1])
+        scope = session.steering(case["expr"]) if case["expr"] else nullcontext()
+        with scope, eager_attention(spec, True), torch.no_grad():
+            taps = tap_token(
+                model, spec, torch.tensor([ids]), position, patterns=True,
+                steering=session._steering if case["expr"] else None,
+            )
+            g = unembed_cotangent(spec, taps.out[-1], target)
+            neurons = [neuron_contributions(b, g, taps.acts[l], taps.mlp_out[l]) for l, b in enumerate(spec.blocks)]
+            heads = [head_contributions(b, g, taps.z[l], taps.attn_out[l]) for l, b in enumerate(spec.blocks)]
+            norms = [head_write_norms(b, taps.z[l], taps.attn_out[l]) for l, b in enumerate(spec.blocks)]
+        # anatomyTapLayout: block_in | mid | out_pre | out | attn_o | mlp_o | act | z per layer.
+        save(f"taps-{case_id}", [
+            t for l in range(n) for t in (
+                taps.block_in[l], taps.mid[l], taps.out_pre[l], taps.out[l], taps.attn_out[l],
+                taps.mlp_out[l], taps.acts[l], taps.z[l],
+            )
+        ])
+        save(f"patterns-{case_id}", taps.patterns)
+        save(f"contrib-{case_id}", [g, *neurons, *heads, *norms])
+        out["cases"].append({"id": case_id, "ids": ids, "position": position, "target": target})
+
+    # Static reads on fixed units and rows, over the unsteered taps.
+    with torch.no_grad():
+        block = spec.blocks[1]
+        mlp = block.module.mlp
+        attn = block.module.self_attn
+        mo = block.mlp_out_norm.gain(device=torch.device("cpu")) if block.mlp_out_norm is not None else 1.0
+        mi = block.mlp_in_norm.gain(device=torch.device("cpu"))
+        ai = block.attn_in_norm.gain(device=torch.device("cpu"))
+        neuron, head = 3, 0
+        hd = block.attn.head_dim
+        group = head // (block.attn.n_heads // attn.config.num_key_value_heads)
+        unit = lambda v: v / v.norm().clamp_min(1e-12)  # noqa: E731
+        neuron_write = mo * mlp.down_proj.weight[:, neuron].float() * block.scale()
+        neuron_read = [unit(mi * mlp.gate_proj.weight[neuron].float()), unit(mi * mlp.up_proj.weight[neuron].float())]
+        head_write = head_write_matrix(layer_anatomy(block.module, block.layer, block.d_model), head).float()
+        head_read = [
+            ai * attn.q_proj.weight[head * hd:(head + 1) * hd].float(),
+            ai * attn.k_proj.weight[group * hd:(group + 1) * hd].float(),
+            ai * attn.v_proj.weight[group * hd:(group + 1) * hd].float(),
+        ]
+        save("static-units", [neuron_write, *neuron_read, head_write, *head_read])
+        off = np.fromfile(model_dir / "units-taps-off.bin", np.float32)
+        d = spec.d_model
+        stride = 6 * d + spec.d_ff + block.attn.n_heads * hd
+        rows = torch.tensor(np.stack([off[l * stride + 3 * d:l * stride + 4 * d] for l in (0, n // 2, n - 1)]))
+        normed = spec.final_norm.apply(rows).float()
+        unembed = spec.unembed.detach().float()
+        logits = normed @ unembed.T
+        top = torch.topk(logits, 8, dim=-1)
+        lse = torch.logsumexp(logits, dim=-1)
+        generator = torch.Generator().manual_seed(7)
+        factor = torch.randn(d, 4, generator=generator)
+        vocab_ids = torch.arange(0, 1000)
+        rows_times = (spec.final_norm.gain(device=torch.device("cpu")) * unembed[vocab_ids]) @ factor
+        g = torch.tensor(np.fromfile(model_dir / "units-contrib-off.bin", np.float32)[:d])
+        layers = [0, n - 1]
+        write_scores = []
+        read_scores = []
+        for layer in layers:
+            b = spec.blocks[layer]
+            gain = b.mlp_out_norm.gain(device=torch.device("cpu")) if b.mlp_out_norm is not None else 1.0
+            write_scores.append((g * gain) @ b.module.mlp.down_proj.weight.float() * b.scale())
+            gin = b.mlp_in_norm.gain(device=torch.device("cpu"))
+            for w in (b.module.mlp.gate_proj.weight.float(), b.module.mlp.up_proj.weight.float()):
+                rows_ = gin * w
+                read_scores.append((rows_ / rows_.norm(dim=1, keepdim=True).clamp_min(1e-12)) @ g)
+        save("static-vocab", [rows, top.values, top.indices.float(), lse, factor, rows_times])
+        save("static-scores", [*write_scores, *read_scores])
+    out["static"] = {
+        "layer": 1, "neuron": neuron, "head": head, "readout_layers": [0, n // 2, n - 1], "top_k": 8,
+        "factor_ids": 1000, "factor_width": 4, "score_layers": layers,
+    }
+    (model_dir / "units.json").write_text(json.dumps(out))
+    return out
+
+
+#: Restricted-choice scoring (`session.score_choices`): one user turn, an assistant prefix and its
+#: candidates, under the generation cases' steering (the browser runs each case's program).
+CHOICE_PREFIX = "I am feeling"
+CHOICES = [" great", " fine", " a bit tired", " wonderful today, thanks"]
+CHOICE_CASES = ("off", "vector", "vector-prompt")
+
+
+def choice_reference(session, cases: list[dict], prompt: str) -> list[dict]:
+    """Native choice scoring of CHOICES after CHOICE_PREFIX on a chat model, per steering case:
+    the scored sequences and cuts (`choice_sequences`) and each candidate's scores."""
+    from drowse.generation.scoring import choice_sequences
+
+    messages = [{"role": "user", "content": prompt}]
+    seqs, cuts = choice_sequences(
+        session.tokenizer, messages, CHOICES, assistant_prefix=CHOICE_PREFIX, system_prompt=None,
+        scene=session.scene_grammar,
+    )
+    out = []
+    by_id = {case["id"]: case for case in cases}
+    for case_id in CHOICE_CASES:
+        case = by_id.get(case_id)
+        if case is None:
+            continue
+        scores = session.score_choices(
+            messages, CHOICES, assistant_prefix=CHOICE_PREFIX, steering=case["expr"] or None,
+        )
+        out.append({
+            "id": case_id,
+            "seqs": seqs,
+            "cuts": cuts,
+            "choices": [
+                {"n_tokens": c.n_tokens, "sum_logprob": c.sum_logprob, "mean_logprob": c.mean_logprob}
+                for c in scores.choices
+            ],
+        })
+    return out
+
+
 def main() -> None:
     record_builder()
     names = ARGS.models
@@ -501,9 +669,14 @@ def main() -> None:
             except Exception as error:  # a case the model cannot run is reported, not fatal
                 print(f"{name} {case_id}: SKIPPED {type(error).__name__}: {error}", flush=True)
         capture = capture_reference(session, model_dir) if given is None else []
+        if ARGS.units and given is None:
+            units = units_reference(session, model_dir, cases)
+            print(f"{name} units: {'written' if units else 'no unit sites'}", flush=True)
+        choices = choice_reference(session, cases, prompt) if is_chat(name) and given is None else []
         reference = {
             "model": name, "prompt": prompt, "vocab": int(session.model.config.vocab_size),
             "neutral": neutral, "cases": cases, "capture": capture,
+            "choice_prefix": CHOICE_PREFIX, "choice_values": CHOICES, "choices": choices,
             "chat": is_chat(name), "thinking": None if given is None else False,
             "prompt_ids": cases[0]["ids"][0] if cases else session.tokenizer.encode(prompt),
         }
@@ -512,7 +685,7 @@ def main() -> None:
         linked = OUT / f"model-{name}-source"
         if linked.exists():
             for path in model_dir.iterdir():
-                if (path.suffix == ".bin" or path.name == "reference.json") and not (linked / path.name).exists():
+                if (path.suffix == ".bin" or path.name in ("reference.json", "units.json")) and not (linked / path.name).exists():
                     (linked / path.name).symlink_to(path)
         session.close()
         print(f"{name}: {len(cases)} cases in {time.time() - started:.1f}s", flush=True)

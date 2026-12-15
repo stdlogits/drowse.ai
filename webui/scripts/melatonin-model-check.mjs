@@ -5,7 +5,14 @@
 //                     logits-*.bin, neutral-*.bin); every case runs the program native ran (its
 //                     Program JSON), and its greedy tokens, frames, gen_steps, gate scores and logits
 //                     are compared with native drowse (torch CPU fp32); the wasm Composer's rebuild of
-//                     the program is compared with native's JSON.
+//                     the program is compared with native's JSON. Then position spans (`vector`'s
+//                     program spanned over the prompt against native `@prompt`), forced replay of
+//                     native's tokens and their teacher-forced scores against native's logits (errors
+//                     over the row's logit scale), and
+//                     template scoring against native `score_choices`.
+//   --units ID=DIR    the block-sites surface against `units.json` (the reference's `--units`): the
+//                     anatomy taps, attention rows and attributions of a replay, and the weight and
+//                     vocabulary reads.
 //   --perf ID=DIR     prefill and decode tokens per second and peak GPU memory, unsteered and under a
 //                     vector-plus-ablation program on every layer.
 //   --out FILE        the report as JSON (it is printed either way).
@@ -34,7 +41,7 @@ const vite = await createViteServer({
   // prebundle would move away from.
   optimizeDeps: { exclude: ["@stdlogits/drowse", "@stdlogits/melatonin"] },
 });
-const directories = [...options.parity, ...options.perf].map((entry) => entry.directory);
+const directories = [...options.parity, ...options.perf, ...options.units].map((entry) => entry.directory);
 const server = createHttpServer(async (request, response) => {
   try {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
@@ -61,7 +68,7 @@ const browser = await launchReleaseToolContext({
   channel: options.channel,
   args: releaseToolGpuArgs(),
 });
-const report = { browser: browser.version(), parity: [], perf: [] };
+const report = { browser: browser.version(), parity: [], perf: [], units: [] };
 let failed = false;
 try {
   const page = browser.page;
@@ -79,9 +86,13 @@ try {
     const result = await run("parity", index, profile(entry.id));
     report.parity.push({ id: entry.id, ...result });
     printParity(entry.id, result);
+    printReplay(result);
     printCapture(result);
     if (
       !result.promptIdsMatch ||
+      result.replay.some((item) => !item.forcedMatch || !(item.maxForcedErr <= 2e-5) ||
+        (item.teacherForcedErr !== null && !(item.teacherForcedErr <= 2e-5))) ||
+      result.choices.some((item) => !item.sequencesMatch || !(item.maxSumErr <= 1e-2)) ||
       result.cases.some((item) =>
         !item.tokensMatch || !item.framesMatch || !item.genStepsMatch || item.maxScoreErr > 1e-3 ||
         item.nativeBoundGates.length > 0) ||
@@ -99,6 +110,24 @@ try {
     });
     report.perf.push({ id: entry.id, ...result });
     printPerf(entry.id, result);
+  }
+  for (const [index, entry] of options.units.entries()) {
+    const result = await run("units", options.parity.length + options.perf.length + index, profile(entry.id));
+    report.units.push({ id: entry.id, ...result });
+    printUnits(entry.id, result);
+    if (result.refusal !== null) continue;
+    const s = result.static;
+    if (
+      result.cases.some((item) =>
+        Object.values(item.tapErr).some((err) => !(err <= 5e-3)) || !(item.patternMaxAbs <= 2e-3) ||
+        !(item.neuronRel <= 5e-3) || !(item.headRel <= 5e-3) || !(item.normRel <= 5e-3) ||
+        !item.topNeuronsMatch || !item.topHeadsMatch) ||
+      [s.neuronWrite, s.neuronRead, s.headWrite, s.headRead, s.gramRel, s.readoutRel, s.readoutLseRel,
+        s.tokenLogitsRel, s.tokenLseRel, s.rowsTimesRel, s.writeScoresRel, s.readScoresRel].some((err) => !(err <= 1e-3)) ||
+      !s.readoutIdsMatch
+    ) {
+      failed = true;
+    }
   }
 } finally {
   await browser.close();
@@ -131,6 +160,45 @@ function printParity(id, result) {
       (item.gatesFired === null ? "" : ` gates ${item.gatesFired}`),
     );
   }
+}
+
+function printReplay(result) {
+  for (const item of result.replay) {
+    console.log(
+      `  replay    ${item.id.padEnd(9)} forced ${item.forcedMatch ? "=" : "≠"} (${item.tokens}) ` +
+      `logprob |Δ|/max|logit| ≤ ${item.maxForcedErr.toExponential(1)}` +
+      (item.teacherForcedErr === null ? "" : ` teacher-forced ≤ ${item.teacherForcedErr.toExponential(1)}`),
+    );
+  }
+  for (const item of result.choices) {
+    console.log(
+      `  choices   ${item.id.padEnd(13)} sequences ${item.sequencesMatch ? "=" : "≠"} sum logprob ≤ ${item.maxSumErr.toExponential(1)}`,
+    );
+  }
+}
+
+function printUnits(id, result) {
+  if (result.refusal !== null) {
+    console.log(`${id} units (${result.adapter}): refused: ${result.refusal}`);
+    return;
+  }
+  console.log(`${id} units (${result.adapter})`);
+  const e = (value) => value.toExponential(1);
+  for (const item of result.cases) {
+    console.log(
+      `  ${item.id.padEnd(7)} taps ${Object.entries(item.tapErr).map(([key, value]) => `${key} ${e(value)}`).join(" ")}`,
+    );
+    console.log(
+      `          patterns |Δ| ≤ ${e(item.patternMaxAbs)} argmax ${item.patternArgmax}; neurons ${e(item.neuronRel)} ` +
+      `heads ${e(item.headRel)} norms ${e(item.normRel)} top neurons ${item.topNeuronsMatch ? "=" : "≠"} top heads ${item.topHeadsMatch ? "=" : "≠"}`,
+    );
+  }
+  const s = result.static;
+  console.log(
+    `  static  rows nw ${e(s.neuronWrite)} nr ${e(s.neuronRead)} hw ${e(s.headWrite)} hr ${e(s.headRead)} gram ${e(s.gramRel)}; ` +
+    `readout ids ${s.readoutIdsMatch ? "=" : "≠"} logits ${e(s.readoutRel)} lse ${e(s.readoutLseRel)}; token logits ${e(s.tokenLogitsRel)} ` +
+    `lse ${e(s.tokenLseRel)}; rows×F ${e(s.rowsTimesRel)}; write ${e(s.writeScoresRel)} read ${e(s.readScoresRel)}`,
+  );
 }
 
 function printCapture(result) {
@@ -181,13 +249,13 @@ async function serveFile(request, response, path) {
 
 function parseArguments(argv) {
   const parsed = {
-    parity: [], perf: [], out: null, channel: "chromium", timeoutMs: 600_000,
+    parity: [], perf: [], units: [], out: null, channel: "chromium", timeoutMs: 600_000,
     decodeTokens: 128, prefillTokens: 512, repeats: 3,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     const value = argv[index + 1];
-    if (flag === "--parity" || flag === "--perf") {
+    if (flag === "--parity" || flag === "--perf" || flag === "--units") {
       const [id, directory] = (value ?? "").split("=");
       if (!id || !directory) throw new Error(`${flag} takes ID=DIRECTORY`);
       parsed[flag.slice(2)].push({ id, directory: resolve(directory) });
@@ -199,6 +267,8 @@ function parseArguments(argv) {
     else throw new Error(`unknown argument ${flag}`);
     index += 1;
   }
-  if (parsed.parity.length + parsed.perf.length === 0) throw new Error("nothing to check: pass --parity or --perf");
+  if (parsed.parity.length + parsed.perf.length + parsed.units.length === 0) {
+    throw new Error("nothing to check: pass --parity, --perf or --units");
+  }
   return parsed;
 }

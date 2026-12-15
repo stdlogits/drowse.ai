@@ -13,6 +13,14 @@ import {
 } from "../src/hosted/runtime/melatonin/melatoninGeneration";
 import { MelatoninRuntime } from "../src/hosted/runtime/melatonin/melatoninRuntime";
 import { PreparedSteering, type SteeringModelPort, type UnitGatePort } from "../src/hosted/runtime/melatonin/steering";
+import { scoreSequences } from "../src/hosted/runtime/melatonin/sequenceScoring";
+import {
+  melatoninBlockSitesBackend,
+  melatoninBlockSpec,
+  melatoninReplayProgram,
+} from "../src/hosted/runtime/melatonin/blockSites";
+import { choiceSequences } from "../src/hosted/runtime/choiceScoring";
+import { anatomyTapLayout, f32Tensor } from "../src/hosted/runtime/modelBackend";
 
 type Control = {
   prompt: boolean; generated: boolean; thinking: boolean; response: boolean;
@@ -56,6 +64,32 @@ interface Reference {
   cases: ReferenceCase[];
   /** Native fitting capture: rendered ids, pooled position, and `capture-{index}.bin` ([layers, d]). */
   capture?: { index: number; ids: number[]; position: number; row: Parameters<MelatoninRuntime["prepareCaptureRows"]>[0][number] }[];
+  /** Native restricted-choice scoring (`session.score_choices`) under generation cases' steering. */
+  choice_prefix?: string;
+  choice_values?: string[];
+  choices?: { id: string; seqs: number[][]; cuts: number[]; choices: { n_tokens: number; sum_logprob: number; mean_logprob: number }[] }[];
+}
+
+/** Native's logprob of `token` under drowse's sampler at temperature 1 from the `index`th
+ *  forward's logits: the softmax renormalized over the top-`pool` candidates (drowse's default
+ *  pool of 1024), or -Infinity outside it. */
+function nativePoolLogprob(logits: Float32Array, index: number, vocab: number, token: number, pool = 1024): number {
+  const row = logits.subarray(index * vocab, (index + 1) * vocab);
+  const order = Array.from(row.keys()).sort((a, b) => row[b] - row[a] || a - b).slice(0, pool);
+  const top = row[order[0]];
+  let mass = 0;
+  for (const id of order) mass += Math.exp(row[id] - top);
+  return order.includes(token) ? row[token] - top - Math.log(mass) : Number.NEGATIVE_INFINITY;
+}
+
+/** Native's log-softmax of the `index`th forward's logits at `token`, in f64. */
+function nativeLogprob(logits: Float32Array, index: number, vocab: number, token: number): number {
+  const row = logits.subarray(index * vocab, (index + 1) * vocab);
+  let max = -Infinity;
+  for (const value of row) max = Math.max(max, value);
+  let total = 0;
+  for (const value of row) total += Math.exp(value - max);
+  return row[token] - max - Math.log(total);
 }
 
 /** An engine over `runtime` that captures each forward's last-position logits and prepares
@@ -181,12 +215,28 @@ export async function parity(base: string, options: { prefillChunk: number; cont
       whitener = fit.finish(1);
     }
     const cases = [];
+    const byId = new Map(reference.cases.map((entry) => [entry.id, entry]));
+    const compiledFor = async (entry: ReferenceCase | undefined): Promise<CompiledMelatoninSteering | null> => {
+      if (entry === undefined || entry.program_json == null) return null;
+      const units = new Map<string, UnitGatePort>();
+      for (const [probe, gate] of Object.entries(entry.unit_gates)) {
+        const match = /^(neuron|head)\/L(\d+)[nh](\d+)$/u.exec(probe)!;
+        const unit = { kind: match[1] as "neuron" | "head", layer: Number(match[2]), index: Number(match[3]) };
+        units.set(probe, (await runtime.unitGates(new Map([[probe, { unit, scale: gate.scale }]]))).get(probe)!);
+      }
+      return { program: core.Program.fromJson(entry.program_json), gates: { units } };
+    };
     for (const entry of reference.cases) {
+      // `vector-prompt` (native `4 a@prompt`) runs `vector`'s program under position spans over
+      // the prompt (browser position targeting, which native does not have): the same writes at
+      // the same positions.
+      const spanned = entry.id === "vector-prompt" && byId.has("vector");
+      const source = spanned ? byId.get("vector")! : entry;
       // The program native ran (its Program JSON) is the one executed here, so the engines are
       // compared on the same program; the wasm Composer's rebuild from native's PlanBuilder calls
       // is checked against it separately (byte-equal JSON, or its largest numeric difference).
-      const rebuilt = entry.calls.length === 0 ? null : buildProgram(core, entry.calls, whitener);
-      const program = entry.program_json == null ? rebuilt : core.Program.fromJson(entry.program_json);
+      const rebuilt = entry.calls.length === 0 || spanned ? null : buildProgram(core, entry.calls, whitener);
+      const program = source.program_json == null ? rebuilt : core.Program.fromJson(source.program_json);
       const composerJsonDiff = rebuilt === null || entry.program_json == null
         ? null
         : programJsonDiff(rebuilt.toJson(), entry.program_json);
@@ -219,6 +269,7 @@ export async function parity(base: string, options: { prefillChunk: number; cont
         thinkingProfile,
         sampling: { temperature: 0, max_tokens: entry.tokens.length },
         hookProgram: program === null ? null : compiled,
+        ...(spanned ? { position_spans: [[0, promptIds.length] as const] } : {}),
         onRawToken: (row) => { if (row.tokenId !== null) tokens.push(row.tokenId); },
       };
       const result = await streamMelatoninGeneration(run.engine, plan, () => {});
@@ -233,7 +284,11 @@ export async function parity(base: string, options: { prefillChunk: number; cont
       // an end-of-turn token it ran one forward more: the records compare over the browser's.
       const forwardsAligned = records.length === 0 || records.length === entry.forwards ||
         records.length === entry.forwards - 1;
-      const nativeFrames = entry.controls !== null && entry.controls > 1 ? entry.frames.slice(0, frames.length) : frames;
+      // Under spans a forward fires (`vector`'s one control) or is silent as a whole; native's
+      // fires where its `@prompt` control does.
+      const nativeFrames = spanned
+        ? entry.frames.slice(0, frames.length).map((frame) => frame.slice(1).some(Boolean))
+        : entry.controls !== null && entry.controls > 1 ? entry.frames.slice(0, frames.length) : frames;
       let scoreErr = 0;
       let scoresCompared = 0;
       records.forEach((record, index) => {
@@ -258,11 +313,12 @@ export async function parity(base: string, options: { prefillChunk: number; cont
         nativeForwards: entry.forwards,
         maxLogitRel: Math.max(...logitErr),
         firstLogitRel: logitErr[0],
-        framesMatch: JSON.stringify(frames) === JSON.stringify(nativeFrames),
-        genStepsMatch: program === null ||
+        framesMatch: JSON.stringify(spanned ? frames.map((frame) => frame.some(Boolean)) : frames) === JSON.stringify(nativeFrames),
+        genStepsMatch: program === null || spanned ||
           (forwardsAligned && JSON.stringify(genSteps) === JSON.stringify(entry.gen_steps.slice(0, genSteps.length))),
         composerJsonDiff,
-        gatesFired: entry.controls !== null && entry.controls > 1
+        spanned,
+        gatesFired: !spanned && entry.controls !== null && entry.controls > 1
           ? frames.slice(1).map((frame) => frame.slice(1).map(Number).join("")).join(" ")
           : null,
         scoresCompared,
@@ -272,6 +328,83 @@ export async function parity(base: string, options: { prefillChunk: number; cont
       });
       run.prepared?.free();
       program?.free();
+    }
+    // Forced replay: native's greedy tokens forced at temperature 1 (the loom's forks and joint
+    // logprobs), each emitted as forced with its sampler log-probability (drowse's top-1024 pool),
+    // against the same from native's logits; then the same tokens teacher-forced in one chunked pass under the
+    // steering at rest (template scoring's port), on cases whose controls all fire at rest.
+    const replay: { id: string; forcedMatch: boolean; tokens: number; maxForcedErr: number; teacherForcedErr: number | null }[] = [];
+    for (const id of ["off", "vector", "gated"]) {
+      const entry = byId.get(id);
+      if (entry === undefined) continue;
+      const compiled = await compiledFor(entry);
+      const nativeLogits = await fetchF32(`${base}/logits-${entry.id}.bin`);
+      const forced = entry.tokens.filter((token) => !runtime.stopTokenIds.has(token));
+      const rows: { tokenId: number | null; logprob?: number | null }[] = [];
+      await streamMelatoninGeneration(runtime, {
+        input,
+        thinking,
+        thinkingProfile,
+        sampling: { temperature: 1, top_p: 1, top_k: 0, max_tokens: forced.length, presence_penalty: 0, frequency_penalty: 0 },
+        replay: { forcedPrefixTokenIds: forced, scoreTokenIds: [...new Set(forced)].sort((a, b) => a - b) },
+        hookProgram: compiled,
+        onRawToken: (row) => { rows.push(row); },
+      }, () => {});
+      // Errors relative to the row's logit scale (pythia's logits run to the hundreds, so its
+      // f16 weights' absolute error does too).
+      const scale = (index: number) => {
+        let max = 1;
+        for (const value of nativeLogits.subarray(index * reference.vocab, (index + 1) * reference.vocab)) max = Math.max(max, Math.abs(value));
+        return max;
+      };
+      let maxForcedErr = 0;
+      rows.forEach((row, index) => {
+        maxForcedErr = Math.max(maxForcedErr, Math.abs((row.logprob ?? NaN) - nativePoolLogprob(nativeLogits, index, reference.vocab, forced[index])) / scale(index));
+      });
+      let teacherForcedErr: number | null = null;
+      if (id !== "gated") {
+        const [scores] = await scoreSequences(runtime, {
+          sequences: [[...promptIds, ...forced]],
+          cuts: [promptIds.length],
+          hookProgram: compiled,
+        });
+        teacherForcedErr = 0;
+        scores.forEach((value, index) => {
+          teacherForcedErr = Math.max(teacherForcedErr!, Math.abs(value - nativeLogprob(nativeLogits, index, reference.vocab, forced[index])) / scale(index));
+        });
+        if (scores.length !== forced.length) teacherForcedErr = Infinity;
+      }
+      replay.push({
+        id,
+        forcedMatch: rows.length === forced.length && rows.every((row, index) => row.tokenId === forced[index]),
+        tokens: forced.length,
+        maxForcedErr: Number.isNaN(maxForcedErr) ? Infinity : maxForcedErr,
+        teacherForcedErr,
+      });
+      (compiled?.program as Program | null | undefined)?.free();
+    }
+    // Template scoring: native's choice sequences rebuilt from the render (thinking off) and the
+    // tokenizer, each candidate scored teacher-forced under its case's steering at rest.
+    const choices: { id: string; sequencesMatch: boolean; maxSumErr: number }[] = [];
+    if (reference.choices?.length) {
+      const chat = { kind: "chat" as const, messages: [{ role: "user" as const, content: reference.prompt }] };
+      const renderIds = runtime.renderPrompt({ input: chat, thinking: false }).ids;
+      const { seqs, cuts } = choiceSequences(renderIds, (text) => runtime.tokenize(text), reference.choice_prefix!, reference.choice_values!);
+      for (const entry of reference.choices) {
+        const compiled = await compiledFor(byId.get(entry.id));
+        const scored = await scoreSequences(runtime, { sequences: seqs, cuts, hookProgram: compiled });
+        let maxSumErr = 0;
+        entry.choices.forEach((choice, index) => {
+          const sum = scored[index].reduce((a, b) => a + b, 0);
+          maxSumErr = Math.max(maxSumErr, scored[index].length === choice.n_tokens ? Math.abs(sum - choice.sum_logprob) : Infinity);
+        });
+        choices.push({
+          id: entry.id,
+          sequencesMatch: JSON.stringify(seqs) === JSON.stringify(entry.seqs) && JSON.stringify(cuts) === JSON.stringify(entry.cuts),
+          maxSumErr,
+        });
+        (compiled?.program as Program | null | undefined)?.free();
+      }
     }
     // Fitting capture: native's render, pooling position and every layer's pooled residual.
     const capture: { index: number; idsMatch: boolean; positionMatch: boolean; maxRel: number; error?: string }[] = [];
@@ -301,6 +434,8 @@ export async function parity(base: string, options: { prefillChunk: number; cont
       adapter: runtime.context.adapterName,
       promptIdsMatch: JSON.stringify(promptIds) === JSON.stringify(reference.prompt_ids),
       cases,
+      replay,
+      choices,
       capture,
     };
   } finally {
@@ -411,6 +546,199 @@ export async function perf(base: string, options: {
       loadMs,
       unsteered,
       steered: steeredResult,
+    };
+  } finally {
+    runtime.free();
+  }
+}
+
+interface UnitsReference {
+  cases: { id: string; ids: number[]; position: number; target: number }[];
+  static: {
+    layer: number; neuron: number; head: number; readout_layers: number[]; top_k: number;
+    factor_ids: number; factor_width: number; score_layers: number[];
+  };
+}
+
+/** The block-sites surface against native drowse (`units.json` from the reference's `--units`):
+ *  each case's replay at its last position under its program at rest, the anatomy taps, the
+ *  attention rows, and the logit attributions native's cotangent gives over the browser's taps
+ *  (values, and the units room's ranking of the strongest units); then the weight and vocabulary
+ *  reads on fixed units and rows. */
+export async function units(base: string, options: { prefillChunk: number; contextTokens: number }) {
+  const core = await loadDrowseCore();
+  const reference = await (await fetch(`${base}/reference.json`)).json() as Reference;
+  const runtime = await MelatoninRuntime.load(new HttpRangeWeightSource(base), {
+    maxSequence: options.contextTokens,
+    prefillChunkSize: options.prefillChunk,
+  });
+  try {
+    // A model without unit sites refuses them, as native does (it writes no units.json).
+    const { spec, refusal } = await melatoninBlockSpec(runtime.model, runtime.modelConfig);
+    if (spec === null) return { model: reference.model, adapter: runtime.context.adapterName, refusal };
+    const unitsReference = await (await fetch(`${base}/units.json`)).json() as UnitsReference;
+    const sites = melatoninBlockSitesBackend({
+      model: runtime.model,
+      context: runtime.context,
+      spec,
+      unitRefusal: null,
+      contextTokens: runtime.maxSequence,
+      prefillChunkSize: runtime.prefillChunkSize,
+    });
+    const L = runtime.model.info.num_layers;
+    const d = runtime.model.info.hidden_size;
+    const H = spec.nHeads;
+    const hd = spec.headDim;
+    const F = spec.dFF;
+    const layout = anatomyTapLayout(d, spec);
+    const byId = new Map(reference.cases.map((entry) => [entry.id, entry]));
+    const patternLayers = Array.from({ length: Math.min(L, 16) }, (_, layer) => layer);
+    const fields = ["blockIn", "mid", "outPre", "out", "attnO", "mlpO", "act", "z"] as const;
+    const widths = { blockIn: d, mid: d, outPre: d, out: d, attnO: d, mlpO: d, act: F, z: H * hd };
+    /** The strongest `k` units by |value|, ties by index (the room's ranking). */
+    const strongest = (values: ArrayLike<number>, k: number) =>
+      Array.from(values, (value, index) => [Math.abs(value), index] as const)
+        .sort((a, b) => b[0] - a[0] || a[1] - b[1]).slice(0, k).map(([, index]) => index);
+    const cases = [];
+    for (const entry of unitsReference.cases) {
+      const nativeCase = byId.get(entry.id)!;
+      const program = nativeCase.program_json == null ? null : core.Program.fromJson(nativeCase.program_json);
+      const replayProgram = melatoninReplayProgram(program === null ? null : { program, gates: {} });
+      const replay = await sites.openReplay({
+        program: replayProgram,
+        anatomyPosition: entry.position,
+        activity: null,
+        patternLayers,
+        tokenCount: entry.ids.length,
+      });
+      // The rest state: one forward under the frame native's hooks hold outside a decode loop.
+      await replay.forward({
+        tokenIds: Int32Array.from(entry.ids),
+        frame: replayProgram === null ? new Uint8Array(0) : Uint8Array.from(replayProgram.frame(false, false, 0, null)),
+      });
+      const result = await replay.finish();
+      const taps = result.anatomyTaps!.data;
+      const native = await fetchF32(`${base}/units-taps-${entry.id}.bin`);
+      const tapErr: Record<string, number> = {};
+      for (const field of fields) {
+        let worst = 0;
+        for (let layer = 0; layer < L; layer += 1) {
+          const at = layer * layout.stride + layout[field];
+          worst = Math.max(worst, rel(taps.subarray(at, at + widths[field]), native.subarray(at, at + widths[field])));
+        }
+        tapErr[field] = worst;
+      }
+      // Attention rows of every head on the captured layers.
+      const heads = patternLayers.flatMap((layer) => Array.from({ length: H }, (_, head) => ({ kind: "head" as const, layer, index: head, head })));
+      const rows = await sites.attentionRows(result.patterns!, heads.map(({ layer, head }) => ({ layer, head })));
+      const nativePatterns = await fetchF32(`${base}/units-patterns-${entry.id}.bin`);
+      const width = entry.position + 1;
+      let patternErr = 0;
+      let argmaxMatch = 0;
+      heads.forEach(({ layer, head }, n) => {
+        const mine = rows.data.subarray(n * width, (n + 1) * width);
+        const theirs = nativePatterns.subarray((layer * H + head) * width, (layer * H + head + 1) * width);
+        for (let j = 0; j < width; j += 1) patternErr = Math.max(patternErr, Math.abs(mine[j] - theirs[j]));
+        if (strongest(mine, 1)[0] === strongest(theirs, 1)[0]) argmaxMatch += 1;
+      });
+      await sites.release(result.patterns!);
+      // Attributions through native's cotangent over the browser's taps.
+      const contrib = await fetchF32(`${base}/units-contrib-${entry.id}.bin`);
+      const g = contrib.subarray(0, d);
+      const layers = Int32Array.from({ length: L }, (_, layer) => layer);
+      const gather = (field: (typeof fields)[number]) => {
+        const out = new Float32Array(L * widths[field]);
+        for (let layer = 0; layer < L; layer += 1) {
+          const at = layer * layout.stride + layout[field];
+          out.set(taps.subarray(at, at + widths[field]), layer * widths[field]);
+        }
+        return f32Tensor(out, [L, widths[field]]);
+      };
+      const gRows = f32Tensor(Float32Array.from({ length: L * d }, (_, i) => g[i % d]), [L, d]);
+      const neurons = await sites.neuronContributions(gRows, gather("act"), gather("mlpO"), layers);
+      const headValues = await sites.headContributions(gRows, gather("z"), gather("attnO"), layers);
+      const norms = await sites.headWriteNorms(gather("z"), gather("attnO"), layers);
+      const nativeNeurons = contrib.subarray(d, d + L * F);
+      const nativeHeads = contrib.subarray(d + L * F, d + L * F + L * H);
+      const nativeNorms = contrib.subarray(d + L * F + L * H, d + L * F + 2 * L * H);
+      cases.push({
+        id: entry.id,
+        tapErr,
+        patternMaxAbs: patternErr,
+        patternArgmax: `${argmaxMatch}/${heads.length}`,
+        neuronRel: rel(neurons.data, nativeNeurons),
+        headRel: rel(headValues.data, nativeHeads),
+        normRel: rel(norms.data, nativeNorms),
+        topNeuronsMatch: JSON.stringify(strongest(neurons.data, 10)) === JSON.stringify(strongest(nativeNeurons, 10)),
+        topHeadsMatch: JSON.stringify(strongest(headValues.data, 5)) === JSON.stringify(strongest(nativeHeads, 5)),
+      });
+      program?.free();
+    }
+    // Static reads.
+    const s = unitsReference.static;
+    const staticUnits = await fetchF32(`${base}/units-static-units.bin`);
+    const unit = [{ kind: "neuron" as const, layer: s.layer, index: s.neuron }];
+    const head = [{ kind: "head" as const, layer: s.layer, index: s.head }];
+    let at = 0;
+    const next = (n: number) => staticUnits.subarray(at, (at += n));
+    const unitRel = {
+      neuronWrite: rel((await sites.unitWeightRows("neuron_write", unit)).data, next(d)),
+      neuronRead: rel((await sites.unitWeightRows("neuron_read", unit)).data, next(2 * d)),
+      headWrite: rel((await sites.unitWeightRows("head_write", head)).data, next(d * hd)),
+      headRead: rel((await sites.unitWeightRows("head_read", head)).data, next(3 * hd * d)),
+    };
+    const vocab = await fetchF32(`${base}/units-static-vocab.bin`);
+    const R = s.readout_layers.length;
+    const k = s.top_k;
+    at = 0;
+    const readRows = f32Tensor(Float32Array.from(vocab.subarray(0, R * d)), [R, d]);
+    const nativeTopValues = vocab.subarray(R * d, R * d + R * k);
+    const nativeTopIds = Array.from(vocab.subarray(R * d + R * k, R * d + 2 * R * k), Math.round);
+    const nativeLse = vocab.subarray(R * d + 2 * R * k, R * d + 2 * R * k + R);
+    const factorAt = R * d + 2 * R * k + R;
+    const factor = vocab.subarray(factorAt, factorAt + d * s.factor_width);
+    const nativeRowsTimes = vocab.subarray(factorAt + d * s.factor_width, factorAt + d * s.factor_width + s.factor_ids * s.factor_width);
+    // Readout rows are final residuals: the lens read normalizes them itself.
+    const readout = await sites.vocabReadoutTopK(readRows, k);
+    const tokenLogits = await sites.vocabTokenLogits(readRows, { dtype: "i32", shape: [R, k], data: Int32Array.from(nativeTopIds) });
+    const rowsTimes = await sites.vocabRowsTimes({
+      kind: "unembed",
+      ids: Int32Array.from({ length: s.factor_ids }, (_, i) => i),
+      factor: f32Tensor(Float32Array.from(factor), [d, s.factor_width]),
+    });
+    const scores = await fetchF32(`${base}/units-static-scores.bin`);
+    const g = (await fetchF32(`${base}/units-contrib-off.bin`)).subarray(0, d);
+    const C = s.score_layers.length;
+    const x = f32Tensor(Float32Array.from({ length: C * d }, (_, i) => g[i % d]), [C, 1, d]);
+    const writeScores = await sites.layerWriteScores(x, Int32Array.from(s.score_layers));
+    const readScores = await sites.layerReadScores(x, Int32Array.from(s.score_layers));
+    const grams = await sites.headWriteGrams([{ layer: s.layer, head: s.head }]);
+    const nativeWrite = staticUnits.subarray(3 * d, 3 * d + d * hd);
+    const nativeGram = new Float32Array(hd * hd);
+    for (let a = 0; a < hd; a += 1) {
+      for (let c = 0; c < hd; c += 1) {
+        let sum = 0;
+        for (let i = 0; i < d; i += 1) sum += nativeWrite[i * hd + a] * nativeWrite[i * hd + c];
+        nativeGram[a * hd + c] = sum;
+      }
+    }
+    return {
+      model: reference.model,
+      adapter: runtime.context.adapterName,
+      refusal: null,
+      cases,
+      static: {
+        ...unitRel,
+        gramRel: rel(grams.data, nativeGram),
+        readoutIdsMatch: JSON.stringify(Array.from(readout.ids.data)) === JSON.stringify(nativeTopIds),
+        readoutRel: rel(readout.logits.data, nativeTopValues),
+        readoutLseRel: rel(readout.logSumExp.data, nativeLse),
+        tokenLogitsRel: rel(tokenLogits.logits.data, nativeTopValues),
+        tokenLseRel: rel(tokenLogits.logSumExp.data, nativeLse),
+        rowsTimesRel: rel(rowsTimes.data, nativeRowsTimes),
+        writeScoresRel: rel(writeScores.data, scores.subarray(0, C * F)),
+        readScoresRel: rel(readScores.data, scores.subarray(C * F, 3 * C * F)),
+      },
     };
   } finally {
     runtime.free();
