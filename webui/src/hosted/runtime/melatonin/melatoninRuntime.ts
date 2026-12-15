@@ -14,14 +14,25 @@ import {
   type WeightDtype,
   type WeightSource,
 } from "@stdlogits/melatonin";
+import { loadDrowseCore } from "../drowseCore";
 import { melatoninFailure } from "./errors";
 import type {
   CompiledMelatoninSteering,
   MelatoninForwardResult,
   MelatoninGenerationEngine,
 } from "./melatoninGeneration";
+import {
+  grammarName,
+  renderPromptIds,
+  seatStops,
+  type PromptFormat,
+  type PromptPlan,
+  type PromptRenderer,
+  type PromptTokenizer,
+  type RenderedPrompt,
+} from "./promptIds";
 import { PreparedSteering, type PreparedHooksPort, type SteeringModelPort } from "./steering";
-import type { WebLlmGenerationInput, WebLlmRuntimeCapabilities } from "../webLlmGeneration";
+import type { WebLlmRuntimeCapabilities } from "../webLlmGeneration";
 
 /** The weight formats a melatonin variant names in its identity. */
 export const MELATONIN_WEIGHT_FORMATS = ["safetensors-f16"] as const;
@@ -60,13 +71,14 @@ export class BlobWeightSource implements WeightSource {
 export interface TokenizerSettings {
   /** The id the tokenizer's post-processor prepends to a single sequence, if any. */
   bosTokenId: number | null;
-  /** The ids that end a generation: `eos_token_id` of the config and the generation config,
-   *  and the tokenizer config's `eos_token`. */
+  /** The ids that end a generation, as native drowse's `chat_eos_ids` takes them. */
   eosTokenIds: number[];
   /** Every added token marked special. */
   specialTokenIds: number[];
-  /** Whether the model ships no chat template (a base model: raw completion only). */
+  /** Whether the model ships no chat template (a base model: raw completion or markers). */
   baseModel: boolean;
+  /** Every added token's id by its content (a special prompt segment's lookup). */
+  addedTokens: ReadonlyMap<string, number>;
 }
 
 interface TokenizerJson {
@@ -78,6 +90,11 @@ interface TokenizerJson {
   } | null;
   model?: { vocab?: Record<string, number> };
 }
+
+/** Added tokens native drowse stops on wherever they appear (`drowse.model.chat._EOT_TOKEN_NAMES`). */
+const END_OF_TURN_TOKENS = new Set([
+  "<end_of_turn>", "<|endoftext|>", "<|end|>", "<|eot_id|>", "<turn|>", "<|im_end|>",
+]);
 
 export function tokenizerSettings(
   tokenizerJson: string,
@@ -101,10 +118,15 @@ export function tokenizerSettings(
   }
   const ids = (value: unknown): number[] =>
     typeof value === "number" ? [value] : Array.isArray(value) ? value.filter((entry) => typeof entry === "number") : [];
-  const eos = new Set<number>([
-    ...ids((JSON.parse(config) as { eos_token_id?: unknown }).eos_token_id),
-    ...ids(generationConfig === null ? undefined : (JSON.parse(generationConfig) as { eos_token_id?: unknown }).eos_token_id),
-  ]);
+  // Native drowse's stop ids (`chat_eos_ids`): the generation config's EOS (HF reads
+  // generation_config.json when the checkpoint has one, and only then falls back to config.json),
+  // the tokenizer's EOS token, and every added token named as an end of turn.
+  const eos = new Set<number>(ids(
+    (JSON.parse(generationConfig ?? config) as { eos_token_id?: unknown }).eos_token_id,
+  ));
+  for (const token of tokenizer.added_tokens ?? []) {
+    if (END_OF_TURN_TOKENS.has(token.content)) eos.add(token.id);
+  }
   const tokenizerConfiguration = tokenizerConfig === null
     ? {}
     : JSON.parse(tokenizerConfig) as { eos_token?: unknown; chat_template?: unknown };
@@ -123,11 +145,15 @@ export function tokenizerSettings(
     eosTokenIds: [...eos].sort((a, b) => a - b),
     specialTokenIds: (tokenizer.added_tokens ?? []).filter((token) => token.special).map((token) => token.id),
     baseModel: tokenizerConfiguration.chat_template == null && chatTemplate === null,
+    addedTokens: new Map((tokenizer.added_tokens ?? []).map((token) => [token.content, token.id])),
   };
 }
 
 export interface MelatoninLoadOptions {
   weightDtype?: WeightDtype;
+  /** The catalog's word on whether the model is a base model, over what its tokenizer files say
+   *  (Qwen3.5-2B-Base ships a chat template; the lock runs it as a base model). */
+  baseModel?: boolean;
   /** The session's `max_seq`: the context profile's tokens. */
   maxSequence: number;
   prefillChunkSize: number;
@@ -151,6 +177,10 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
   readonly vocabSize: number;
   readonly stopTokenIds: ReadonlySet<number>;
   readonly specialTokenIds: readonly number[];
+  readonly baseModel: boolean;
+  /** How a chat input renders, or null when drowse-core has no grammar for this family. */
+  readonly promptFormat: PromptFormat | null;
+  private readonly promptTokenizer: PromptTokenizer;
   private prepared: { compiled: CompiledMelatoninSteering; steering: PreparedSteering } | null = null;
   private freed = false;
 
@@ -162,10 +192,23 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     readonly maxSequence: number,
     readonly prefillChunkSize: number,
     readonly context: MelatoninContext,
+    private readonly renderer: PromptRenderer,
+    baseModel: boolean,
   ) {
     this.vocabSize = model.info.vocab_size;
     this.stopTokenIds = new Set(settings.eosTokenIds);
     this.specialTokenIds = settings.specialTokenIds;
+    this.baseModel = baseModel;
+    const grammar = baseModel ? null : grammarName(model.info.model_type);
+    const builtin = grammar === null ? null : renderer.builtinGrammar(grammar);
+    this.promptFormat = baseModel
+      ? { kind: "markers" }
+      : builtin == null ? null : { kind: "grammar", grammar: builtin };
+    this.promptTokenizer = {
+      encode: (text) => tokenizer.encode(text),
+      tokenId: (content) => settings.addedTokens.get(content) ?? null,
+      bosTokenId: settings.bosTokenId,
+    };
   }
 
   /** Load the model `source` holds (`config.json`, its safetensors and `tokenizer.json`, with the
@@ -194,6 +237,7 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
       await optional("chat_template.jinja"),
     );
     const tokenizer = Tokenizer.fromJson(await source.readText("tokenizer.json"));
+    const core = await loadDrowseCore();
     options.signal?.throwIfAborted();
     let model: MelatoninModel;
     try {
@@ -217,6 +261,8 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
         maxSequence,
         Math.min(options.prefillChunkSize, maxSequence),
         context,
+        core,
+        options.baseModel ?? settings.baseModel,
       );
     } catch (error) {
       model.free();
@@ -232,16 +278,20 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     return this.model.info.num_layers;
   }
 
-  /** The prompt's token ids. Raw completion only: a chat prompt waits for drowse-core's renderer,
-   *  which owns every chat template, role and scene rule. */
-  promptTokenIds(input: WebLlmGenerationInput): number[] {
-    if (input.kind !== "raw") {
-      throw Object.assign(new Error("Chat prompts do not render on melatonin yet; use raw completion"), {
-        code: "PROMPT_RENDERER_UNAVAILABLE", status: 422, recoverable: false,
-      });
+  /** A generation's prompt ids, rendered by drowse-core (`promptIds.ts`). */
+  renderPrompt(plan: PromptPlan): RenderedPrompt {
+    if (plan.input.kind === "chat" && this.promptFormat === null) {
+      throw Object.assign(
+        new Error(`drowse-core has no turn grammar for ${this.model.info.model_type}; use raw completion`),
+        { code: "PROMPT_RENDERER_UNAVAILABLE", status: 422, recoverable: false },
+      );
     }
-    const ids = this.tokenizer.encode(input.prompt);
-    return this.settings.bosTokenId === null ? ids : [this.settings.bosTokenId, ...ids];
+    return renderPromptIds(plan, this.promptFormat ?? { kind: "markers" }, this.renderer, this.promptTokenizer);
+  }
+
+  /** What generating into `plan`'s seat stops on: `stop`, and the user seat's close. */
+  stopStrings(plan: PromptPlan, stop: readonly string[]): string[] {
+    return this.promptFormat === null ? [...stop] : seatStops(plan, this.promptFormat, this.renderer, stop);
   }
 
   tokenize(text: string): number[] {

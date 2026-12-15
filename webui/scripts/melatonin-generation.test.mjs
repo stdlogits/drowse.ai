@@ -88,9 +88,9 @@ function engineFor(model, PreparedSteering, { chunk = 2, maxSequence = 64 } = {}
     prefillChunkSize: chunk,
     stopTokenIds: new Set([EOS]),
     specialTokenIds: [EOS],
-    promptTokenIds(input) {
-      assert.equal(input.kind, "raw");
-      return encode(input.prompt);
+    renderPrompt(plan) {
+      assert.equal(plan.input.kind, "raw");
+      return { ids: encode(plan.input.prompt), thinking: false };
     },
     decode,
     resetSession() { model.resets = (model.resets ?? 0) + 1; },
@@ -308,6 +308,96 @@ try {
     assert.deepEqual([other.code, other.status, other.recoverable], ["MODEL_LOAD_FAILED", 500, false]);
     const coded = Object.assign(new Error("x"), { code: "KEEP", status: 409 });
     assert.equal(errors.melatoninFailure(coded, "OTHER"), coded);
+  }
+
+  // Prompt ids: drowse-core's segments, a special one as its single id, the rest tokenized one by
+  // one; the post-processor's BOS only when the render asks for special tokens; the last
+  // segment's thinking state is decode's.
+  {
+    const prompts = await server.ssrLoadModule("/src/hosted/runtime/melatonin/promptIds.ts");
+    const added = new Map([["<bos>", 2], ["<start_of_turn>", 105], ["<end_of_turn>", 106]]);
+    const tokenizer = {
+      encode: (text) => [...text].map((char) => 1000 + char.codePointAt(0)),
+      tokenId: (content) => added.get(content) ?? null,
+      bosTokenId: 2,
+    };
+    const grammar = core.builtinGrammar("gemma3");
+    const format = { kind: "grammar", grammar };
+    const chat = {
+      input: { kind: "chat", messages: [{ role: "system", content: "Be brief." }, { role: "user", content: "Hi" }] },
+    };
+    const rendered = prompts.renderPromptIds(chat, format, core, tokenizer);
+    const text = (value) => [...value].map((char) => 1000 + char.codePointAt(0));
+    assert.deepEqual(rendered.ids, [2, 105, ...text("user\nBe brief.\n\nHi"), 106, ...text("\n"), 105, ...text("model\n")]);
+    assert.equal(rendered.thinking, false);
+    // A cast label heads its turn, and generating into the user seat opens that seat.
+    const cast = prompts.renderPromptIds({
+      input: { kind: "chat", messages: [{ role: "user", content: "Hi", name: "alice" }, { role: "assistant", content: "Yo", name: "bob" }] },
+      generationSeat: "user",
+      generationRoleName: "alice",
+    }, format, core, tokenizer);
+    assert.deepEqual(cast.ids.slice(-1 - "alice\n".length), [105, ...text("alice\n")]);
+    // A base model's markers render takes the post-processor's BOS; raw text takes it too.
+    assert.deepEqual(prompts.renderPromptIds(chat, { kind: "markers" }, core, tokenizer).ids.slice(0, 1), [2]);
+    assert.deepEqual(prompts.renderPromptIds({ input: { kind: "raw", prompt: "ab" } }, format, core, tokenizer).ids, [2, ...text("ab")]);
+    assert.deepEqual(
+      prompts.renderPromptIds({ input: { kind: "raw", prompt: "ab" } }, format, core, { ...tokenizer, bosTokenId: null }).ids,
+      text("ab"),
+    );
+    // A special segment the vocabulary lacks, and a system message after the first, refuse.
+    assert.throws(
+      () => prompts.renderPromptIds(chat, format, core, { ...tokenizer, tokenId: () => null }),
+      (error) => error.code === "PROMPT_SPECIAL_TOKEN_UNKNOWN" && error.status === 422,
+    );
+    assert.throws(
+      () => prompts.renderPromptIds({
+        input: { kind: "chat", messages: [{ role: "user", content: "a" }, { role: "system", content: "b" }] },
+      }, format, core, tokenizer),
+      (error) => error.code === "SCENE_RENDER_UNSUPPORTED",
+    );
+    // Qwen3's think pair arrives as single ids: thinking off pre-fills an empty block, thinking on
+    // leaves the turn open for the model's own `<think>`; decode starts in the response either way.
+    const qwen = { kind: "grammar", grammar: core.builtinGrammar("qwen3") };
+    const qwenTokenizer = {
+      ...tokenizer,
+      tokenId: (content) => ({ "<|im_start|>": 151644, "<|im_end|>": 151645, "<think>": 151667, "</think>": 151668 })[content] ?? null,
+    };
+    const hi = { kind: "chat", messages: [{ role: "user", content: "Hi" }] };
+    const off = prompts.renderPromptIds({ input: hi, thinking: false }, qwen, core, qwenTokenizer);
+    const on = prompts.renderPromptIds({ input: hi, thinking: true }, qwen, core, qwenTokenizer);
+    assert.deepEqual(off.ids.slice(-6), [151667, ...text("\n\n"), 151668, ...text("\n\n")]);
+    assert.ok(!on.ids.includes(151667));
+    assert.equal(off.thinking, false);
+    assert.equal(on.thinking, false);
+    // Gemma 3's seats share one close, which EOS already ends on: no seat adds a stop string.
+    assert.deepEqual(prompts.seatStops({ input: chat.input, generationSeat: "user" }, format, core, ["x"]), ["x"]);
+    assert.deepEqual(prompts.seatStops({ input: chat.input }, format, core, ["x"]), ["x"]);
+    assert.equal(prompts.grammarName("gemma3_text"), "gemma3");
+    assert.equal(prompts.grammarName("gpt2"), null);
+  }
+
+  // Stop ids follow native drowse's `chat_eos_ids`: the generation config's EOS when the checkpoint
+  // has one (config.json's only without it), the tokenizer's EOS and every end-of-turn token; BOS is
+  // what the post-processor's template prepends.
+  {
+    const { tokenizerSettings } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/melatoninRuntime.ts");
+    const tokenizerJson = JSON.stringify({
+      added_tokens: [
+        { id: 1, content: "<eos>", special: true },
+        { id: 2, content: "<bos>", special: true },
+        { id: 106, content: "<end_of_turn>", special: true },
+      ],
+      post_processor: { type: "TemplateProcessing", single: [{ SpecialToken: { id: "<bos>" } }, { Sequence: { id: "A" } }] },
+      model: { vocab: {} },
+    });
+    const gemma = tokenizerSettings(tokenizerJson, JSON.stringify({ eos_token: "<end_of_turn>", chat_template: "x" }), JSON.stringify({ eos_token_id: 1 }), JSON.stringify({ top_k: 64 }), null);
+    assert.deepEqual(gemma.eosTokenIds, [106]);
+    assert.equal(gemma.bosTokenId, 2);
+    assert.equal(gemma.baseModel, false);
+    assert.equal(gemma.addedTokens.get("<end_of_turn>"), 106);
+    const bare = tokenizerSettings(tokenizerJson, null, JSON.stringify({ eos_token_id: 1 }), null, null);
+    assert.deepEqual(bare.eosTokenIds, [1, 106]);
+    assert.equal(bare.baseModel, true);
   }
 
   console.log("melatonin generation: ok");

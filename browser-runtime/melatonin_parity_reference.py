@@ -13,7 +13,7 @@ GPT-2 has a second copy, ``model-gpt2-browser``, with ``wpe.weight`` flattened: 
 loader (v0.3.1) uploads every 2-D tensor as a matrix, and its GPT-2 graph then finds no position
 embedding.
 
-Usage: melatonin_parity_reference.py OUT_DIR [gpt2|pythia ...]
+Usage: melatonin_parity_reference.py OUT_DIR [gpt2|pythia|gemma3 ...]
 Then:  node webui/scripts/melatonin-model-check.mjs --parity pythia-70m-base=OUT_DIR/model-pythia \
            --parity gpt2-base=OUT_DIR/model-gpt2-browser
 """
@@ -46,6 +46,10 @@ MODELS = {
     "pythia": "models--EleutherAI--pythia-70m",
     "gemma3": "models--google--gemma-3-270m",
 }
+#: Chat models: their prompt goes through the chat template, and their tokenizer files come from
+#: the hosted repository at the locked revision (gemma3-270m-instruct's tokenizer.json is
+#: byte-identical to gemma3-1b-instruct's; the base checkpoint's weights stand in for -it's).
+CHAT_TOKENIZERS = {"gemma3": "models--stdlogits--drowse-web-gemma3-1b"}
 PROMPT = "Hello there, how are you doing today?"
 CASES = [
     ("off", ""),
@@ -194,6 +198,12 @@ def f16_copy(name: str) -> pathlib.Path:
     for path in snapshot.iterdir():
         if path.suffix in (".json", ".jinja", ".model", ".txt") and path.is_file():
             shutil.copy(path.resolve(), target / path.name)
+    if name in CHAT_TOKENIZERS:
+        pinned = pathlib.Path(glob.glob(os.path.expanduser(
+            f"~/.cache/huggingface/hub/{CHAT_TOKENIZERS[name]}/snapshots/*"))[0])
+        for file in ("tokenizer.json", "tokenizer_config.json"):
+            (target / file).unlink(missing_ok=True)
+            shutil.copy((pinned / file).resolve(), target / file)
     tensors = load_file(str(snapshot / "model.safetensors"))
     # HF's causal-mask buffers (gpt2 `attn.bias`/`attn.masked_bias`, GPT-NeoX's U8
     # `attention.bias`) are not weights: melatonin refuses a U8 tensor, and the model rebuilds them.
@@ -211,7 +221,7 @@ def f16_copy(name: str) -> pathlib.Path:
     return target
 
 
-def run_case(session, expr: str, model_dir: pathlib.Path, case_id: str, max_tokens: int) -> dict:
+def run_case(session, expr: str, model_dir: pathlib.Path, case_id: str, max_tokens: int, chat: bool) -> dict:
     model = session.model
     manager = session._steering
     ids: list[list[int]] = []
@@ -249,10 +259,10 @@ def run_case(session, expr: str, model_dir: pathlib.Path, case_id: str, max_toke
         if expr:
             with session.steering(expr):
                 program = manager.plan.program
-                result = session.generate(PROMPT, raw=True, stateless=True, sampling=sampling)
+                result = session.generate(PROMPT, raw=not chat, stateless=True, sampling=sampling)
                 gates = unit_gate_args(session, program)
         else:
-            result = session.generate(PROMPT, raw=True, stateless=True, sampling=sampling)
+            result = session.generate(PROMPT, raw=not chat, stateless=True, sampling=sampling)
     finally:
         del manager.begin_forward
         for handle in handles:
@@ -290,14 +300,15 @@ def main() -> None:
         cases = []
         for case_id, expr in CASES:
             try:
-                cases.append(run_case(session, expr, model_dir, case_id, 32))
+                cases.append(run_case(session, expr, model_dir, case_id, 32, name in CHAT_TOKENIZERS))
                 print(f"{name} {case_id}: {cases[-1]['text']!r}", flush=True)
             except Exception as error:  # a case the model cannot run is reported, not fatal
                 print(f"{name} {case_id}: SKIPPED {type(error).__name__}: {error}", flush=True)
         reference = {
             "model": name, "prompt": PROMPT, "vocab": int(session.model.config.vocab_size),
             "neutral": neutral, "cases": cases,
-            "prompt_ids": session.tokenizer.encode(PROMPT),
+            "chat": name in CHAT_TOKENIZERS,
+            "prompt_ids": cases[0]["ids"][0] if cases else session.tokenizer.encode(PROMPT),
         }
         (model_dir / "reference.json").write_text(json.dumps(reference))
         browser = OUT / f"model-{name}-browser"

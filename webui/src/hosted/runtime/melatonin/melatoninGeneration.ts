@@ -19,6 +19,7 @@ import {
   samplerLogprobForToken,
   type DrowseSamplerResult,
 } from "./drowseSampler";
+import type { PromptPlan, RenderedPrompt } from "./promptIds";
 import type { PreparedHooksPort, PreparedSteering, SteeringGateBindings, SteeringProgramPort, TensorReadPort } from "./steering";
 import {
   applyOutputTokenLimit,
@@ -35,7 +36,6 @@ import {
   type ClassifiedGenerationRow,
   type ResponseLogprobRow,
   type WebLlmGeneratedToken,
-  type WebLlmGenerationInput,
   type WebLlmGenerationPlan,
   type WebLlmGenerationResult,
   type WebLlmGenerationUsage,
@@ -76,7 +76,10 @@ export interface MelatoninGenerationEngine {
   readonly stopTokenIds: ReadonlySet<number>;
   /** The ids a reply's mean logprob leaves out. */
   readonly specialTokenIds: readonly number[];
-  promptTokenIds(input: WebLlmGenerationInput): number[];
+  /** The prompt's ids and the thinking state decode starts in (drowse-core's render). */
+  renderPrompt(plan: PromptPlan): RenderedPrompt;
+  /** What generating into the plan's seat stops on, `stop` included. */
+  stopStrings?(plan: PromptPlan, stop: readonly string[]): string[];
   decode(tokenIds: readonly number[]): string;
   resetSession(): void;
   forward(
@@ -115,7 +118,8 @@ export async function streamMelatoninGeneration(
     );
   }
   throwIfAborted(plan.signal);
-  const promptIds = engine.promptTokenIds(plan.input);
+  const rendered = engine.renderPrompt(plan);
+  const promptIds = rendered.ids;
   if (promptIds.length === 0) {
     throw generationError("EMPTY_PROMPT", "A generation needs at least one prompt token");
   }
@@ -138,8 +142,10 @@ export async function streamMelatoninGeneration(
   const returnTopK = sampling.return_top_k ?? 0;
   const topLogprobCount = Math.max(returnTopK, replayRequested ? 32 : 0, 1);
   const sampler = new DrowseSampler(samplingParams(sampling), engine.vocabSize);
-  const thinking = new ThinkingStreamState(plan.thinking ? plan.thinkingProfile ?? null : null);
-  const stopBuffer = new ResponseStopBuffer(sampling.stop ?? []);
+  const thinking = new ThinkingStreamState(plan.thinking && plan.thinkingProfile
+    ? { ...plan.thinkingProfile, startsInThinking: rendered.thinking }
+    : null);
+  const stopBuffer = new ResponseStopBuffer(engine.stopStrings?.(plan, sampling.stop ?? []) ?? sampling.stop ?? []);
   const steering = plan.hookProgram?.program
     ? await engine.prepareSteering(plan.hookProgram)
     : null;

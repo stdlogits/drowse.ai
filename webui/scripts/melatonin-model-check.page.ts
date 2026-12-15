@@ -40,6 +40,8 @@ interface ReferenceCase {
 interface Reference {
   model: string;
   prompt: string;
+  /** The prompt is a user turn through the chat template, not raw text. */
+  chat?: boolean;
   prompt_ids: number[];
   vocab: number;
   neutral: Record<string, { rows: number; dim: number }>;
@@ -121,7 +123,10 @@ export async function parity(base: string, options: { prefillChunk: number; cont
     prefillChunkSize: options.prefillChunk,
   });
   try {
-    const promptIds = runtime.promptTokenIds({ kind: "raw", prompt: reference.prompt });
+    const input: MelatoninGenerationPlan["input"] = reference.chat
+      ? { kind: "chat", messages: [{ role: "user", content: reference.prompt }] }
+      : { kind: "raw", prompt: reference.prompt };
+    const promptIds = runtime.renderPrompt({ input }).ids;
     const fit = new core.WhitenerFit();
     const init = reference.cases.flatMap((entry) => entry.calls).find((call) => call.op === "init") as
       | Extract<Call, { op: "init" }>
@@ -146,7 +151,7 @@ export async function parity(base: string, options: { prefillChunk: number; cont
       const run = recordingEngine(runtime);
       const tokens: number[] = [];
       const plan: MelatoninGenerationPlan = {
-        input: { kind: "raw", prompt: reference.prompt },
+        input,
         sampling: { temperature: 0, max_tokens: entry.tokens.length },
         hookProgram: program === null ? null : compiled,
         onRawToken: (row) => { if (row.tokenId !== null) tokens.push(row.tokenId); },
@@ -266,13 +271,13 @@ export async function perf(base: string, options: {
       const prefill: number[] = [];
       runtime.resetPoolPeak();
       for (let repeat = 0; repeat < options.repeats + 1; repeat += 1) {
-        const longRun = recordingEngine(runtime, { promptTokenIds: () => longPrompt });
+        const longRun = recordingEngine(runtime, { renderPrompt: () => ({ ids: longPrompt, thinking: false }) });
         const pre = await streamMelatoninGeneration(longRun.engine, {
           input: { kind: "raw", prompt: "" },
           sampling: { temperature: 0, max_tokens: 1 },
           hookProgram,
         }, () => {});
-        const shortRun = recordingEngine(runtime, { promptTokenIds: () => shortPrompt });
+        const shortRun = recordingEngine(runtime, { renderPrompt: () => ({ ids: shortPrompt, thinking: false }) });
         const dec = await streamMelatoninGeneration(shortRun.engine, {
           input: { kind: "raw", prompt: "" },
           sampling: { temperature: 0, max_tokens: options.decodeTokens, logit_bias: noStop },
