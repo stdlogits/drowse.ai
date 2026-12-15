@@ -36,7 +36,7 @@ try {
   assert.ok(html.includes(`Each model is ${range}`), `FAQ states ${range}`);
   const modelsSection = html.match(/<section class="models[\s\S]*?<\/section>\s*<section class="guide/)[0];
   assert.doesNotMatch(modelsSection, /GB/, "the model roster stays free of download sizes");
-  assert.match(html, /Gemma 3 270M runs at full precision, so its download is larger than Gemma 3 1B’s\.|Gemma 3 270M runs at full precision, so its download is larger than Gemma 3 1B&#39;s\.|Gemma 3 270M runs at full precision, so its download is larger than Gemma 3 1B's\./);
+  assert.match(html, /Gemma 3 270M keeps 16-bit weights where the larger models use 4-bit, so its download is nearly the size of Gemma 3 1B(?:’|&#39;|')s\./);
 
   // The prerendered requirement is neutral and visible; the WebGPU probe only replaces it.
   assert.match(html, /<span class="requirement[^"]*" data-webgpu="unknown">Needs a browser with WebGPU, such as current Chrome, Edge or Safari 26 or later\.<\/span>/);

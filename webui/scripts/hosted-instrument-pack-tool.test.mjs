@@ -12,8 +12,8 @@ import { lockPackBinding } from "./hosted-pack-binding.mjs";
 const exec = promisify(execFile);
 const webuiRoot = resolve(import.meta.dirname, "..");
 const repositoryRoot = resolve(webuiRoot, "..");
-// The repository lock: qwen3-1.7b is resolved (packs bind its model identity); gpt2-base is
-// pending until its f16 upload.
+// The repository lock: qwen3-1.7b is resolved (packs bind its model identity). A pending model
+// (gpt2-base with no converted revision or weights digest yet) is made from it below.
 const runtimeLock = JSON.parse(
   await readFile(
     resolve(repositoryRoot, "browser-runtime/runtime-lock.json"),
@@ -29,8 +29,10 @@ assert.deepEqual(
   binding.variant().contextProfiles.map((profile) => profile.bindingSha256),
   lock.contextProfiles.map((contextTokens) => binding.contextBinding(contextTokens)),
 );
-assert.throws(() => lockPackBinding(runtimeLock, "gpt2-base"), /pending in the runtime lock/);
-assert.equal(lockPackBinding(runtimeLock, "gpt2-base", { weightsSha256: "e".repeat(64) }).pending, true);
+const pendingLock = structuredClone(runtimeLock);
+Object.assign(pendingLock.models.find((entry) => entry.id === "gpt2-base"), { convertedRevision: null, weightsSha256: null });
+assert.throws(() => lockPackBinding(pendingLock, "gpt2-base"), /pending in the runtime lock/);
+assert.equal(lockPackBinding(pendingLock, "gpt2-base", { weightsSha256: "e".repeat(64) }).pending, true);
 assert.throws(
   () => lockPackBinding(runtimeLock, lock.id, { weightsSha256: "e".repeat(64) }),
   /is not the lock's/,

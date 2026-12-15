@@ -109,7 +109,7 @@
   // `id` is the catalog variant the app's `?model=` parameter selects;
   // scripts/landing-models.test.mjs checks this list against browser-runtime/runtime-lock.json.
   // Download range (model plus required core pack) across browser-runtime/catalog.json's models.
-  const storageRange = "0.3 to 2.6 GB";
+  const storageRange = "0.1 to 2.6 GB";
   const modelGroups = [
     {
       id: "chat-models",
@@ -255,7 +255,7 @@
           </section>
         {/each}
       </div>
-      <p class="model-note">Gemma 3 270M runs at full precision, so its download is larger than Gemma 3 1B's.</p>
+      <p class="model-note">Gemma 3 270M keeps 16-bit weights where the larger models use 4-bit, so its download is nearly the size of Gemma 3 1B's.</p>
     </section>
 
     <section class="guide" id="requirements" aria-labelledby="requirements-title">
