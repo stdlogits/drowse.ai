@@ -25,10 +25,10 @@ export {
 } from "./integrationFlags";
 
 export {
-  WebLlmActivationCaptureSource,
-  type WebLlmActivationCapturePlan,
-  type WebLlmCaptureRuntimePort,
-} from "./webLlmActivationCapture";
+  ActivationCaptureSource,
+  type ActivationCapturePlan,
+  type CaptureRuntimePort,
+} from "./activationCapture";
 export {
   BrowserManifoldFitting,
   type BrowserManifoldArtifactPort,

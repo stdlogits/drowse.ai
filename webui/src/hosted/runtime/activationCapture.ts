@@ -13,12 +13,12 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 
 const DEFAULT_CAPTURE_BATCH_ROWS = 16;
 
-export interface WebLlmCaptureRuntimePort {
+export interface CaptureRuntimePort {
   prepareCaptureRows(rows: DrowseCaptureRow[]): Promise<DrowsePreparedCaptureRow[]>;
   capturePreparedRow(row: DrowsePreparedCaptureRow): Promise<DrowseResidualCapture>;
 }
 
-export interface WebLlmActivationCapturePlan {
+export interface ActivationCapturePlan {
   descriptor: ActivationSpoolDescriptor;
   rows: DrowseCaptureRow[];
   preparedRows?: DrowsePreparedCaptureRow[];
@@ -26,13 +26,13 @@ export interface WebLlmActivationCapturePlan {
   batchRows?: number;
 }
 
-export class WebLlmActivationCaptureSource implements BrowserActivationCaptureSource {
-  private readonly plan: WebLlmActivationCapturePlan;
+export class ActivationCaptureSource implements BrowserActivationCaptureSource {
+  private readonly plan: ActivationCapturePlan;
   private readonly captureSlots = new Map<number, number>();
 
   constructor(
-    private readonly runtime: WebLlmCaptureRuntimePort,
-    plan: WebLlmActivationCapturePlan,
+    private readonly runtime: CaptureRuntimePort,
+    plan: ActivationCapturePlan,
   ) {
     this.plan = validatePlan(plan);
     for (let slot = 0; slot < this.plan.layerMap.length; slot += 1) {
@@ -94,7 +94,7 @@ export class WebLlmActivationCaptureSource implements BrowserActivationCaptureSo
   }
 }
 
-function validatePlan(plan: WebLlmActivationCapturePlan): WebLlmActivationCapturePlan {
+function validatePlan(plan: ActivationCapturePlan): ActivationCapturePlan {
   const rows = plan.descriptor.layers[0]?.rows;
   const width = plan.descriptor.layers[0]?.width;
   if (
@@ -141,8 +141,8 @@ function validatePlan(plan: WebLlmActivationCapturePlan): WebLlmActivationCaptur
   };
 }
 
-export async function prepareWebLlmActivationCaptureRows(
-  runtime: WebLlmCaptureRuntimePort,
+export async function prepareActivationCaptureRows(
+  runtime: CaptureRuntimePort,
   rows: DrowseCaptureRow[],
   groupOffsets: Uint32Array,
   signal?: AbortSignal,

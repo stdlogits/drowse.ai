@@ -15,9 +15,7 @@ import {
   isNeutralStatisticsPath,
   readNeutralStatistics,
   type BrowserNeutralStatistics,
-  type BrowserJlensGpuDictionary,
   type BrowserJlensRuntimeResolver,
-  type BrowserSaeGpuDictionary,
   type BrowserSaeFeature,
 } from "./browserInstrumentPacks";
 import type { SerializedMahalanobisWhitener } from "../fitting/workerContracts";
@@ -35,30 +33,6 @@ import type {
   VectorInfo,
 } from "@stdlogits/drowse/webui/lib/types";
 import {
-  compileStructuredHookProgram,
-  saeFeatureProbe,
-  structuredUnitAblationTerm,
-  validateStructuredHookProgram,
-  withStructuredUnitSection,
-  type StructuredAffineGroup,
-  type StructuredCurve,
-  type StructuredCurveAxis,
-  type StructuredGeometryMeasurementProbe,
-  type StructuredGeometryProbe,
-  type StructuredGeometryWhitener,
-  type StructuredHookControl,
-  type StructuredHookLayer,
-  type StructuredHookProgramBuffers,
-  type StructuredMeasurementProbe,
-  type StructuredMeasurementSlot,
-  type StructuredProbe,
-  type StructuredSlensProbe,
-} from "./structuredHookProgram";
-import {
-  resolveStructuredHookProfile,
-  type StructuredHookCapacityProfile,
-} from "./structuredHookProfile";
-import {
   canonicalConceptName,
   formatLayerClause,
   formatSteering,
@@ -71,15 +45,12 @@ import {
   type LayerScope,
   type SteeringAtom,
   type SteeringManifoldEntry,
-  type SteeringPhase,
   type SteeringExpressionTerm,
   type SteeringTrigger,
 } from "./steeringExpression";
-import { instrumentAtomUnavailable } from "./hookCapabilities";
 import {
   resolveUnitAtom,
   unitMean,
-  unitTap,
   unitTapScale,
   type BrowserUnitProgramSource,
 } from "./units/unitProgram";
@@ -95,6 +66,8 @@ import type {
   Whitener as CoreWhitener,
 } from "@stdlogits/drowse/core";
 import { loadDrowseCore } from "./drowseCore";
+import { MELATONIN_MAX_INTRINSIC_DIM } from "./capabilities";
+import { modelPackBindings } from "./packBindings";
 import type { ResidualGatePort } from "./melatonin/steering";
 
 const drowseCore = await loadDrowseCore();
@@ -174,15 +147,6 @@ export interface BrowserSteeringTermLayers {
   layers: number[];
 }
 
-/** A compiled program, with what steering validation answers about its expression: the
- *  canonical text, each term's fields, where each acts and the model's depth. */
-export type BrowserCompiledSteering = StructuredHookProgramBuffers & {
-  steeringExpression?: string;
-  steeringParts?: SteeringPartJSON[];
-  steeringTerms?: readonly BrowserSteeringTermLayers[];
-  steeringDepth?: number;
-};
-
 /** A unit gate's reading as the generation binds it on the loaded model: a neuron's tap over its
  *  pole scales, a head's write norm over its scale (which needs the head's write matrix). */
 export interface MelatoninUnitGateSpec {
@@ -208,37 +172,59 @@ export interface BrowserMelatoninSteering {
   readonly steeringDepth: number;
 }
 
-interface InstalledProbeProgram {
-  slots: readonly StructuredMeasurementSlot[];
-  geometry: StructuredGeometryMeasurementProbe | null;
+/** The steering and probe capacities the hosted API answers with. melatonin has no fixed slot
+ *  table; these are the limits the browser has always enforced (the block-sites-v6 standard
+ *  profile's), kept so the same requests succeed and fail as before. Curves take up to
+ *  `MELATONIN_MAX_INTRINSIC_DIM` authoring coordinates, two embedding coordinates each. */
+const BROWSER_STEERING_LIMITS = Object.freeze({
+  maxRank: 8,
+  maxProbes: 8,
+  maxUnitTaps: 64,
+  maxIntrinsicDim: MELATONIN_MAX_INTRINSIC_DIM,
+  maxEmbedDim: 2 * MELATONIN_MAX_INTRINSIC_DIM,
+});
+
+/** One authoring axis of a curved manifold's domain. */
+interface CurveAxis {
+  periodic: boolean;
+  period: number;
+  lowerBound: number;
+  upperBound: number;
 }
 
-interface StructuredAffineTermGroup {
-  trigger: SteeringTrigger | null;
-  terms: ResolvedCoreTerm[];
-}
-
-/** Every curved manifold's frame at one layer, stacked: write rows and their dual reads. */
-interface CurvedFrame {
+/** A curved manifold's fitted RBF embedding at one layer, as the probe geometry evaluates it. */
+interface GeometryCurve {
+  domainKind: "box" | "custom" | "sphere";
+  /** Write rows, `[rank][hidden]`. */
   basis: readonly ArrayLike<number>[];
+  /** Read rows, dual to `basis`. */
   read: readonly ArrayLike<number>[];
+  neutral: ArrayLike<number>;
+  nodeParameters: readonly ArrayLike<number>[];
+  rbfWeights: readonly ArrayLike<number>[];
+  polynomial: readonly ArrayLike<number>[];
+  coordinateOffset: ArrayLike<number>;
+  coordinateScale: ArrayLike<number>;
+  origin: ArrayLike<number>;
+  axes: readonly CurveAxis[];
 }
 
-// drowse's steering gains (steering/hooks.py), calibrated for typed frames:
-// `eff_along_L = share_L · SUBSPACE_GAIN` for an affine group, `along · share_L ·
-// MANIFOLD_ALONG_GAIN` for a curved one, `clamp(onto · share_L · MANIFOLD_ONTO_GAIN, 0, 1)`.
-const SUBSPACE_GAIN = 8;
-const MANIFOLD_ALONG_GAIN = 2;
-const MANIFOLD_ONTO_GAIN = 0.5;
+/** The compiler's refusal for a unit or `slens/` atom or gate the loaded engine cannot serve. */
+function instrumentAtomUnavailable(namespace: string): Error & {
+  code: string;
+  status: number;
+  recoverable: boolean;
+} {
+  return Object.assign(
+    new Error(`${namespace}/ instrument atoms are not available in the browser runtime`),
+    { code: "CORE_PACK_EXPRESSION_UNAVAILABLE", status: 409, recoverable: true },
+  );
+}
 
 export class BrowserFeasibilityCorePackCompiler {
   private neutralStatisticsRead: Promise<BrowserNeutralStatistics | null> | null;
 
   private geometryLive = true;
-  private lensLive = false;
-  private lensLiveLayers: readonly number[] | null = null;
-  private saeLive = false;
-  private compiledProgram: { key: string; program: StructuredHookProgramBuffers } | null = null;
   private melatoninProgram: { key: string; steering: BrowserMelatoninSteering } | null = null;
   private coreWhitenerValue: CoreWhitener | null = null;
   private readonly coreManifoldObjects = new Map<CoreManifold, CoreManifoldObject>();
@@ -255,7 +241,6 @@ export class BrowserFeasibilityCorePackCompiler {
     private readonly modelId: string,
     private readonly hiddenSize: number,
     private readonly layerMap: readonly number[],
-    private readonly structuredHookProfile: StructuredHookCapacityProfile,
     private readonly manifolds: readonly CoreManifold[],
     private readonly whiteners: ReadonlyMap<number, SerializedMahalanobisWhitener>,
     private readonly instruments: BrowserInstrumentRegistry,
@@ -281,9 +266,6 @@ export class BrowserFeasibilityCorePackCompiler {
       installedManifoldArchives?: readonly Blob[];
     } = {},
   ): Promise<BrowserFeasibilityCorePackCompiler> {
-    const structuredHookProfile = resolveStructuredHookProfile(
-      request.variant.structuredHookProfile,
-    );
     const expected = request.requiredCorePack.files;
     const artifacts = request.artifacts.filter((artifact) => artifact.manifest.role === "core_pack");
     if (
@@ -312,7 +294,7 @@ export class BrowserFeasibilityCorePackCompiler {
     const requiredManifolds = new Set<string>();
     for (const artifact of manifoldArtifacts) {
       request.signal.throwIfAborted();
-      const loaded = await loadCoreManifolds(artifact, request, structuredHookProfile);
+      const loaded = await loadCoreManifolds(artifact, request);
       requiredManifolds.add(loaded.key);
       manifolds.push(...loaded.manifolds);
     }
@@ -327,7 +309,7 @@ export class BrowserFeasibilityCorePackCompiler {
     const coreManifolds = [...manifolds];
     for (const archive of options.installedManifoldArchives ?? []) {
       request.signal.throwIfAborted();
-      manifolds.push(...await loadInstalledManifolds(archive, request, structuredHookProfile));
+      manifolds.push(...await loadInstalledManifolds(archive, request));
     }
     const whiteners = await selectCoreWhiteners(
       whitenerTensor,
@@ -337,9 +319,8 @@ export class BrowserFeasibilityCorePackCompiler {
     const instruments = await BrowserInstrumentRegistry.load(request);
     return new BrowserFeasibilityCorePackCompiler(
       request.model.id,
-      request.variant.runtimeIdentity.hiddenSize,
-      [...request.variant.runtimeIdentity.layerMap],
-      structuredHookProfile,
+      request.variant.runtimeIdentity.model.hiddenSize,
+      [...request.variant.runtimeIdentity.model.layerMap],
       manifolds,
       whiteners,
       instruments,
@@ -357,21 +338,20 @@ export class BrowserFeasibilityCorePackCompiler {
     const manifolds = [...this.coreManifolds];
     for (const archive of archives) {
       signal.throwIfAborted();
-      manifolds.push(...await loadInstalledManifolds(archive, request, this.structuredHookProfile));
+      manifolds.push(...await loadInstalledManifolds(archive, request));
     }
     signal.throwIfAborted();
     const next = new BrowserFeasibilityCorePackCompiler(
       this.modelId,
       this.hiddenSize,
       this.layerMap,
-      this.structuredHookProfile,
       manifolds,
       this.whiteners,
       this.instruments,
       this.loadRequest,
       this.coreManifolds,
     );
-    // The loaded library's unit sites outlive a manifold refresh (unit and slens/ probes
+    // The loaded model's unit sites outlive a manifold refresh (unit and slens/ probes
     // re-attach to the new compiler through them).
     next.setUnitSource(this.unitSource);
     return next;
@@ -437,7 +417,11 @@ export class BrowserFeasibilityCorePackCompiler {
   async neutralStatistics(signal: AbortSignal): Promise<BrowserNeutralStatistics | null> {
     this.neutralStatisticsRead ??= readNeutralStatistics(
       this.loadRequest.artifacts.filter((artifact) => artifact.manifest.role === "core_pack"),
-      { variant: this.loadRequest.variant, signal },
+      {
+        variant: this.loadRequest.variant,
+        legacyRuntimeIdentitySha256: this.loadRequest.legacyRuntimeIdentitySha256,
+        signal,
+      },
     )
       .catch((error) => {
         this.neutralStatisticsRead = null;
@@ -454,10 +438,8 @@ export class BrowserFeasibilityCorePackCompiler {
     return this.instruments.jlensSources();
   }
 
-  async activateJlensSource(source: string): Promise<BrowserJlensGpuDictionary | null> {
+  async activateJlensSource(source: string): Promise<void> {
     await this.instruments.activateJlensSource(source);
-    if (this.lensLive) this.lensLiveLayers = this.resolveJlensLiveLayers();
-    return this.jlensGpuDictionary();
   }
 
   async refreshJlensProbes(resolver: BrowserJlensRuntimeResolver): Promise<void> {
@@ -475,14 +457,6 @@ export class BrowserFeasibilityCorePackCompiler {
       });
     }
     this.syncPinnedJlensWords();
-  }
-
-  saeGpuDictionary(): BrowserSaeGpuDictionary | null {
-    return this.instruments.saeGpuDictionary(this.layerMap);
-  }
-
-  jlensGpuDictionary(): BrowserJlensGpuDictionary | null {
-    return this.instruments.jlensGpuDictionary(this.layerMap);
   }
 
   exactSaeFitting(
@@ -521,67 +495,14 @@ export class BrowserFeasibilityCorePackCompiler {
     await this.instruments.prepareJlensWords(words, resolver);
   }
 
-  instrumentLiveState(): {
-    geometry: boolean;
-    lens: boolean;
-    lensLayers: number[] | null;
-    sae: boolean;
-  } {
-    return {
-      geometry: this.geometryLive,
-      lens: this.lensLive,
-      lensLayers: this.lensLive ? [...this.lensLiveLayers ?? []] : null,
-      sae: this.saeLive,
-    };
+  /** Whether generation reads the attached geometry probes (the only live family on
+   *  melatonin: lens and SAE live readouts wait on resident lens matrices). */
+  geometryLiveEnabled(): boolean {
+    return this.geometryLive;
   }
 
-  setInstrumentLive(
-    family: "geometry" | "lens" | "sae",
-    enabled: boolean,
-    layers?: readonly number[],
-  ): void {
-    const available = this.instruments.capabilities();
-    if (family === "lens" && enabled && !available.jlens) {
-      throw coreError("JLENS_PACK_UNAVAILABLE", "Install the compatible R-lens pack first");
-    }
-    if (family === "sae" && enabled && !available.sae) {
-      throw coreError("SAE_PACK_UNAVAILABLE", "Install the compatible SAE pack first");
-    }
-    if (family === "geometry") this.geometryLive = enabled;
-    if (family === "lens") {
-      if (enabled) {
-        const resolved = this.resolveJlensLiveLayers(layers);
-        this.lensLive = true;
-        this.lensLiveLayers = resolved;
-      } else {
-        this.lensLive = false;
-        this.lensLiveLayers = null;
-      }
-    }
-    if (family === "sae") this.saeLive = enabled;
-  }
-
-  private resolveJlensLiveLayers(layers?: readonly number[]): readonly number[] {
-    const fitted = this.instruments.descriptor().jlens?.layers ?? [];
-    const selected = layers === undefined
-      ? [...fitted]
-      : [...new Set(layers)].sort((left, right) => left - right);
-    if (selected.length === 0) {
-      throw coreError(
-        "JLENS_PACK_LAYER_MISMATCH",
-        "R-lens live readout needs at least one fitted layer",
-      );
-    }
-    const missing = selected.filter((layer) =>
-      !Number.isSafeInteger(layer) || layer < 0 || !fitted.includes(layer)
-    );
-    if (missing.length > 0) {
-      throw coreError(
-        "JLENS_PACK_LAYER_MISMATCH",
-        `R-lens layers ${missing.join(", ")} are not fitted in the installed pack`,
-      );
-    }
-    return selected;
+  setGeometryLive(enabled: boolean): void {
+    this.geometryLive = enabled;
   }
 
   validateLensToken(word: string): { word: string; token_id: number } {
@@ -747,24 +668,24 @@ export class BrowserFeasibilityCorePackCompiler {
     return structuredClone(probe);
   }
 
-  /** Each family's own capacity: a probe slot on the device for the geometry, R-lens and SAE
-   *  probes (`maxProbes`), a unit tap for a unit probe (`maxUnitTaps`); `slens/` probes read on
-   *  the host from the forward's capture and take neither. */
+  /** Each family's own capacity (`BROWSER_STEERING_LIMITS`): `maxProbes` for the geometry,
+   *  R-lens and SAE probes together, `maxUnitTaps` for unit probes; `slens/` probes read on the
+   *  host from the forward's capture and count against neither. */
   private requireProbeCapacity(probe: ProbeInfo): void {
     const attached = [...this.attachedProbes.values()];
     if (probe.family === "units") {
-      const capacity = this.structuredHookProfile.maxUnitTaps;
+      const capacity = BROWSER_STEERING_LIMITS.maxUnitTaps;
       if (attached.filter((entry) => entry.family === "units").length >= capacity) {
-        throw coreError("CORE_PACK_PROBE_LIMIT", `The browser GPU program supports at most ${capacity} attached unit probes at once`);
+        throw coreError("CORE_PACK_PROBE_LIMIT", `The browser supports at most ${capacity} attached unit probes at once`);
       }
       return;
     }
     if (probe.family === "lens" && probe.namespace === "slens") return;
     const slotted = attached.filter((entry) => entry.family !== "units" && !(entry.family === "lens" && entry.namespace === "slens"));
-    if (slotted.length >= this.structuredHookProfile.maxProbes) {
+    if (slotted.length >= BROWSER_STEERING_LIMITS.maxProbes) {
       throw coreError(
         "CORE_PACK_PROBE_LIMIT",
-        `The browser GPU program supports at most ${this.structuredHookProfile.maxProbes} attached probes at once`,
+        `The browser supports at most ${BROWSER_STEERING_LIMITS.maxProbes} attached probes at once`,
       );
     }
   }
@@ -797,7 +718,7 @@ export class BrowserFeasibilityCorePackCompiler {
         ? coreGeometryCurve(
             manifold,
             layer,
-            structuredCurveDomain(manifold.domain, this.structuredHookProfile),
+            curveDomain(manifold.domain),
             this.hiddenSize,
           )
         : null;
@@ -1072,14 +993,13 @@ export class BrowserFeasibilityCorePackCompiler {
     };
   }
 
-  /** The loaded library's unit sites and the core pack's unit statistics (B5): `neuron/`,
+  /** The loaded model's unit sites and the core pack's unit statistics (B5): `neuron/`,
    *  `head/` and `slens/` atoms, unit probes and unit gates lower through it; without one they
    *  are refused (`instrumentAtomUnavailable`). Directions it serves are prepared by the caller
    *  (async, on the device) before a compile. */
   setUnitSource(source: BrowserUnitProgramSource | null): void {
     this.unitSource = source;
     this.unitSourceVersion += 1;
-    this.compiledProgram = null;
     this.melatoninProgram = null;
   }
 
@@ -1177,6 +1097,12 @@ export class BrowserFeasibilityCorePackCompiler {
       program = composer.finish();
     } catch (error) {
       composer.free();
+      // drowse's `OverlappingManifoldError` (steering/hooks.py) keeps the browser's code and status.
+      if (error instanceof Error && error.name === "OverlappingManifoldError") {
+        throw Object.assign(coreError("CORE_PACK_CURVED_OVERLAP", error.message), {
+          status: 422, recoverable: false,
+        });
+      }
       throw error;
     }
     try {
@@ -1364,66 +1290,6 @@ export class BrowserFeasibilityCorePackCompiler {
         };
   }
 
-  compile(
-    expression: string,
-    probeRequests?: readonly ProbeRequest[],
-  ): StructuredHookProgramBuffers {
-    return structuredClone(this.compileForGeneration(expression, probeRequests));
-  }
-
-  /** Borrowed immutable payload; controls and warm state are owned by each generation. */
-  compileForGeneration(
-    expression: string,
-    probeRequests?: readonly ProbeRequest[],
-  ): StructuredHookProgramBuffers {
-    const key = JSON.stringify([
-      expression, probeRequests ?? this.listProbes(),
-      this.instrumentLiveState(), this.instrumentDescriptor(), this.unitSourceVersion,
-    ]);
-    if (this.compiledProgram?.key === key) return this.compiledProgram.program;
-    const program = this.compileUncached(expression, probeRequests);
-    this.compiledProgram = { key, program };
-    return program;
-  }
-
-  private compileUncached(
-    expression: string,
-    probeRequests?: readonly ProbeRequest[],
-  ): StructuredHookProgramBuffers {
-    if (probeRequests === undefined) return this.compileCurrent(expression);
-    const previous = [...this.attachedProbes.entries()];
-    this.attachedProbes.clear();
-    try {
-      for (const request of probeRequests) this.attachProbe(request);
-      return this.compileCurrent(expression);
-    } finally {
-      this.attachedProbes.clear();
-      for (const [name, probe] of previous) this.attachedProbes.set(name, probe);
-      this.syncPinnedJlensWords();
-    }
-  }
-
-  private compileCurrent(expression: string): BrowserCompiledSteering {
-    // drowse-core parses and folds against the installed manifolds first, so a malformed or
-    // ambiguous expression is refused exactly as drowse refuses it, and a bare atom is what drowse
-    // resolves it to, before the compiler's narrower refusals.
-    const parsed = expression.trim()
-      ? parseSteeringExpression(expression, { manifolds: this.steeringManifolds() })
-      : null;
-    const resolved = this.foldResolvedTerms(
-      (parsed?.terms ?? []).map((term) => this.resolveTerm(term)),
-    );
-    const placements = this.placeTerms(resolved);
-    const activeRole = this.activeRole(resolved);
-    const program: BrowserCompiledSteering = this.compileStructured(resolved);
-    program.activeRole = activeRole;
-    program.steeringExpression = parsed === null ? "" : formatSteering(parsed.ir);
-    program.steeringParts = parsed === null ? [] : steeringParts(parsed.ir);
-    program.steeringTerms = placements;
-    program.steeringDepth = this.layerMap.length;
-    return program;
-  }
-
   private activeRole(terms: readonly ResolvedCoreTerm[]): string | null {
     const explicitRoles = new Set<string>();
     for (const term of terms) {
@@ -1466,328 +1332,12 @@ export class BrowserFeasibilityCorePackCompiler {
     return inferredRole;
   }
 
-  private compileStructured(
-    allTerms: readonly ResolvedCoreTerm[],
-  ): StructuredHookProgramBuffers {
-    // Unit ablations (`!neuron/…`, `!head/…`) act inside the block (the unit section, B1 §3.1);
-    // every other term lowers to the post-block program.
-    const unitTerms = allTerms.filter((term) =>
-      term.ablation && term.base.kind === "instrument" && term.base.family === "units"
-    );
-    const terms = allTerms.filter((term) => !unitTerms.includes(term));
-    for (const term of terms) {
-      if (term.base.kind === "instrument" && term.base.family === "units" && term.base.directions.size === 0) {
-        throw coreError(
-          "UNIT_DIRECTION_UNPREPARED",
-          `${term.base.key}'s write was not read off the model before compiling`,
-        );
-      }
-    }
-    if (this.whiteners.size !== this.layerMap.length) {
-      throw coreError(
-        "CORE_PACK_WHITENER_UNAVAILABLE",
-        "Structured browser steering requires the exact neutral whitener",
-      );
-    }
-    const curved = terms.filter((term) => isCurvedPositionTerm(term));
-    if (curved.length > this.structuredHookProfile.maxCurves) {
-      throw coreError(
-        "CORE_PACK_CURVED_GROUP_LIMIT",
-        `The browser GPU program supports at most ${this.structuredHookProfile.maxCurves} simultaneous curved terms`,
-      );
-    }
-    const affineTerms = terms.filter((term) => !isCurvedPositionTerm(term));
-    const affineTermGroups = groupAffineTermsByTrigger(affineTerms);
-    if (affineTermGroups.length > this.structuredHookProfile.maxAffineGroups) {
-      throw coreError(
-        "CORE_PACK_AFFINE_GROUP_LIMIT",
-        `The browser GPU program supports at most ${this.structuredHookProfile.maxAffineGroups} independently gated affine groups`,
-      );
-    }
-    // Native `resolve_gates`: a gate reads the attached probe its key names (any unit, attached
-    // or not, through a live tap), by its verbatim scalar key; a key naming no attached probe and
-    // no unit never fires.
-    const gates = new Map<string, GateResolution>();
-    for (const term of allTerms) {
-      const key = term.trigger?.gate?.probe;
-      if (key !== undefined && !gates.has(key)) gates.set(key, this.resolveGate(key));
-    }
-    const gatedProbes = (kind: GateResolution["kind"]) =>
-      [...new Set([...gates.values()].flatMap((gate) => gate.kind === kind && gate.kind !== "never" ? [gate.probe] : []))];
-    const unitGateNames = gatedProbes("unit");
-    const requiredGateNames = [...gatedProbes("slot"), ...gatedProbes("geometry")];
-    if (requiredGateNames.length > this.structuredHookProfile.maxProbes) {
-      throw coreError(
-        "CORE_PACK_PROBE_LIMIT",
-        `A structured browser program supports at most ${this.structuredHookProfile.maxProbes} live gate probes`,
-      );
-    }
-    const gateNames = this.liveProbeNames(requiredGateNames);
-    const layers: StructuredHookLayer[] = this.layerMap.map(() => ({
-      affineGroups: affineTermGroups.map(() => disabledStructuredGroup(this.hiddenSize)),
-      probes: gateNames.map(() => disabledStructuredProbe(this.hiddenSize)),
-      curves: [],
-      geometryProbes: [],
-    }));
-    const affineControls: Array<StructuredHookControl | null> = Array.from(
-      { length: this.layerMap.length * this.structuredHookProfile.maxAffineGroups },
-      () => null,
-    );
-    const curveControls: Array<StructuredHookControl | null> = Array.from(
-      { length: this.layerMap.length * this.structuredHookProfile.maxCurves },
-      () => null,
-    );
-    const gateSlots = new Map<string, readonly StructuredMeasurementSlot[]>();
-    const geometrySchemas: Array<StructuredGeometryMeasurementProbe | null> =
-      Array.from({ length: this.structuredHookProfile.maxGeometryProbes }, () => null);
-    gateNames.forEach((name, probeIndex) => {
-      const keys = [...gates.entries()].flatMap(([key, gate]) =>
-        gate.kind === "geometry" && gate.probe === name ? [key] : []
-      );
-      const installed = this.installGateProbe(name, probeIndex, layers, keys);
-      gateSlots.set(name, installed.slots);
-      if (installed.geometry !== null) {
-        geometrySchemas[probeIndex] = installed.geometry;
-        // A channel the readout does not produce never scores: its gate never fires (native).
-        for (const key of keys) {
-          if (!installed.geometry.scoreKeys.includes(key)) gates.set(key, { kind: "never" });
-        }
-      }
-    });
-    const hasActiveGeometry = geometrySchemas.some((schema) => schema !== null);
-    if (hasActiveGeometry) {
-      this.layerMap.forEach((layer, programIndex) => {
-        layers[programIndex].geometryWhitener = this.structuredGeometryWhitener(layer);
-      });
-    }
-
-    const curveMaps = curved.map((term) => this.structuredCurves(term));
-    const curvedFrameByLayer = new Map<number, CurvedFrame>();
-    // drowse's `OverlappingManifoldError` (steering/hooks.py), naming the layer's first curved
-    // manifold and the one that overlaps it. The cosines are Mahalanobis: a frame's write rows
-    // against the earlier frames' reads.
-    const curvedOwner = new Map<number, string>();
-    curveMaps.forEach((curves, curveIndex) => {
-      const name = (curved[curveIndex].base as ResolvedManifoldAtom).manifold.name;
-      for (const [programIndex, curve] of curves) {
-        const previous = curvedFrameByLayer.get(programIndex) ?? { basis: [], read: [] };
-        const overlap = maximumBasisOverlap(curve.basis, previous.read);
-        if (overlap > 1e-3) {
-          throw Object.assign(coreError(
-            "CORE_PACK_CURVED_OVERLAP",
-            `manifolds '${curvedOwner.get(programIndex)}' and '${name}' both cover layer ${this.layerMap[programIndex]} with non-orthogonal subspaces (max |cosine| = ${overlap.toFixed(3)} > 0.001); curved manifolds sharing a layer must be orthogonal`,
-          ), { status: 422, recoverable: false });
-        }
-        if (!curvedOwner.has(programIndex)) curvedOwner.set(programIndex, name);
-        curvedFrameByLayer.set(programIndex, {
-          basis: [...previous.basis, ...curve.basis],
-          read: [...previous.read, ...curve.read],
-        });
-      }
-    });
-
-    affineTermGroups.forEach((termGroup, groupIndex) => {
-      const groupByLayer = this.structuredAffineGroups(termGroup.terms);
-      for (const [programIndex, group] of groupByLayer) {
-        const lowered = orthogonalizeAffineGroup(group, curvedFrameByLayer.get(programIndex));
-        if (lowered === null) continue;
-        (layers[programIndex].affineGroups as StructuredAffineGroup[])[groupIndex] = lowered;
-        affineControls[programIndex * this.structuredHookProfile.maxAffineGroups + groupIndex] =
-          hookControl(termGroup.trigger, gates, gateSlots);
-      }
-    });
-
-    curveMaps.forEach((curves, curveIndex) => {
-      for (const [programIndex, curve] of curves) {
-        (layers[programIndex].curves as StructuredCurve[])[curveIndex] = curve;
-        curveControls[programIndex * this.structuredHookProfile.maxCurves + curveIndex] =
-          hookControl(curved[curveIndex].trigger, gates, gateSlots);
-      }
-    });
-    const program = compileStructuredHookProgram(
-      this.hiddenSize,
-      layers,
-      this.structuredHookProfile,
-      this.instruments.jlensProgram(
-        gateNames.map((name) => this.instrumentProgramProbeName(name)),
-        this.jlensProgramLayerMap(gateNames),
-        this.structuredHookProfile.maxProbes,
-        this.lensLive,
-      ),
-    );
-    if (program.jLensBindingId !== undefined) {
-      const displayLayers = new Set(this.lensLiveLayers ?? this.layerMap);
-      program.jLensReadoutLayerIndices = Int32Array.from(
-        [...program.jLensLayerIndices!].filter((index) => this.lensLive && displayLayers.has(this.layerMap[index])),
-      );
-    }
-    const descriptor = this.instruments.descriptor();
-    program.measurementSchema = {
-      layerMap: [...this.layerMap],
-      modelLayerCount: this.layerMap.length,
-      probes: Array.from({ length: this.structuredHookProfile.maxProbes }, (_, probeIndex) =>
-        geometrySchemas[probeIndex] == null
-          ? this.measurementProbe(gateNames[probeIndex])
-          : null
-      ),
-      ...(hasActiveGeometry ? { geometryProbes: geometrySchemas } : {}),
-      lensSource: descriptor.jlens?.source ?? null,
-      saeSource: descriptor.sae?.source ?? null,
-      saeLayer: descriptor.sae?.layer ?? null,
-      saeFeatureCount: descriptor.sae?.features ?? null,
-      lensReadout: this.lensLive,
-      saeReadout: this.saeLive,
-      saeFeatureMetadata: this.instruments.saeFeatureMetadata(),
-    };
-    if (this.saeLive) {
-      const dictionary = this.saeGpuDictionary();
-      if (dictionary === null) {
-        throw coreError(
-          "SAE_PACK_UNAVAILABLE",
-          "Install the compatible SAE pack to use the live SAE readout",
-        );
-      }
-      program.saeBindingId = dictionary.bindingId;
-    }
-    program.controls = { affine: affineControls, curve: curveControls };
-    validateStructuredHookProgram(program);
-    return this.withSlensReads(this.withUnitSection(program, unitTerms, unitGateNames, gates, gateSlots));
-  }
-
-  /** The post-forward `slens/` reads (HOOK_ABI §5): every attached `slens/` probe, scored over
-   *  the bridge's `[L, d]` capture, which the program then asks for (`hiddenCapture`). */
-  private withSlensReads(program: StructuredHookProgramBuffers): StructuredHookProgramBuffers {
-    const probes: StructuredSlensProbe[] = [];
-    for (const [name, probe] of this.attachedProbes) {
-      if (probe.family !== "lens" || probe.namespace !== "slens" || probe.token_id === null) continue;
-      probes.push({ name, word: probe.word, tokenId: probe.token_id });
-    }
-    if (probes.length === 0) return program;
-    const out: StructuredHookProgramBuffers = {
-      ...program,
-      hiddenCapture: true,
-      measurementSchema: { ...program.measurementSchema!, slensProbes: probes },
-    };
-    validateStructuredHookProgram(out);
-    return out;
-  }
-
-  /** What a gate key reads (native `resolve_gates` over `parse_gate_ref`): a unit (an attached
-   *  unit probe, or any `neuron/`/`head/` unit, checked against the model) through its live tap;
-   *  an attached `slens/` probe by name; an attached R-lens or SAE probe through its device slots;
-   *  an attached geometry probe through the geometry readout, any channel it produces. The scalar
-   *  families read their one axis: another channel is native's `UnsupportedProbeChannelError`,
-   *  another axis never fires. A key naming no attached probe and no unit never fires (native's
-   *  gate stays inactive). */
-  private resolveGate(key: string): GateResolution {
-    const ref = parseGateRef(key);
-    const attached = this.attachedProbes.get(ref.probe);
-    const scalar = (family: string): boolean => {
-      if (ref.channel.kind !== "axis") {
-        throw Object.assign(new Error(
-          `probe gate '${key}' references the ${GATE_CHANNEL_WORDS[ref.channel.kind]} channel, which a ${family} probe does not produce`,
-        ), { code: "UnsupportedProbeChannelError", status: 400, recoverable: true });
-      }
-      return ref.channel.index === 0;
-    };
-    const unitNamespace = unitNamespaceOf(ref.probe);
-    if (attached?.family === "units" || (attached === undefined && unitNamespace !== null)) {
-      if (attached === undefined) {
-        if (this.unitSource === null) throw instrumentAtomUnavailable(unitNamespace!);
-        resolveUnitAtom(this.unitSource, unitNamespace!, ref.probe.slice(unitNamespace!.length + 1));
-      }
-      return scalar("units") ? { kind: "unit", probe: ref.probe } : { kind: "never" };
-    }
-    if (attached === undefined) return { kind: "never" };
-    switch (attached.family) {
-      case "lens":
-        if (!scalar("lens")) return { kind: "never" };
-        return { kind: attached.namespace === "slens" ? "slens" : "slot", probe: ref.probe };
-      case "sae":
-        return scalar("sae") ? { kind: "slot", probe: ref.probe } : { kind: "never" };
-      case "geometry":
-        return { kind: "geometry", probe: ref.probe };
-      default:
-        return { kind: "never" };
-    }
-  }
-
-  /** The unit section (B1 §3.1, §2.2): one ablation per unit term, grouped by trigger in first
-   *  registration order (≤ `maxUnitGroups`), and a live tap for each attached unit probe and
-   *  each unit a gate reads. Capacities and duplicates refuse in the encoder's words. */
-  private withUnitSection(
-    program: StructuredHookProgramBuffers,
-    unitTerms: readonly ResolvedCoreTerm[],
-    unitGateNames: readonly string[],
-    gates: ReadonlyMap<string, GateResolution>,
-    gateSlots: ReadonlyMap<string, readonly StructuredMeasurementSlot[]>,
-  ): StructuredHookProgramBuffers {
-    const tapped: Array<{ name: string; unit: UnitRef }> = [];
-    for (const [name, probe] of this.attachedProbes) {
-      if (probe.family === "units") tapped.push({ name, unit: servedUnit(probe) });
-    }
-    for (const name of unitGateNames) {
-      if (tapped.some((entry) => entry.name === name)) continue;
-      const namespace = unitNamespaceOf(name)!;
-      const source = this.unitSource;
-      if (source === null) throw instrumentAtomUnavailable(namespace);
-      tapped.push({ name, unit: resolveUnitAtom(source, namespace, name.slice(namespace.length + 1)) });
-    }
-    if (unitTerms.length === 0 && tapped.length === 0) return program;
-    const source = this.unitSource;
-    if (source === null || source.spec === null) {
-      throw instrumentAtomUnavailable(unitTerms.length > 0 ? unitTerms[0].base.key.split("/")[0] : "neuron");
-    }
-    const triggers: string[] = [];
-    const controls: Array<StructuredHookControl | null> = [];
-    const ablations = unitTerms.map((term) => {
-      const unit = (term.base as ResolvedInstrumentAtom).unit!;
-      const key = JSON.stringify(term.trigger);
-      let group = triggers.indexOf(key);
-      if (group < 0) {
-        group = triggers.length;
-        triggers.push(key);
-        controls.push(term.trigger === null ? null : hookControl(term.trigger, gates, gateSlots));
-      }
-      return structuredUnitAblationTerm(unit.kind, unit.layer, unit.index, term.coefficient, unitMean(source, unit), group);
-    });
-    const taps = tapped.map((entry, slot) => unitTap(source, entry.name, entry.unit, slot));
-    return withStructuredUnitSection(
-      program,
-      { dFF: source.spec.dFF, nHeads: source.spec.nHeads, headDim: source.spec.headDim },
-      { ablations, taps, controls },
-    );
-  }
-
   private syncPinnedJlensWords(): void {
     this.instruments.setPinnedJlensWords(
       [...this.attachedProbes.values()].flatMap((probe) =>
         probe.family === "lens" && probe.namespace === "jlens" ? [probe.word] : []
       ),
     );
-  }
-
-  private liveProbeNames(required: readonly string[]): string[] {
-    const names = [...required];
-    for (const [name, probe] of this.attachedProbes) {
-      if (probe.family === "geometry" && !this.geometryLive) continue;
-      if (probe.family === "units" || (probe.family === "lens" && probe.namespace === "slens")) continue;
-      if (!names.includes(name)) names.push(name);
-    }
-    if (names.length > this.structuredHookProfile.maxProbes) {
-      throw coreError(
-        "CORE_PACK_PROBE_LIMIT",
-        `The browser GPU program supports at most ${this.structuredHookProfile.maxProbes} required and attached probes at once`,
-      );
-    }
-    return names;
-  }
-
-  private jlensProgramLayerMap(probeNames: readonly string[]): readonly number[] {
-    if (probeNames.some((name) => this.instrumentProgramProbeName(name).startsWith("jlens/"))) return this.layerMap;
-    if (!this.lensLive || this.lensLiveLayers === null) return this.layerMap;
-    const selected = new Set(this.lensLiveLayers);
-    return this.layerMap.map((layer) => selected.has(layer) ? layer : -1);
   }
 
   private resolveProbeManifold(selector: string): CoreManifold {
@@ -1830,11 +1380,11 @@ export class BrowserFeasibilityCorePackCompiler {
       const shape = manifold.tensors.description.shapes.get(`${prefix}.basis`);
       if (
         !shape || shape.length !== 2 || shape[1] !== this.hiddenSize ||
-        shape[0] < 1 || shape[0] > this.structuredHookProfile.maxRank
+        shape[0] < 1 || shape[0] > BROWSER_STEERING_LIMITS.maxRank
       ) {
         throw coreError(
           "CORE_PACK_GATE_PROBE_UNAVAILABLE",
-          `Probe ${manifold.key} layer ${layer} has a basis this browser model library cannot read`,
+          `Probe ${manifold.key} layer ${layer} has a basis the browser runtime cannot read`,
         );
       }
       if (!this.whiteners.has(layer)) {
@@ -1874,229 +1424,7 @@ export class BrowserFeasibilityCorePackCompiler {
     };
   }
 
-  private structuredAffineGroups(
-    terms: readonly ResolvedCoreTerm[],
-  ): ReadonlyMap<number, StructuredAffineGroup> {
-    const lowered = new Map<number, {
-      basis: Float64Array[];
-      read: Float64Array[];
-      target: Float64Array;
-      requestedKappa: Float64Array;
-      share: number;
-    }>();
-
-    for (const term of terms) {
-      if (term.ablation && term.projection !== null) {
-        throw coreError(
-          "CORE_PACK_ABLATION_COMPOSITION_UNAVAILABLE",
-          "Ablation does not compose with a projection",
-        );
-      }
-      if (
-        term.manifoldPosition !== null &&
-        (term.base.kind !== "manifold" || isCurvedManifold(term.base.manifold))
-      ) {
-        throw coreError(
-          "CORE_PACK_AFFINE_POSITION_INVALID",
-          "Only a fitted flat manifold can be lowered as an affine position",
-        );
-      }
-      if (term.manifoldPosition !== null && term.base.kind === "manifold") {
-        this.validateAffineManifoldLayers(term.base.manifold);
-      }
-    }
-
-    // Native `synthesize_subspace`, all in the Mahalanobis metric: each row's read is its `Σ⁻¹`
-    // image, frames are Gram-Schmidt on write/read pairs (`orthoFrame`), push wins a shared
-    // direction Mahalanobis-orthogonally, an ablation axis writes along its direction and reads
-    // with its covector (a full `!` is LEACE), and the target is `read · Δ`.
-    this.layerMap.forEach((layer, programIndex) => {
-      const whitener = this.whiteners.get(layer)!;
-      const pushRows: Float64Array[] = [];
-      const pushFragments: Array<{ coefficient: number; direction: Float64Array }> = [];
-      const ablationRows: Array<{ coefficient: number; direction: Float64Array }> = [];
-
-      for (const term of terms) {
-        if (Math.abs(term.coefficient) < 1e-9 || !termActsAt(term, layer)) continue;
-        if (term.ablation) {
-          const direction = this.atomNodeDirection(term.base, layer);
-          if (direction === null || euclideanNorm(direction) < 1e-9) continue;
-          ablationRows.push({ coefficient: term.coefficient, direction });
-          continue;
-        }
-
-        const fragment = this.structuredPushFragment(term, layer, whitener);
-        if (fragment === null) continue;
-        const rowsNorm = Math.sqrt(fragment.basis.reduce((sum, row) => sum + dot(row, row), 0));
-        if (rowsNorm < 1e-9) continue;
-        pushRows.push(...fragment.basis);
-        pushFragments.push({ coefficient: term.coefficient, direction: fragment.direction });
-      }
-
-      const inverse = (row: ArrayLike<number>) => applySerializedInverse(whitener, row);
-      const metricNorm = (row: ArrayLike<number>, read: ArrayLike<number>) =>
-        Math.sqrt(Math.max(dot(row, read), 0));
-      const pushReads = pushRows.map(inverse);
-      const ablationReads = ablationRows.map((row) => inverse(row.direction));
-      const ablationNorms = ablationRows.map((row, index) =>
-        metricNorm(row.direction, ablationReads[index])
-      );
-      const fragmentNorms = pushFragments.map((fragment) =>
-        mahalanobisNorm(whitener, fragment.direction)
-      );
-      // A strictly positive proxy is enough for a pure-ablation share: hook-time gain
-      // compensation cancels share from the ablation amount.
-      const ablationShare = ablationRows.reduce(
-        (sum, row, index) => sum + Math.abs(row.coefficient) * Math.max(ablationNorms[index], 1e-9),
-        0,
-      );
-
-      const worldTarget = new Float64Array(this.hiddenSize);
-      const rawDelta = new Float64Array(this.hiddenSize);
-      pushFragments.forEach((fragment, index) => {
-        const norm = fragmentNorms[index];
-        for (let column = 0; column < this.hiddenSize; column += 1) {
-          rawDelta[column] += fragment.coefficient * fragment.direction[column];
-          if (norm > 1e-9) {
-            worldTarget[column] += fragment.coefficient / norm * fragment.direction[column];
-          }
-        }
-      });
-
-      const hasPush = euclideanNorm(worldTarget) >= 1e-9;
-      const push = hasPush ? orthoFrame(pushRows, pushReads) : { basis: [], read: [] };
-      // Push wins shared directions: each Mahalanobis-unit ablation row loses its push-span
-      // component (coefficients `P_push · u`), and the remaining ablation operator is
-      // diagonalized in its own small span so coefficients survive exactly.
-      const projectedAblations: Array<{
-        coefficient: number;
-        direction: Float64Array;
-        read: Float64Array;
-      }> = [];
-      ablationRows.forEach((row, index) => {
-        const norm = ablationNorms[index];
-        if (norm < 1e-9) return;
-        const residual = Float64Array.from(row.direction, (value) => value / norm);
-        const residualRead = Float64Array.from(ablationReads[index], (value) => value / norm);
-        const coefficients = push.read.map((pushRead) => dot(pushRead, residual));
-        coefficients.forEach((coefficient, axis) => {
-          for (let column = 0; column < this.hiddenSize; column += 1) {
-            residual[column] -= coefficient * push.basis[axis][column];
-            residualRead[column] -= coefficient * push.read[axis][column];
-          }
-        });
-        const residualNorm = metricNorm(residual, residualRead);
-        if (residualNorm >= 1e-9) {
-          projectedAblations.push({
-            coefficient: row.coefficient,
-            direction: residual.map((value) => value / residualNorm),
-            read: residualRead.map((value) => value / residualNorm),
-          });
-        }
-      });
-
-      let ablationBasis: Float64Array[] = [];
-      let ablationRead: Float64Array[] = [];
-      let ablationEigenvalues = new Float64Array();
-      if (projectedAblations.length > 0) {
-        const span = orthoFrame(
-          projectedAblations.map((fragment) => fragment.direction),
-          projectedAblations.map((fragment) => fragment.read),
-        );
-        const size = span.basis.length;
-        const reduced = new Float64Array(size * size);
-        for (const fragment of projectedAblations) {
-          const coordinates = Float64Array.from(span.read, (read) => dot(read, fragment.direction));
-          for (let left = 0; left < size; left += 1) {
-            for (let right = 0; right < size; right += 1) {
-              reduced[left * size + right] += fragment.coefficient *
-                coordinates[left] * coordinates[right];
-            }
-          }
-        }
-        const eigensystem = symmetricEigen(reduced, size);
-        const kept = Array.from(eigensystem.values.keys()).filter(
-          (index) => Math.abs(eigensystem.values[index]) >= 1e-9,
-        );
-        ablationEigenvalues = Float64Array.from(
-          kept,
-          (index) => eigensystem.values[index],
-        );
-        const rotate = (frame: readonly Float64Array[]) => kept.map((eigenIndex) => {
-          const row = new Float64Array(this.hiddenSize);
-          for (let spanIndex = 0; spanIndex < size; spanIndex += 1) {
-            const coefficient = eigensystem.vectors[spanIndex * size + eigenIndex];
-            for (let column = 0; column < this.hiddenSize; column += 1) {
-              row[column] += coefficient * frame[spanIndex][column];
-            }
-          }
-          return row;
-        });
-        ablationBasis = rotate(span.basis);
-        ablationRead = rotate(span.read);
-      }
-
-      const basis = [...push.basis, ...ablationBasis];
-      const read = [...push.read, ...ablationRead];
-      if (basis.length === 0) return;
-      if (basis.length > this.structuredHookProfile.maxRank) {
-        throw coreError(
-          "CORE_PACK_AFFINE_RANK_LIMIT",
-          `A composed affine steering group has rank ${basis.length}, above this browser model library's rank-${this.structuredHookProfile.maxRank} limit`,
-        );
-      }
-
-      let share: number;
-      const target = new Float64Array(basis.length);
-      if (hasPush) {
-        // The whitened raw displacement is the per-layer profile weight; the target is the
-        // whitened-unit push's coordinate in the merged frame (ablation axes ≈ 0).
-        share = mahalanobisNorm(whitener, rawDelta);
-        if (share < 1e-9) {
-          share = pushFragments.reduce(
-            (sum, fragment, index) => sum + Math.abs(fragment.coefficient) * fragmentNorms[index],
-            0,
-          );
-        }
-        read.forEach((row, axis) => {
-          target[axis] = dot(row, worldTarget);
-        });
-      } else {
-        share = ablationShare;
-      }
-      if (share < 1e-9) return;
-      lowered.set(programIndex, {
-        basis,
-        read,
-        target,
-        requestedKappa: Float64Array.from(
-          { length: basis.length },
-          (_, axis) => axis < push.basis.length
-            ? 0
-            : ablationEigenvalues[axis - push.basis.length],
-        ),
-        share,
-      });
-    });
-
-    const totalShare = [...lowered.values()].reduce((sum, layer) => sum + layer.share, 0);
-    const groups = new Map<number, StructuredAffineGroup>();
-    for (const [programIndex, layer] of lowered) {
-      const along = layer.share / totalShare * lowered.size * SUBSPACE_GAIN;
-      groups.set(programIndex, {
-        active: true,
-        basis: layer.basis,
-        read: layer.read,
-        neutral: this.whiteners.get(this.layerMap[programIndex])!.mean,
-        target: layer.target,
-        along,
-        kappa: Float64Array.from(layer.requestedKappa, (value) => value / along),
-      });
-    }
-    return groups;
-  }
-
-  private structuredPushFragment(
+  private pushFragment(
     term: ResolvedCoreTerm,
     layer: number,
     whitener: SerializedMahalanobisWhitener,
@@ -2111,7 +1439,7 @@ export class BrowserFeasibilityCorePackCompiler {
     if (shape === undefined) return null;
     if (
       shape.length !== 2 || shape[0] < 1 || shape[1] !== this.hiddenSize ||
-      shape[0] > this.structuredHookProfile.maxRank
+      shape[0] > BROWSER_STEERING_LIMITS.maxRank
     ) {
       throw coreError(
         "CORE_PACK_TENSOR_INVALID",
@@ -2132,419 +1460,6 @@ export class BrowserFeasibilityCorePackCompiler {
       this.hiddenSize,
     );
     return { basis, direction };
-  }
-
-  private structuredCurves(
-    term: ResolvedCoreTerm,
-  ): ReadonlyMap<number, StructuredCurve> {
-    if (term.ablation || term.projection !== null || term.manifoldPosition === null) {
-      throw coreError("CORE_PACK_CURVED_EXPRESSION_INVALID", "Invalid curved manifold term");
-    }
-    if (term.base.kind !== "manifold") {
-      throw coreError("CORE_PACK_CURVED_EXPRESSION_INVALID", "Instrument directions are not curved manifolds");
-    }
-    const manifold = term.base.manifold;
-    if (!isCurvedManifold(manifold)) {
-      throw coreError(
-        "CORE_PACK_CURVED_EXPRESSION_INVALID",
-        "A fitted flat manifold cannot be lowered as a curved GPU program",
-      );
-    }
-    const domain = structuredCurveDomain(manifold.domain, this.structuredHookProfile);
-    // The mean-1 share normalizes over the layers the term acts at (a layer
-    // clause's selection, else every fitted layer), as _manifold_layer_shares.
-    const active = fittedLayerNumbers(manifold.tensors).filter((layer) => termActsAt(term, layer));
-    const rawShares = active.map((layer) => manifold.mahalanobisShares.get(layer) ?? 0);
-    const shareMean = rawShares.reduce((sum, value) => sum + value, 0) / rawShares.length;
-    if (!(shareMean > 0) || rawShares.some((value) => !(Number.isFinite(value) && value > 0))) {
-      throw coreError("CORE_PACK_METRIC_INVALID", "Curved manifold shares are invalid");
-    }
-    const target = resolveCurvePosition(manifold, term.manifoldPosition, domain.axes);
-    const onto = term.coefficients[1] ?? 0;
-    const periodic = domain.axes.some((axis) => axis.periodic);
-    const curves = new Map<number, StructuredCurve>();
-    for (const layer of active) {
-      const programIndex = this.layerMap.indexOf(layer);
-      if (programIndex < 0) {
-        throw coreError(
-          "CORE_PACK_LAYER_MISMATCH",
-          `Core manifold layer ${layer} is outside the compiled model layer map`,
-        );
-      }
-      const prefix = `layer_${layer}`;
-      const basisShape = manifold.tensors.description.shapes.get(`${prefix}.basis`);
-      const nodeShape = manifold.tensors.description.shapes.get(`${prefix}.node_params`);
-      if (!basisShape || !nodeShape || nodeShape[1] !== domain.embedDim) {
-        throw coreError(
-          "CORE_PACK_CURVED_SHAPE_INVALID",
-          "The fitted RBF embedding does not match the manifold domain",
-        );
-      }
-      const rank = basisShape[0];
-      const nodeCount = nodeShape[0];
-      if (
-        rank > this.structuredHookProfile.maxRank ||
-        nodeCount > this.structuredHookProfile.maxCurveNodes
-      ) {
-        throw coreError(
-          "CORE_PACK_CURVED_SHAPE_LIMIT",
-          `Curved GPU programs support rank ${this.structuredHookProfile.maxRank} and ${this.structuredHookProfile.maxCurveNodes} nodes`,
-        );
-      }
-      const sigmaWeights = manifold.tensors.tensor(
-        `${prefix}.sigma_rbf_weights`,
-        [nodeCount, 1],
-      ).data;
-      const sigmaPolynomial = manifold.tensors.tensor(
-        `${prefix}.sigma_poly_coeffs`,
-        [domain.embedDim + 1, 1],
-      ).data;
-      const origin = manifold.originPerLayer.get(layer);
-      if (origin === undefined || origin.length !== domain.axes.length) {
-        throw coreError(
-          "CORE_PACK_CURVED_SHAPE_INVALID",
-          `Core manifold layer ${layer} has an incompatible origin`,
-        );
-      }
-      curves.set(programIndex, {
-        active: true,
-        domainKind: domain.kind,
-        basis: rows(manifold.tensors.tensor(`${prefix}.basis`, [rank, this.hiddenSize]).data, rank, this.hiddenSize),
-        read: rows(manifold.tensors.tensor(`${prefix}.read`, [rank, this.hiddenSize]).data, rank, this.hiddenSize),
-        neutral: manifold.tensors.tensor(`${prefix}.mean`, [this.hiddenSize]).data,
-        nodeParameters: rows(
-          manifold.tensors.tensor(`${prefix}.node_params`, [nodeCount, domain.embedDim]).data,
-          nodeCount,
-          domain.embedDim,
-        ),
-        rbfWeights: rows(manifold.tensors.tensor(`${prefix}.rbf_weights`, [nodeCount, rank]).data, nodeCount, rank),
-        polynomial: rows(
-          manifold.tensors.tensor(`${prefix}.poly_coeffs`, [domain.embedDim + 1, rank]).data,
-          domain.embedDim + 1,
-          rank,
-        ),
-        coordinateOffset: manifold.tensors.tensor(
-          `${prefix}.coord_offset`,
-          [domain.embedDim],
-        ).data,
-        coordinateScale: manifold.tensors.tensor(
-          `${prefix}.coord_scale`,
-          [domain.embedDim],
-        ).data,
-        origin,
-        target,
-        axes: domain.axes,
-        along: periodic
-          ? Math.max(0, Math.min(1, Math.max(0, Math.min(1, term.coefficient)) * MANIFOLD_ALONG_GAIN))
-          : Math.max(0, Math.min(1, term.coefficient)) *
-            (manifold.mahalanobisShares.get(layer)! / shareMean) * MANIFOLD_ALONG_GAIN,
-        onto: Math.max(0, Math.min(1, onto *
-          (manifold.mahalanobisShares.get(layer)! / shareMean) * MANIFOLD_ONTO_GAIN)),
-        sigmaRbfWeights: sigmaWeights,
-        sigmaPolynomial,
-        damping: 1e-3,
-      });
-    }
-    return curves;
-  }
-
-  /** One attached probe on the device: an SAE or R-lens probe in its probe slots, a geometry
-   *  probe in the geometry readout producing its own scores and the `gateKeys` a gate reads
-   *  (a key it cannot produce is left out: that gate never fires). */
-  private installGateProbe(
-    name: string,
-    probeIndex: number,
-    layers: StructuredHookLayer[],
-    gateKeys: readonly string[],
-  ): InstalledProbeProgram {
-    const attached = this.attachedProbes.get(name);
-    if (attached === undefined || attached.family === "units" || (attached.family === "lens" && attached.namespace === "slens")) {
-      throw coreError("CORE_PACK_GATE_PROBE_UNAVAILABLE", `${name} is not an attached device probe`);
-    }
-    if (attached.family === "sae") {
-      const saeFeatureId = String(attached.feature_id);
-      const feature = this.instruments.saeFeature(saeFeatureId);
-      const programIndex = this.layerMap.indexOf(feature.layer);
-      if (programIndex < 0) {
-        throw coreError(
-          "SAE_PACK_LAYER_MISMATCH",
-          `SAE feature ${name} is attached to a layer outside the loaded runtime`,
-        );
-      }
-      (layers[programIndex].probes as StructuredProbe[])[probeIndex] = saeFeatureProbe(
-        feature.encoderDirection,
-        feature.featureBias,
-        feature.encoderInputBias,
-        feature.maxAct,
-        feature.activation,
-        feature.threshold,
-      );
-      return { slots: [{ layer: programIndex, probe: probeIndex }], geometry: null };
-    }
-    if (attached.family === "lens") {
-      const token = this.instruments.jlensToken(attached.word);
-      const slots: StructuredMeasurementSlot[] = [];
-      for (const layer of token.directions.keys()) {
-        const programIndex = this.layerMap.indexOf(layer);
-        if (programIndex < 0) continue;
-        (layers[programIndex].probes as StructuredProbe[])[probeIndex] = {
-          kind: "jlens",
-          direction: new Float32Array(this.hiddenSize),
-          bias: 0,
-        };
-        slots.push({ layer: programIndex, probe: probeIndex });
-      }
-      if (slots.length === 0) {
-        throw coreError(
-          "JLENS_PACK_LAYER_MISMATCH",
-          `R-lens token ${name} has no layer in the loaded runtime`,
-        );
-      }
-      return { slots, geometry: null };
-    }
-    let manifold: CoreManifold;
-    try {
-      manifold = this.resolveProbeManifold(attached.manifold);
-    } catch {
-      throw coreError(
-        "CORE_PACK_GATE_PROBE_UNAVAILABLE",
-        `The installed browser packs do not provide live probe ${name}`,
-      );
-    }
-    const geometryTarget = { name: attached.name, topN: attached.top_n };
-    this.assertGeometryProbeLowerable(manifold);
-    const built = this.structuredGeometryProbe(manifold);
-    for (const [programIndex, probe] of built.layers) {
-      (layers[programIndex].geometryProbes as StructuredGeometryProbe[])[probeIndex] = probe;
-    }
-    // The readout's key family (native `flat_scalars`): every axis, the fraction, the membership,
-    // and a distance and an assignment per label.
-    const produced = new Set([
-      ...(built.intrinsicDim > 0 ? [name] : []),
-      ...Array.from({ length: built.intrinsicDim }, (_, axis) => `${name}[${axis}]`),
-      `${name}:fraction`,
-      `${name}:membership`,
-      ...built.labels.flatMap((label) => [`${name}@${label}`, `${name}~${label}`]),
-    ]);
-    return {
-      slots: [],
-      geometry: {
-        name: geometryTarget.name,
-        scoreKeys: [...new Set([name, ...gateKeys])].filter((key) => produced.has(key)),
-        manifold: manifold.selectorKey,
-        labels: built.labels,
-        topN: geometryTarget.topN,
-        intrinsicDim: built.intrinsicDim,
-        rank: built.rank,
-        shareWeights: built.shareWeights,
-        assignBandwidth: built.assignBandwidth,
-        assignLogVolumeBias: built.assignLogVolumeBias,
-        labelScale: built.labelScale,
-      },
-    };
-  }
-
-  private measurementProbe(name: string | undefined): StructuredMeasurementProbe | null {
-    if (name === undefined) return null;
-    const attached = this.attachedProbes.get(name);
-    if (attached?.family === "lens") {
-      return { name, family: "lens", tokenId: attached.token_id ?? undefined };
-    }
-    if (attached?.family === "sae") {
-      return {
-        name,
-        family: "sae",
-        featureId: attached.feature_id,
-        label: attached.label,
-        maxAct: attached.max_act,
-      };
-    }
-    if (attached?.family === "geometry") return { name, family: "geometry" };
-    return measurementProbe(name, this.instruments);
-  }
-
-  private structuredGeometryWhitener(layer: number): StructuredGeometryWhitener {
-    const whitener = this.whiteners.get(layer);
-    if (!whitener || whitener.rank > this.structuredHookProfile.maxWhitenerRank) {
-      throw coreError(
-        "CORE_PACK_WHITENER_UNAVAILABLE",
-        `Geometry readout requires a supported whitener for layer ${layer}`,
-      );
-    }
-    return {
-      rank: whitener.rank,
-      ridge: whitener.ridge,
-      basis: rows64(whitener.basis, whitener.rank, whitener.columns),
-      correction: Float64Array.from(whitener.eigenvalues, (value) =>
-        1 / (value + whitener.ridge) - 1 / whitener.ridge
-      ),
-    };
-  }
-
-  private structuredGeometryProbe(manifold: CoreManifold): {
-    layers: ReadonlyMap<number, StructuredGeometryProbe>;
-    labels: string[];
-    intrinsicDim: number;
-    rank: number;
-    shareWeights: number[];
-    assignBandwidth: number[];
-    assignLogVolumeBias: number[];
-    labelScale: number;
-  } {
-    const fitted = fittedLayerNumbers(manifold.tensors);
-    const schemaRank = manifold.tensors.description.shapes.get(`layer_${fitted[0]}.basis`)![0];
-    const intrinsicDim = manifoldIntrinsicDimension(manifold);
-    const injectNeutral = !manifold.labels.includes("neutral");
-    const labels = [...manifold.labels, ...(injectNeutral ? ["neutral"] : [])];
-    const rawShares = fitted.map((layer) => Math.max(
-      manifold.mahalanobisShares.get(layer) ?? 0,
-      1e-6,
-    ));
-    const totalShare = rawShares.reduce((sum, value) => sum + value, 0);
-    const normalizedShares = rawShares.map((value) => value / totalShare);
-    const shareWeights = this.layerMap.map((layer) => {
-      const index = fitted.indexOf(layer);
-      return index < 0 ? 0 : normalizedShares[index];
-    });
-    const layers = new Map<number, StructuredGeometryProbe>();
-    const bandwidthPerLayer: Array<{ values: number[]; weight: number }> = [];
-    for (let fittedIndex = 0; fittedIndex < fitted.length; fittedIndex += 1) {
-      const layer = fitted[fittedIndex];
-      const programIndex = this.layerMap.indexOf(layer);
-      if (programIndex < 0) continue;
-      const prefix = `layer_${layer}`;
-      const rank = manifold.tensors.description.shapes.get(`${prefix}.basis`)![0];
-      const whitener = this.whiteners.get(layer)!;
-      const basis = manifold.tensors.tensor(
-        `${prefix}.basis`,
-        [rank, this.hiddenSize],
-      ).data;
-      const basisRows = rows(basis, rank, this.hiddenSize);
-      const gram = restrictedInverseCovariance(basis, rank, whitener);
-      const cholesky = lowerCholesky(gram, rank);
-      const gramInverse = inversePositiveDefinite(cholesky, rank);
-      const mean = manifold.tensors.tensor(`${prefix}.mean`, [this.hiddenSize]).data;
-      const inverseMean = applySerializedInverse(whitener, mean);
-      const isCurved = manifold.tensors.keys.includes(`${prefix}.node_params`);
-      let reducedNodes: Float32Array;
-      let coordinateMap: Float64Array[];
-      let coordinateBias: Float64Array;
-      let curve: StructuredCurve | null = null;
-      let curveNodeCoordinates: Float32Array[] | undefined;
-      let curveNodeValues: Float32Array[] | undefined;
-      let foot: Float32Array | null = null;
-      if (isCurved) {
-        const domain = structuredCurveDomain(manifold.domain, this.structuredHookProfile);
-        curve = coreGeometryCurve(manifold, layer, domain, this.hiddenSize);
-        curveNodeCoordinates = rows(
-          manifold.tensors.tensor(
-            "node_coords",
-            [manifold.labels.length, intrinsicDim],
-          ).data,
-          manifold.labels.length,
-          intrinsicDim,
-        );
-        curveNodeValues = curveNodeCoordinates.map((coordinate) =>
-          evaluateCoreCurve(curve!, coordinate)
-        );
-        reducedNodes = flattenRows(curveNodeValues, rank);
-        coordinateMap = Array.from({ length: intrinsicDim }, () => new Float64Array(rank));
-        coordinateBias = new Float64Array(intrinsicDim);
-        foot = manifold.originPerLayer.get(layer)?.slice() ?? null;
-        if (foot === null) {
-          throw coreError(
-            "CORE_PACK_CURVED_SHAPE_INVALID",
-            `Curved probe ${manifold.key} has no origin for layer ${layer}`,
-          );
-        }
-      } else {
-        reducedNodes = manifold.tensors.tensor(
-          `${prefix}.node_coords`,
-          [manifold.labels.length, rank],
-        ).data;
-        const authorCoordinates = manifold.tensors.tensor(
-          "node_coords",
-          [manifold.labels.length, intrinsicDim],
-        ).data;
-        const affine = affineCoordinateMap(
-          reducedNodes,
-          authorCoordinates,
-          manifold.labels.length,
-          rank,
-          intrinsicDim,
-        );
-        coordinateMap = affine.map;
-        coordinateBias = affine.bias;
-      }
-      const nodeWhite = multiplyRows(
-        reducedNodes,
-        manifold.labels.length,
-        rank,
-        cholesky,
-      );
-      let neutralWhite: Float32Array = new Float32Array(rank);
-      if (curve !== null && foot !== null) {
-        neutralWhite = multiplyRows(
-          evaluateCoreCurve(curve, foot),
-          1,
-          rank,
-          cholesky,
-        );
-      }
-      const candidates = rows(nodeWhite, manifold.labels.length, rank);
-      if (injectNeutral) candidates.push(neutralWhite);
-      const bandwidth = geometryLayerBandwidth(
-        candidates.slice(0, manifold.labels.length),
-        neutralWhite,
-        injectNeutral,
-        curve,
-        curveNodeCoordinates,
-        gram,
-      );
-      bandwidthPerLayer.push({ values: bandwidth, weight: normalizedShares[fittedIndex] });
-      layers.set(programIndex, {
-        active: true,
-        mean,
-        inverseMean,
-        basis: basisRows,
-        gramInverse,
-        cholesky,
-        candidateWhite: candidates,
-        coordinateMap,
-        coordinateBias,
-        curve,
-        curveNodeCoordinates,
-        curveNodeValues,
-        foot,
-      });
-    }
-    const assignBandwidth = new Array(labels.length).fill(0);
-    bandwidthPerLayer.forEach(({ values, weight }) => {
-      for (let candidate = 0; candidate < labels.length; candidate += 1) {
-        assignBandwidth[candidate] += weight * values[candidate];
-      }
-    });
-    const medianBandwidth = Math.max(1e-6, median(assignBandwidth));
-    for (let index = 0; index < assignBandwidth.length; index += 1) {
-      assignBandwidth[index] = Math.max(assignBandwidth[index], 1e-3 * medianBandwidth);
-    }
-    const assignLogVolumeBias = assignBandwidth.map((value) => -schemaRank * Math.log(value));
-    const labelScale = Math.max(1e-8, median(assignBandwidth.slice(0, manifold.labels.length)));
-    return {
-      layers,
-      labels,
-      intrinsicDim,
-      rank: schemaRank,
-      shareWeights,
-      assignBandwidth,
-      assignLogVolumeBias,
-      labelScale,
-    };
-  }
-
-  private instrumentProgramProbeName(name: string): string {
-    const attached = this.attachedProbes.get(name);
-    return attached?.family === "lens" ? `jlens/${attached.word}` : name;
   }
 
   private termDirection(
@@ -2590,7 +1505,7 @@ export class BrowserFeasibilityCorePackCompiler {
     if (atom.manifold.tensors.keys.includes(`${prefix}.node_params`)) {
       throw coreError(
         "CORE_PACK_CURVED_UNAVAILABLE",
-        "The current browser model library cannot execute curved manifold steering",
+        "The browser runtime cannot execute this curved manifold steering",
       );
     }
     const basis = atom.manifold.tensors.tensor(`${prefix}.basis`, [1, this.hiddenSize]).data;
@@ -2606,30 +1521,6 @@ export class BrowserFeasibilityCorePackCompiler {
       );
     }
     return { basis, nodeCoordinate: coordinates[atom.labelIndex], mahalanobisShare };
-  }
-
-  private validateAffineManifoldLayers(manifold: CoreManifold): void {
-    const fittedLayers = fittedLayerNumbers(manifold.tensors);
-    if (fittedLayers.length === 0) {
-      throw coreError("CORE_PACK_TENSOR_INVALID", "The selected core manifold has no fitted layers");
-    }
-    for (const layer of fittedLayers) {
-      if (!this.layerMap.includes(layer)) {
-        throw coreError(
-          "CORE_PACK_LAYER_MISMATCH",
-          `Core manifold layer ${layer} is outside the compiled model layer map`,
-        );
-      }
-    }
-    if (
-      manifold.labels.length + (manifold.labels.includes("neutral") ? 0 : 1) >
-        this.structuredHookProfile.maxGeometryCandidates
-    ) {
-      throw coreError(
-        "CORE_PACK_GEOMETRY_CANDIDATE_LIMIT",
-        `Probe ${manifold.key} has too many node candidates for this browser model library`,
-      );
-    }
   }
 
   steeringDelta(parent: string | null, child: string | null): string {
@@ -2832,7 +1723,7 @@ export class BrowserFeasibilityCorePackCompiler {
     }
     const whitener = this.whiteners.get(layer);
     if (whitener === undefined) return 0;
-    const fragment = this.structuredPushFragment(term, layer, whitener);
+    const fragment = this.pushFragment(term, layer, whitener);
     return fragment === null ? 0 : Math.max(0, mahalanobisNorm(whitener, fragment.direction));
   }
 
@@ -3100,7 +1991,6 @@ export class BrowserFeasibilityCorePackCompiler {
 async function loadCoreManifolds(
   artifact: BrowserModelArtifact,
   request: BrowserModelLoadRequest,
-  profile: StructuredHookCapacityProfile,
 ): Promise<{ key: string; manifolds: CoreManifold[] }> {
   if (
     !artifact.manifest.path.endsWith(".drowse") &&
@@ -3117,7 +2007,7 @@ async function loadCoreManifolds(
   return {
     key: verified.primaryIdentity.join("/"),
     manifolds: await Promise.all(fitted.map((candidate) =>
-      loadVerifiedManifold(verified, request, profile, candidate)
+      loadVerifiedManifold(verified, request, candidate)
     )),
   };
 }
@@ -3125,13 +2015,12 @@ async function loadCoreManifolds(
 async function loadInstalledManifolds(
   archive: Blob,
   request: BrowserModelLoadRequest,
-  profile: StructuredHookCapacityProfile,
 ): Promise<CoreManifold[]> {
   const verified = await validateDrowseArchive(archive, { signal: request.signal });
   const matches = matchingFittedArtifacts(verified, request, true);
   // A fit from before typed frames is a miss (native's stale fit), not a broken install.
   const loaded = await Promise.all(matches.map((candidate) =>
-    loadVerifiedManifold(verified, request, profile, candidate).catch((error: unknown) => {
+    loadVerifiedManifold(verified, request, candidate).catch((error: unknown) => {
       if ((error as { code?: unknown } | null)?.code === "CORE_PACK_FIT_STALE") return null;
       throw error;
     })
@@ -3142,7 +2031,6 @@ async function loadInstalledManifolds(
 async function loadVerifiedManifold(
   verified: VerifiedDrowseArchive,
   request: BrowserModelLoadRequest,
-  profile: StructuredHookCapacityProfile,
   fitted: VerifiedDrowseArchive["fittedArtifacts"][number],
 ): Promise<CoreManifold> {
   const tensorBytes = await readVerifiedDrowseArchiveFile(
@@ -3180,12 +2068,12 @@ async function loadVerifiedManifold(
     const layer = Number(rawLayer);
     if (
       !Number.isSafeInteger(layer) || layer < 0 || !Array.isArray(rawOrigin) ||
-      rawOrigin.length === 0 || rawOrigin.length > profile.maxIntrinsicDim ||
+      rawOrigin.length === 0 || rawOrigin.length > BROWSER_STEERING_LIMITS.maxIntrinsicDim ||
       rawOrigin.some((value) => typeof value !== "number" || !Number.isFinite(value))
     ) {
       throw coreError(
         "CORE_PACK_CURVED_DIMENSION_UNAVAILABLE",
-        `Browser curves support between one and ${profile.maxIntrinsicDim} authoring coordinates`,
+        `Browser curves support between one and ${BROWSER_STEERING_LIMITS.maxIntrinsicDim} authoring coordinates`,
       );
     }
     originPerLayer.set(layer, Float32Array.from(rawOrigin as number[]));
@@ -3266,9 +2154,9 @@ async function loadVerifiedManifold(
     hyperparams: isRecord(verified.manifold.hyperparams)
       ? structuredClone(verified.manifold.hyperparams) as Record<string, number | string>
       : {},
-    fitted_models: [request.variant.runtimeIdentity.sourceModel],
+    fitted_models: [request.variant.runtimeIdentity.model.sourceModel],
     tensor_variants: {
-      [request.variant.runtimeIdentity.sourceModel]: [
+      [request.variant.runtimeIdentity.model.sourceModel]: [
         fitted.variant === "raw" ? "raw" : `sae-${fitted.variantIdentity}`,
       ],
     },
@@ -3550,7 +2438,7 @@ export async function loadCoreWhiteners(
   const context = request.variant.contextProfiles?.find(
     (profile) => profile.contextTokens === request.contextTokens,
   );
-  const compatibleBindings = runtimeBindings(request, request.contextTokens);
+  const compatibleBindings = modelPackBindings(request, request.contextTokens);
   if (
     keys.length !== expectedKeys.length ||
     keys.some((key, index) => key !== expectedKeys[index]) ||
@@ -3559,8 +2447,8 @@ export async function loadCoreWhiteners(
       sidecar.runtime_identity_sha256 === binding.runtimeIdentitySha256 &&
       sidecar.context_binding_sha256 === binding.contextBindingSha256
     ) ||
-    sidecar.hidden_size !== request.variant.runtimeIdentity.hiddenSize ||
-    !sameLayerMap(sidecar.layer_map, request.variant.runtimeIdentity.layerMap) ||
+    sidecar.hidden_size !== request.variant.runtimeIdentity.model.hiddenSize ||
+    !sameLayerMap(sidecar.layer_map, request.variant.runtimeIdentity.model.layerMap) ||
     sidecar.tensors_sha256 !== tensorArtifact.manifest.sha256 ||
     !isRecord(sidecar.ridge_per_layer)
   ) {
@@ -3573,8 +2461,8 @@ export async function loadCoreWhiteners(
     new Uint8Array(await tensorArtifact.file.arrayBuffer()),
     tensorArtifact.manifest.path,
   );
-  const hiddenSize = request.variant.runtimeIdentity.hiddenSize;
-  const layerMap = request.variant.runtimeIdentity.layerMap;
+  const hiddenSize = request.variant.runtimeIdentity.model.hiddenSize;
+  const layerMap = request.variant.runtimeIdentity.model.layerMap;
   const expectedTensorKeys: string[] = [];
   const result = new Map<number, SerializedMahalanobisWhitener>();
   for (const layer of layerMap) {
@@ -3657,9 +2545,9 @@ async function selectCoreWhiteners(
     );
   }
   const allowedBindings = (request.variant.contextProfiles ?? []).flatMap((candidate) =>
-    runtimeBindings(request, candidate.contextTokens)
+    modelPackBindings(request, candidate.contextTokens)
   );
-  const selectedBindings = runtimeBindings(request, request.contextTokens);
+  const selectedBindings = modelPackBindings(request, request.contextTokens);
   const seenBindings = new Set<string>();
   let selected: { tensor: BrowserModelArtifact; sidecar: BrowserModelArtifact } | null = null;
   for (const [key, tensor] of tensors) {
@@ -3737,36 +2625,17 @@ function matchingFittedArtifacts(
   request: BrowserModelLoadRequest,
   requireContextBinding = false,
 ): readonly VerifiedDrowseArchive["fittedArtifacts"][number][] {
-  const compatibleBindings = runtimeBindings(request, request.contextTokens);
+  const compatibleBindings = modelPackBindings(request, request.contextTokens);
   return verified.fittedArtifacts.filter((artifact) =>
     (artifact.variant === "raw" && artifact.variantIdentity === null ||
       artifact.variant === "sae" && artifact.variantIdentity !== null) &&
-    artifact.modelId === request.variant.runtimeIdentity.sourceModel &&
+    artifact.modelId === request.variant.runtimeIdentity.model.sourceModel &&
     compatibleBindings.some((binding) =>
       artifact.modelFingerprint === binding.runtimeIdentitySha256 &&
       (!requireContextBinding && artifact.contextBindingSha256 === null ||
         artifact.contextBindingSha256 === binding.contextBindingSha256)
     )
   );
-}
-
-/** The variant's runtime binding at `contextTokens` (none when the variant does not offer that
- *  context): what a core artifact's fingerprint and context binding must equal. */
-function runtimeBindings(
-  request: BrowserModelLoadRequest,
-  contextTokens: number,
-): readonly {
-  runtimeIdentitySha256: string;
-  contextBindingSha256: string;
-}[] {
-  const profile = request.variant.contextProfiles?.find(
-    (candidate) => candidate.contextTokens === contextTokens,
-  );
-  if (!profile) return [];
-  return [{
-    runtimeIdentitySha256: request.variant.runtimeIdentitySha256,
-    contextBindingSha256: profile.bindingSha256,
-  }];
 }
 
 function fittedLayerNumbers(tensors: Fp32SafetensorsReader): number[] {
@@ -3803,122 +2672,6 @@ function manifoldLabelNeedsPosition(manifold: CoreManifold): boolean {
     const shape = manifold.tensors.description.shapes.get(`layer_${layer}.basis`);
     return shape !== undefined && shape[0] !== 1;
   });
-}
-
-function isCurvedPositionTerm(term: ResolvedCoreTerm): boolean {
-  return term.manifoldPosition !== null &&
-    term.base.kind === "manifold" &&
-    isCurvedManifold(term.base.manifold);
-}
-
-function groupAffineTermsByTrigger(
-  terms: readonly ResolvedCoreTerm[],
-): StructuredAffineTermGroup[] {
-  const groups = new Map<string, StructuredAffineTermGroup>();
-  for (const term of terms) {
-    if (Math.abs(term.coefficient) < 1e-9) continue;
-    const key = structuredTriggerKey(term.trigger);
-    let group = groups.get(key);
-    if (group === undefined) {
-      group = { trigger: term.trigger, terms: [] };
-      groups.set(key, group);
-    }
-    group.terms.push(term);
-  }
-  return [...groups.values()];
-}
-
-function termActsAt(term: ResolvedCoreTerm, layer: number): boolean {
-  return term.actsAt === null || term.actsAt.has(layer);
-}
-
-function structuredTriggerKey(trigger: SteeringTrigger | null): string {
-  const phase = trigger?.phase ?? { kind: "both" as const };
-  const phaseKey = phase.kind === "first" || phase.kind === "after"
-    ? `${phase.kind}:${phase.tokens}`
-    : phase.kind;
-  const gate = trigger?.gate;
-  return gate === null || gate === undefined
-    ? `${phaseKey}|none`
-    : `${phaseKey}|${gate.probe}|${gate.operator}|${gate.threshold}`;
-}
-
-function symmetricEigen(
-  matrix: Float64Array,
-  dimensions: number,
-): { values: Float64Array; vectors: Float64Array } {
-  const diagonalized = matrix.slice();
-  const vectors = new Float64Array(dimensions * dimensions);
-  for (let index = 0; index < dimensions; index += 1) {
-    vectors[index * dimensions + index] = 1;
-  }
-  const tolerance = Math.max(...diagonalized.map(Math.abs), 0) *
-    Number.EPSILON * dimensions;
-  for (
-    let iteration = 0;
-    iteration < Math.max(32, dimensions * dimensions * 64);
-    iteration += 1
-  ) {
-    let left = 0;
-    let right = 0;
-    let largest = 0;
-    for (let row = 0; row < dimensions; row += 1) {
-      for (let column = row + 1; column < dimensions; column += 1) {
-        const magnitude = Math.abs(diagonalized[row * dimensions + column]);
-        if (magnitude > largest) {
-          largest = magnitude;
-          left = row;
-          right = column;
-        }
-      }
-    }
-    if (largest <= tolerance) break;
-    const leftValue = diagonalized[left * dimensions + left];
-    const rightValue = diagonalized[right * dimensions + right];
-    const cross = diagonalized[left * dimensions + right];
-    const angle = 0.5 * Math.atan2(2 * cross, rightValue - leftValue);
-    const cosine = Math.cos(angle);
-    const sine = Math.sin(angle);
-    for (let index = 0; index < dimensions; index += 1) {
-      if (index === left || index === right) continue;
-      const oldLeft = diagonalized[index * dimensions + left];
-      const oldRight = diagonalized[index * dimensions + right];
-      const nextLeft = cosine * oldLeft - sine * oldRight;
-      const nextRight = sine * oldLeft + cosine * oldRight;
-      diagonalized[index * dimensions + left] = nextLeft;
-      diagonalized[left * dimensions + index] = nextLeft;
-      diagonalized[index * dimensions + right] = nextRight;
-      diagonalized[right * dimensions + index] = nextRight;
-    }
-    diagonalized[left * dimensions + left] = cosine * cosine * leftValue -
-      2 * sine * cosine * cross + sine * sine * rightValue;
-    diagonalized[right * dimensions + right] = sine * sine * leftValue +
-      2 * sine * cosine * cross + cosine * cosine * rightValue;
-    diagonalized[left * dimensions + right] = 0;
-    diagonalized[right * dimensions + left] = 0;
-    for (let index = 0; index < dimensions; index += 1) {
-      const oldLeft = vectors[index * dimensions + left];
-      const oldRight = vectors[index * dimensions + right];
-      vectors[index * dimensions + left] = cosine * oldLeft - sine * oldRight;
-      vectors[index * dimensions + right] = sine * oldLeft + cosine * oldRight;
-    }
-  }
-  const order = Array.from({ length: dimensions }, (_, index) => index)
-    .sort((left, right) =>
-      diagonalized[left * dimensions + left] -
-      diagonalized[right * dimensions + right]
-    );
-  const values = Float64Array.from(
-    order,
-    (index) => diagonalized[index * dimensions + index],
-  );
-  const orderedVectors = new Float64Array(dimensions * dimensions);
-  order.forEach((source, column) => {
-    for (let row = 0; row < dimensions; row += 1) {
-      orderedVectors[row * dimensions + column] = vectors[row * dimensions + source];
-    }
-  });
-  return { values, vectors: orderedVectors };
 }
 
 function centeredCoordinateRank(
@@ -4122,42 +2875,10 @@ function encodeVariantIdentity(value: string): string {
   return `_z${output}`;
 }
 
-function disabledStructuredGroup(hiddenSize: number): StructuredAffineGroup {
-  const basis = new Float32Array(hiddenSize);
-  basis[0] = 1;
-  return {
-    active: false,
-    basis: [basis],
-    read: [basis],
-    neutral: new Float32Array(hiddenSize),
-    target: [0],
-    along: 0,
-    kappa: [0],
-  };
-}
-
-function disabledStructuredProbe(hiddenSize: number): StructuredProbe {
-  return { kind: "disabled", direction: new Float32Array(hiddenSize), bias: 0 };
-}
-
-/** What one gate key reads (`BrowserFeasibilityCorePackCompiler.resolveGate`). */
-type GateResolution =
-  | { readonly kind: "never" }
-  | { readonly kind: "unit" | "slens" | "slot" | "geometry"; readonly probe: string };
-
 type GateChannel =
   | { readonly kind: "axis"; readonly index: number }
   | { readonly kind: "fraction" | "membership" }
   | { readonly kind: "distance" | "assignment"; readonly label: string };
-
-/** Native `_CHANNEL_WORDS`. */
-const GATE_CHANNEL_WORDS: Readonly<Record<GateChannel["kind"], string>> = {
-  axis: "coordinate axis",
-  fraction: "subspace fraction",
-  membership: "tube membership",
-  distance: "label distance",
-  assignment: "soft assignment",
-};
 
 /** Native `parse_gate_ref`: a verbatim gate scalar key into the probe it names and its channel
  *  (`name[i]`, `name:fraction`, `name:membership`, `name@label`, `name~label`, else axis 0). */
@@ -4176,39 +2897,21 @@ export function parseGateRef(key: string): { probe: string; channel: GateChannel
   return { probe: key, channel: { kind: "axis", index: 0 } };
 }
 
-function hookControl(
-  trigger: SteeringTrigger | null,
-  gates: ReadonlyMap<string, GateResolution>,
-  gateSlots: ReadonlyMap<string, readonly StructuredMeasurementSlot[]>,
-): StructuredHookControl {
-  const phase: SteeringPhase = trigger?.phase ?? { kind: "both" };
-  const gate = trigger?.gate ?? null;
-  if (gate === null) return { enabled: true, phase, gate: null };
-  const resolved = gates.get(gate.probe) ?? { kind: "never" };
-  // A gate that reads nothing never fires (native: no score, inactive).
-  if (resolved.kind === "never") return { enabled: false, phase, gate: null };
-  const read = resolved.kind === "slot"
-    ? { slots: gateSlots.get(resolved.probe) ?? [] }
-    : { slots: [], scoreKey: resolved.kind === "geometry" ? gate.probe : resolved.probe };
-  return { enabled: true, phase, gate: { ...read, operator: gate.operator, threshold: gate.threshold } };
-}
-
-function structuredCurveDomain(
+function curveDomain(
   domain: Record<string, unknown>,
-  profile: StructuredHookCapacityProfile,
 ): {
   kind: "box" | "custom" | "sphere";
-  axes: readonly StructuredCurveAxis[];
+  axes: readonly CurveAxis[];
   embedDim: number;
 } {
   if (domain.type === "box" && Array.isArray(domain.axes)) {
-    if (domain.axes.length === 0 || domain.axes.length > profile.maxIntrinsicDim) {
+    if (domain.axes.length === 0 || domain.axes.length > BROWSER_STEERING_LIMITS.maxIntrinsicDim) {
       throw coreError(
         "CORE_PACK_CURVED_DIMENSION_UNAVAILABLE",
-        `Browser curves support between one and ${profile.maxIntrinsicDim} authoring coordinates`,
+        `Browser curves support between one and ${BROWSER_STEERING_LIMITS.maxIntrinsicDim} authoring coordinates`,
       );
     }
-    const axes = domain.axes.map((value): StructuredCurveAxis => {
+    const axes = domain.axes.map((value): CurveAxis => {
       if (
         !isRecord(value) || typeof value.periodic !== "boolean" ||
         typeof value.period !== "number" || !Number.isFinite(value.period) || value.period <= 0 ||
@@ -4225,10 +2928,10 @@ function structuredCurveDomain(
       };
     });
     const embedDim = axes.reduce((sum, axis) => sum + (axis.periodic ? 2 : 1), 0);
-    if (embedDim > profile.maxEmbedDim) {
+    if (embedDim > BROWSER_STEERING_LIMITS.maxEmbedDim) {
       throw coreError(
         "CORE_PACK_CURVED_DIMENSION_UNAVAILABLE",
-        `Browser curve embeddings support at most ${profile.maxEmbedDim} coordinates`,
+        `Browser curve embeddings support at most ${BROWSER_STEERING_LIMITS.maxEmbedDim} coordinates`,
       );
     }
     return { kind: "box", axes, embedDim };
@@ -4236,11 +2939,11 @@ function structuredCurveDomain(
   if (
     domain.type === "sphere" && Number.isSafeInteger(domain.dim) &&
     (domain.dim as number) >= 1 &&
-    (domain.dim as number) <= profile.maxIntrinsicDim &&
-    (domain.dim as number) + 1 <= profile.maxEmbedDim
+    (domain.dim as number) <= BROWSER_STEERING_LIMITS.maxIntrinsicDim &&
+    (domain.dim as number) + 1 <= BROWSER_STEERING_LIMITS.maxEmbedDim
   ) {
     const dim = domain.dim as number;
-    const axes = Array.from({ length: dim }, (_, axis): StructuredCurveAxis => ({
+    const axes = Array.from({ length: dim }, (_, axis): CurveAxis => ({
       periodic: axis === dim - 1,
       period: 2 * Math.PI,
       lowerBound: 0,
@@ -4252,8 +2955,8 @@ function structuredCurveDomain(
     domain.type === "custom" && Number.isSafeInteger(domain.embed_dim) &&
     (domain.embed_dim as number) > 0 &&
     (domain.embed_dim as number) <= Math.min(
-      profile.maxIntrinsicDim,
-      Math.floor(profile.maxEmbedDim / 2),
+      BROWSER_STEERING_LIMITS.maxIntrinsicDim,
+      Math.floor(BROWSER_STEERING_LIMITS.maxEmbedDim / 2),
     )
   ) {
     const embedDim = domain.embed_dim as number;
@@ -4264,7 +2967,7 @@ function structuredCurveDomain(
     if (rawBounds && rawBounds.length !== embedDim) {
       throw coreError("CORE_PACK_CURVED_TOPOLOGY_INVALID", "The custom domain bounds are invalid");
     }
-    const axes = Array.from({ length: embedDim }, (_, axis): StructuredCurveAxis => {
+    const axes = Array.from({ length: embedDim }, (_, axis): CurveAxis => {
       const bound = rawBounds?.[axis];
       if (bound === undefined || bound === null) {
         return {
@@ -4301,11 +3004,11 @@ function coreGeometryCurve(
   layer: number,
   domain: {
     kind: "box" | "custom" | "sphere";
-    axes: readonly StructuredCurveAxis[];
+    axes: readonly CurveAxis[];
     embedDim: number;
   },
   hiddenSize: number,
-): StructuredCurve {
+): GeometryCurve {
   const prefix = `layer_${layer}`;
   const basisShape = manifold.tensors.description.shapes.get(`${prefix}.basis`);
   const nodeShape = manifold.tensors.description.shapes.get(`${prefix}.node_params`);
@@ -4324,12 +3027,7 @@ function coreGeometryCurve(
       `Core manifold layer ${layer} has an incompatible origin`,
     );
   }
-  const sigmaWeightKey = `${prefix}.sigma_rbf_weights`;
-  const sigmaPolynomialKey = `${prefix}.sigma_poly_coeffs`;
-  const hasSigma = manifold.tensors.keys.includes(sigmaWeightKey) &&
-    manifold.tensors.keys.includes(sigmaPolynomialKey);
   return {
-    active: true,
     domainKind: domain.kind,
     basis: rows(
       manifold.tensors.tensor(`${prefix}.basis`, [rank, hiddenSize]).data,
@@ -4372,22 +3070,12 @@ function coreGeometryCurve(
       [domain.embedDim],
     ).data,
     origin,
-    target: origin,
     axes: domain.axes,
-    along: 0,
-    onto: 0,
-    sigmaRbfWeights: hasSigma
-      ? manifold.tensors.tensor(sigmaWeightKey, [nodeCount, 1]).data
-      : null,
-    sigmaPolynomial: hasSigma
-      ? manifold.tensors.tensor(sigmaPolynomialKey, [domain.embedDim + 1, 1]).data
-      : null,
-    damping: 1e-3,
   };
 }
 
 function evaluateCoreCurve(
-  curve: StructuredCurve,
+  curve: GeometryCurve,
   position: ArrayLike<number>,
 ): Float32Array {
   const embedded = embedCoreCurvePoint(curve, position);
@@ -4413,31 +3101,8 @@ function evaluateCoreCurve(
   return output;
 }
 
-function evaluateCoreSigma(
-  curve: StructuredCurve,
-  position: ArrayLike<number>,
-): number | null {
-  if (curve.sigmaRbfWeights == null || curve.sigmaPolynomial == null) return null;
-  const embedded = embedCoreCurvePoint(curve, position);
-  const normalized = Float64Array.from(embedded, (value, index) =>
-    (value - curve.coordinateOffset[index]) / curve.coordinateScale[index]
-  );
-  let value = curve.sigmaPolynomial[0];
-  for (let embed = 0; embed < normalized.length; embed += 1) {
-    value += normalized[embed] * curve.sigmaPolynomial[embed + 1];
-  }
-  for (let node = 0; node < curve.nodeParameters.length; node += 1) {
-    let squared = 0;
-    for (let embed = 0; embed < normalized.length; embed += 1) {
-      squared += (normalized[embed] - curve.nodeParameters[node][embed]) ** 2;
-    }
-    value += Math.sqrt(squared) ** 3 * curve.sigmaRbfWeights[node];
-  }
-  return Math.exp(value);
-}
-
 function embedCoreCurvePoint(
-  curve: StructuredCurve,
+  curve: GeometryCurve,
   position: ArrayLike<number>,
 ): Float64Array {
   if (curve.domainKind === "sphere") {
@@ -4460,163 +3125,6 @@ function embedCoreCurvePoint(
     }
   });
   return Float64Array.from(output);
-}
-
-function geometryLayerBandwidth(
-  nodeWhite: readonly Float32Array[],
-  neutralWhite: Float32Array,
-  injectNeutral: boolean,
-  curve: StructuredCurve | null,
-  nodeCoordinates: readonly Float32Array[] | undefined,
-  gram: Float64Array,
-): number[] {
-  let nodes: number[];
-  if (
-    curve !== null && nodeCoordinates !== undefined &&
-    curve.sigmaRbfWeights != null && curve.sigmaPolynomial != null
-  ) {
-    let trace = 0;
-    for (let axis = 0; axis < curve.basis.length; axis += 1) {
-      trace += gram[axis * curve.basis.length + axis];
-    }
-    const scale = Math.sqrt(Math.max(trace / curve.basis.length, 1e-12));
-    nodes = nodeCoordinates.map((coordinate) =>
-      Math.max(evaluateCoreSigma(curve, coordinate) ?? 0, 0) * scale
-    );
-    return [...nodes, ...(injectNeutral ? [median(nodes)] : [])];
-  }
-  nodes = nodeWhite.map((row, rowIndex) => {
-    if (nodeWhite.length < 2) return 1;
-    let nearest = Number.POSITIVE_INFINITY;
-    nodeWhite.forEach((other, otherIndex) => {
-      if (otherIndex !== rowIndex) nearest = Math.min(nearest, rowDistance(row, other));
-    });
-    return nearest;
-  });
-  if (!injectNeutral) return nodes;
-  return [
-    ...nodes,
-    Math.min(...nodeWhite.map((row) => rowDistance(row, neutralWhite))),
-  ];
-}
-
-function affineCoordinateMap(
-  reducedNodes: Float32Array,
-  authorCoordinates: Float32Array,
-  nodeCount: number,
-  rank: number,
-  intrinsicDim: number,
-): { map: Float64Array[]; bias: Float64Array } {
-  if (nodeCount === 1) {
-    let denominator = 0;
-    for (let axis = 0; axis < rank; axis += 1) denominator += reducedNodes[axis] ** 2;
-    denominator = Math.max(denominator, 1e-8);
-    return {
-      map: Array.from({ length: intrinsicDim }, (_, coordinate) =>
-        Float64Array.from(
-          { length: rank },
-          (_, axis) => authorCoordinates[coordinate] * reducedNodes[axis] / denominator,
-        )
-      ),
-      bias: new Float64Array(intrinsicDim),
-    };
-  }
-  const width = rank + 1;
-  const normal = new Float64Array(width * width);
-  const right = new Float64Array(width * intrinsicDim);
-  for (let node = 0; node < nodeCount; node += 1) {
-    for (let left = 0; left < width; left += 1) {
-      const leftValue = left === rank ? 1 : reducedNodes[node * rank + left];
-      for (let column = 0; column < width; column += 1) {
-        const columnValue = column === rank ? 1 : reducedNodes[node * rank + column];
-        normal[left * width + column] += leftValue * columnValue;
-      }
-      for (let coordinate = 0; coordinate < intrinsicDim; coordinate += 1) {
-        right[left * intrinsicDim + coordinate] +=
-          leftValue * authorCoordinates[node * intrinsicDim + coordinate];
-      }
-    }
-  }
-  const diagonalMean = Array.from({ length: width }, (_, index) =>
-    normal[index * width + index]
-  ).reduce((sum, value) => sum + value, 0) / width;
-  for (let axis = 0; axis < width; axis += 1) {
-    normal[axis * width + axis] += Math.max(1e-12, diagonalMean * 1e-12);
-  }
-  const solutions = Array.from({ length: intrinsicDim }, (_, coordinate) =>
-    solveDenseSystem(
-      normal,
-      Float64Array.from({ length: width }, (_, row) =>
-        right[row * intrinsicDim + coordinate]
-      ),
-      width,
-    )
-  );
-  return {
-    map: solutions.map((solution) => solution.slice(0, rank)),
-    bias: Float64Array.from(solutions, (solution) => solution[rank]),
-  };
-}
-
-function resolveCurvePosition(
-  manifold: CoreManifold,
-  position: readonly number[] | string,
-  axes: readonly StructuredCurveAxis[],
-): Float32Array {
-  let value: Float32Array;
-  if (typeof position === "string") {
-    const labelIndex = manifold.labels.indexOf(position);
-    if (labelIndex < 0) {
-      throw coreError(
-        "CORE_PACK_SELECTOR_NOT_FOUND",
-        `Core manifold ${manifold.key} has no node ${position}`,
-      );
-    }
-    value = manifold.tensors.tensor(
-      "node_coords",
-      [manifold.labels.length, axes.length],
-    ).data.slice(labelIndex * axes.length, (labelIndex + 1) * axes.length);
-  } else {
-    if (position.length !== axes.length || position.some((coordinate) => !Number.isFinite(coordinate))) {
-      throw coreError(
-        "CORE_PACK_CURVED_DIMENSION_UNAVAILABLE",
-        `Curved steering requires ${axes.length} target coordinates`,
-      );
-    }
-    value = Float32Array.from(position);
-  }
-  return Float32Array.from(value, (coordinate, axis) => {
-    const spec = axes[axis];
-    if (spec.periodic) return ((coordinate % spec.period) + spec.period) % spec.period;
-    return Math.max(spec.lowerBound, Math.min(spec.upperBound, coordinate));
-  });
-}
-
-function measurementProbe(
-  name: string | undefined,
-  instruments: BrowserInstrumentRegistry,
-): StructuredMeasurementProbe | null {
-  if (name === undefined) return null;
-  if (name.startsWith("jlens/")) {
-    const token = instruments.jlensToken(name.slice("jlens/".length));
-    return {
-      name,
-      family: "lens",
-      tokenId: token.tokenId,
-    };
-  }
-  if (name.startsWith("sae/")) {
-    const featureId = Number(name.slice("sae/".length));
-    const feature = instruments.saeFeature(String(featureId));
-    return {
-      name,
-      family: "sae",
-      featureId,
-      label: feature.label,
-      maxAct: feature.maxAct,
-    };
-  }
-  return { name, family: "geometry" };
 }
 
 function rows(
@@ -4697,30 +3205,6 @@ function lowerCholesky(matrix: Float64Array, size: number): Float64Array {
   return output;
 }
 
-function inversePositiveDefinite(cholesky: Float64Array, size: number): Float64Array {
-  const output = new Float64Array(size * size);
-  for (let column = 0; column < size; column += 1) {
-    const forward = new Float64Array(size);
-    for (let row = 0; row < size; row += 1) {
-      let value = row === column ? 1 : 0;
-      for (let prior = 0; prior < row; prior += 1) {
-        value -= cholesky[row * size + prior] * forward[prior];
-      }
-      forward[row] = value / cholesky[row * size + row];
-    }
-    const solved = new Float64Array(size);
-    for (let row = size - 1; row >= 0; row -= 1) {
-      let value = forward[row];
-      for (let next = row + 1; next < size; next += 1) {
-        value -= cholesky[next * size + row] * solved[next];
-      }
-      solved[row] = value / cholesky[row * size + row];
-    }
-    for (let row = 0; row < size; row += 1) output[row * size + column] = solved[row];
-  }
-  return output;
-}
-
 function solveDenseSystem(
   matrix: ArrayLike<number>,
   right: ArrayLike<number>,
@@ -4758,12 +3242,6 @@ function rowDistance(left: ArrayLike<number>, right: ArrayLike<number>): number 
   return Math.sqrt(squared);
 }
 
-function median(values: readonly number[]): number {
-  if (values.length === 0) return 1;
-  const sorted = [...values].sort((left, right) => left - right);
-  return sorted[Math.floor((sorted.length - 1) / 2)];
-}
-
 function multiplyRows(
   values: Float32Array,
   rowCount: number,
@@ -4781,79 +3259,6 @@ function multiplyRows(
     }
   }
   return output;
-}
-
-function maximumBasisOverlap(
-  left: readonly ArrayLike<number>[],
-  right: readonly ArrayLike<number>[],
-): number {
-  let maximum = 0;
-  for (const leftRow of left) {
-    for (const rightRow of right) {
-      if (leftRow.length !== rightRow.length) {
-        throw coreError("CORE_PACK_CURVED_SHAPE_INVALID", "Curved manifold bases have inconsistent widths");
-      }
-      maximum = Math.max(maximum, Math.abs(dot(leftRow, rightRow)));
-    }
-  }
-  return maximum;
-}
-
-/** Native `_orthogonalize_affine_against`: the curved manifolds win the shared directions. The
- *  affine write rows and push displacement lose their curved-span component
- *  Mahalanobis-orthogonally (the curved frame's reads give the coefficients), and each new axis
- *  inherits its squared Mahalanobis projection onto the old axes' collapse coefficients. Null
- *  when the affine span lies inside the curved span. */
-function orthogonalizeAffineGroup(
-  group: StructuredAffineGroup,
-  curvedFrame: CurvedFrame | undefined,
-): StructuredAffineGroup | null {
-  if (curvedFrame === undefined || curvedFrame.basis.length === 0) return group;
-  const width = group.neutral.length;
-  const oldBasis = group.basis.map((row) => Float64Array.from(row));
-  const oldRead = group.read.map((row) => Float64Array.from(row));
-  if (
-    oldBasis.some((row) => row.length !== width) ||
-    oldRead.length !== oldBasis.length || oldRead.some((row) => row.length !== width) ||
-    curvedFrame.read.length !== curvedFrame.basis.length ||
-    [...curvedFrame.basis, ...curvedFrame.read].some((row) => row.length !== width) ||
-    group.target.length !== oldBasis.length || group.kappa.length !== oldBasis.length
-  ) {
-    throw coreError("CORE_PACK_CURVED_SHAPE_INVALID", "Affine and curved steering bases are incompatible");
-  }
-  const curve = orthoFrame(curvedFrame.basis, curvedFrame.read);
-  // `x − (x · Cᵣᵀ) C_b`: the part of a vector (or, applied with the reads, a covector) that is
-  // Mahalanobis-orthogonal to the curved span.
-  const projectOut = (vector: Float64Array, pairs: readonly Float64Array[], coefficients: Float64Array) => {
-    const output = Float64Array.from(vector);
-    coefficients.forEach((coefficient, axis) => {
-      for (let column = 0; column < width; column += 1) output[column] -= coefficient * pairs[axis][column];
-    });
-    return output;
-  };
-  const rowsOut: Float64Array[] = [];
-  const readsOut: Float64Array[] = [];
-  oldBasis.forEach((row, axis) => {
-    const coefficients = Float64Array.from(curve.read, (read) => dot(row, read));
-    rowsOut.push(projectOut(row, curve.basis, coefficients));
-    readsOut.push(projectOut(oldRead[axis], curve.read, coefficients));
-  });
-  const { basis, read } = orthoFrame(rowsOut, readsOut);
-  if (basis.length === 0) return null;
-  const delta = new Float64Array(width);
-  oldBasis.forEach((row, axis) => {
-    for (let column = 0; column < width; column += 1) delta[column] += row[column] * group.target[axis];
-  });
-  const perpendicular = projectOut(delta, curve.basis, Float64Array.from(curve.read, (row) => dot(delta, row)));
-  const target = Float64Array.from(read, (row) => dot(row, perpendicular));
-  const kappa = Float64Array.from(read, (row) => {
-    let inherited = 0;
-    oldBasis.forEach((oldRow, axis) => {
-      inherited += group.kappa[axis] * dot(row, oldRow) ** 2;
-    });
-    return inherited;
-  });
-  return { ...group, basis, read, target, kappa };
 }
 
 // The compiler's read-side algebra on the neutral whitener's factors: `Σ⁻¹ u` (native
@@ -4950,61 +3355,6 @@ export function raiseLensRead(
     }
   }
   return output;
-}
-
-/** Native `_ortho_frame`: ordered Gram-Schmidt of write `rows` in the metric their `reads`
- *  define (`⟨u, v⟩_M = u · read(v)`, the Mahalanobis product when each read is `Σ⁻¹` of its
- *  row). Every operation on a row is applied to its read, so the frame stays dual. Each row is
- *  unit-normalized first, and one whose residual falls below `eps` is dropped (collinear rows
- *  add no axis). Order matters: earlier rows keep their span. `reads = rows` is the Euclidean
- *  case. The reads are corrected to exact duality (`read · basisᵀ = I`, `dual_read`). */
-function orthoFrame(
-  rows: readonly ArrayLike<number>[],
-  reads: readonly ArrayLike<number>[],
-  eps = 1e-6,
-): { basis: Float64Array[]; read: Float64Array[] } {
-  const basis: Float64Array[] = [];
-  const read: Float64Array[] = [];
-  rows.forEach((source, index) => {
-    const norm = dot(source, reads[index]);
-    if (norm < 1e-24) return;
-    const row = Float64Array.from(source, (value) => value / Math.sqrt(norm));
-    const rowRead = Float64Array.from(reads[index], (value) => value / Math.sqrt(norm));
-    basis.forEach((accepted, axis) => {
-      const coefficient = dot(read[axis], row);
-      for (let column = 0; column < row.length; column += 1) {
-        row[column] -= coefficient * accepted[column];
-        rowRead[column] -= coefficient * read[axis][column];
-      }
-    });
-    const residual = dot(row, rowRead);
-    if (residual < eps * eps) return;
-    basis.push(row.map((value) => value / Math.sqrt(residual)));
-    read.push(rowRead.map((value) => value / Math.sqrt(residual)));
-  });
-  return { basis, read: dualRead(basis, read) };
-}
-
-/** Native `dual_read`: `(read · basisᵀ)⁻¹ read`, the reads corrected to be exactly dual to the
- *  write rows, in their own span. */
-function dualRead(basis: readonly Float64Array[], read: readonly Float64Array[]): Float64Array[] {
-  const rank = basis.length;
-  if (rank === 0) return [];
-  const gram = new Float64Array(rank * rank);
-  for (let left = 0; left < rank; left += 1) {
-    for (let right = 0; right < rank; right += 1) gram[left * rank + right] = dot(read[left], basis[right]);
-  }
-  const inverse = Array.from({ length: rank }, (_, column) =>
-    solveDenseSystem(gram, Float64Array.from({ length: rank }, (_, row) => row === column ? 1 : 0), rank)
-  );
-  return Array.from({ length: rank }, (_, row) => {
-    const output = new Float64Array(read[0].length);
-    for (let axis = 0; axis < rank; axis += 1) {
-      const coefficient = inverse[axis][row];
-      for (let column = 0; column < output.length; column += 1) output[column] += coefficient * read[axis][column];
-    }
-    return output;
-  });
 }
 
 function dot(left: ArrayLike<number>, right: ArrayLike<number>): number {

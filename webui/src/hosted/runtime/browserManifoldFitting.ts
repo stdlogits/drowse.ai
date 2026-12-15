@@ -42,18 +42,14 @@ import type { ManifoldDomain } from "@stdlogits/drowse/webui/lib/types";
 import type { BrowserModelLoadRequest } from "./modelBackend";
 import { BrowserFeasibilityCorePackCompiler } from "./browserCorePack";
 import {
-  resolveStructuredHookProfile,
-  type StructuredHookCapacityProfile,
-} from "./structuredHookProfile";
-import {
   browserArtifactProducer,
   type BrowserArtifactProducer,
 } from "./buildProvenance";
 import {
-  prepareWebLlmActivationCaptureRows,
-  WebLlmActivationCaptureSource,
-  type WebLlmCaptureRuntimePort,
-} from "./webLlmActivationCapture";
+  prepareActivationCaptureRows,
+  ActivationCaptureSource,
+  type CaptureRuntimePort,
+} from "./activationCapture";
 import type { CaptureMessage as DrowseCaptureMessage, CaptureRow as DrowseCaptureRow } from "./generationPlan";
 import { sharedTokenPrefix } from "./choiceScoring";
 import type { GenerationPlan } from "./generationPlan";
@@ -61,7 +57,8 @@ import {
   type GeneratedToken,
   type GenerationResult,
 } from "./generationPlan";
-import type { StructuredHookProgramBuffers } from "./structuredHookProgram";
+import { MELATONIN_MAX_INTRINSIC_DIM } from "./capabilities";
+import { modelPackBindings } from "./packBindings";
 
 const CAPTURE_VERSION = 3;
 const LENGTH_DIRECTIVE = "Answer in one short paragraph.";
@@ -71,9 +68,19 @@ const NAME = /^[a-z][a-z0-9._-]{0,63}$/;
 const LABEL = /^[a-z][a-z0-9_-]{0,63}$/;
 const ROLE = /^[a-z0-9._-]+$/;
 
+/** The layouts browser fitting produces: what melatonin's steering and curved geometry take
+ *  (`MELATONIN_MAX_INTRINSIC_DIM` authored dimensions, two embedding coordinates each) and the
+ *  rank and node counts the browser has always fitted to, so the same requests fit as before. */
+const BROWSER_FIT_LIMITS = Object.freeze({
+  maxRank: 8,
+  maxIntrinsicDim: MELATONIN_MAX_INTRINSIC_DIM,
+  maxEmbedDim: 2 * MELATONIN_MAX_INTRINSIC_DIM,
+  maxCurveNodes: 32,
+});
+
 /** What fitting runs on: capture, generation and the tokenizer. `P` is the compiled steering the
- *  engine's generations run (MLC's structured hook buffers, melatonin's prepared program). */
-export interface BrowserAuthoringRuntimePort<P = StructuredHookProgramBuffers> extends WebLlmCaptureRuntimePort {
+ *  engine's generations run (melatonin's prepared program). */
+export interface BrowserAuthoringRuntimePort<P = unknown> extends CaptureRuntimePort {
   streamGeneration(
     plan: GenerationPlan<P>,
     onToken: (token: GeneratedToken) => void | Promise<void>,
@@ -94,7 +101,7 @@ export interface BrowserManifoldArtifactPort {
   ): Promise<T>;
 }
 
-export interface BrowserManifoldFittingContext<P = StructuredHookProgramBuffers> {
+export interface BrowserManifoldFittingContext<P = unknown> {
   request: RuntimeServiceRequest;
   loadRequest: BrowserModelLoadRequest;
   runtime: BrowserAuthoringRuntimePort<P>;
@@ -106,7 +113,7 @@ export interface BrowserManifoldFittingContext<P = StructuredHookProgramBuffers>
 interface BrowserFittingCoordinatorPort {
   fitGeometry(
     plan: BrowserGeometryFittingPlan,
-    source: WebLlmActivationCaptureSource,
+    source: ActivationCaptureSource,
     options: {
       signal?: AbortSignal;
       onProgress?: (progress: BrowserFittingCoordinatorProgress) => void;
@@ -363,16 +370,13 @@ export class BrowserManifoldFitting {
       throw fittingError("INVALID_FIT_REQUEST", "Browser manifold fitting requires a canonical identity");
     }
     const options = fitOptions(rawOptions);
-    const hookProfile = resolveStructuredHookProfile(
-      context.loadRequest.variant.structuredHookProfile,
-    );
     context.signal.throwIfAborted();
     const detail = requireManifold(await this.artifacts.request(
       { service: "manifolds", method: "get", args: [namespace, name] },
       context.onProgress,
     ));
     const manifold = await this.resolveManifold(detail, options, context.onProgress);
-    assertFitWithinProfile(manifold, hookProfile);
+    assertFitWithinProfile(manifold);
     const rowsAndOffsets = await this.captureRows(manifold, detail.template_ref, context.onProgress);
     const closure = fittedSourceClosure(detail, rowsAndOffsets.template);
     const sae = options.sae === undefined || options.sae === null
@@ -389,9 +393,9 @@ export class BrowserManifoldFitting {
     const layers = sae === null
       ? resolveBrowserFitLayerIndices(
           options.layers,
-          context.loadRequest.variant.runtimeIdentity.layerMap,
+          context.loadRequest.variant.runtimeIdentity.model.layerMap,
         )
-      : saeFitLayers(options.layers, sae.layers, context.loadRequest.variant.runtimeIdentity.layerMap);
+      : saeFitLayers(options.layers, sae.layers, context.loadRequest.variant.runtimeIdentity.model.layerMap);
     const saeProvenance = sae === null
       ? null
       : selectedSaeProvenance(sae.provenance, layers, options.layers === undefined || options.layers === null);
@@ -405,13 +409,15 @@ export class BrowserManifoldFitting {
       }
       return [layer, whitener] as const;
     }));
-    const rendered = await prepareWebLlmActivationCaptureRows(
+    const rendered = await prepareActivationCaptureRows(
       context.runtime,
       rowsAndOffsets.rows,
       rowsAndOffsets.groupOffsets,
       context.signal,
     );
-    const runtimeIdentitySha256 = context.loadRequest.variant.runtimeIdentitySha256;
+    // Captures and fits bind the model identity (an engine release leaves them valid, as it
+    // leaves the catalog's packs valid); the field names are the spool's and archive's.
+    const runtimeIdentitySha256 = context.loadRequest.variant.modelIdentitySha256;
     const contextBindingSha256 = requireContextBinding(context.loadRequest);
     const captureSha256 = digest({
       captureRenderSha256: rendered.captureRenderSha256,
@@ -419,7 +425,7 @@ export class BrowserManifoldFitting {
       contextBindingSha256,
       runtimeIdentitySha256,
     });
-    const hiddenSize = context.loadRequest.variant.runtimeIdentity.hiddenSize;
+    const hiddenSize = context.loadRequest.variant.runtimeIdentity.model.hiddenSize;
     const descriptor = {
       runtimeIdentitySha256,
       contextBindingSha256,
@@ -431,11 +437,11 @@ export class BrowserManifoldFitting {
         expectedBytes: rowsAndOffsets.rows.length * hiddenSize * 4,
       })),
     };
-    const source = new WebLlmActivationCaptureSource(context.runtime, {
+    const source = new ActivationCaptureSource(context.runtime, {
       descriptor,
       rows: rowsAndOffsets.rows,
       preparedRows: rendered.preparedRows,
-      layerMap: context.loadRequest.variant.runtimeIdentity.layerMap,
+      layerMap: context.loadRequest.variant.runtimeIdentity.model.layerMap,
     });
     const coordinator = this.dependencies.createCoordinator(context.loadRequest);
     const progressOptions = {
@@ -453,12 +459,12 @@ export class BrowserManifoldFitting {
       baselinePromptsSha256: rowsAndOffsets.baselinePromptsSha256,
       fitPolicyVersion: FIT_POLICY_VERSION,
     };
-    const maxComponents = Math.min(hookProfile.maxRank, hiddenSize);
+    const maxComponents = Math.min(BROWSER_FIT_LIMITS.maxRank, hiddenSize);
     const fitted = await coordinator.fitGeometry({
       descriptor,
       groupOffsets: rowsAndOffsets.groupOffsets,
       whiteners,
-      request: geometryRequest(manifold, hookProfile, maxComponents, sae === null
+      request: geometryRequest(manifold, maxComponents, sae === null
         ? "raw"
         : `sae-${sae.provenance.release}`),
       transformCentroids: sae === null ? undefined : checkedSaeTransform(sae.transformCentroids),
@@ -469,7 +475,7 @@ export class BrowserManifoldFitting {
     const archive = await this.dependencies.buildFittedPack({
       manifold,
       closure,
-      modelId: context.loadRequest.variant.runtimeIdentity.sourceModel,
+      modelId: context.loadRequest.variant.runtimeIdentity.model.sourceModel,
       producerVersion: this.producerVersion,
       drowseVersion: this.drowseVersion,
       identity,
@@ -500,9 +506,6 @@ export class BrowserManifoldFitting {
     }
     const request = generateOptions(context.request.args[0]);
     this.assertDiscoverModeAllowed(request.fitMode);
-    const hookProfile = resolveStructuredHookProfile(
-      context.loadRequest.variant.structuredHookProfile,
-    );
     const existing = request.force
       ? null
       : await this.installedManifold(request.namespace, request.name, context.onProgress);
@@ -525,7 +528,7 @@ export class BrowserManifoldFitting {
     const hyperparams = existing
       ? sanitizeHyperparameters(fitMode, existing.hyperparams)
       : sanitizeHyperparameters(fitMode, request.hyperparams);
-    assertDiscoverHyperparametersWithinProfile(hyperparams, hookProfile);
+    assertDiscoverHyperparametersWithinProfile(hyperparams);
     let published = false;
     for (const concept of request.concepts) {
       if (existingLabels.has(concept)) continue;
@@ -809,9 +812,11 @@ export class BrowserManifoldFitting {
       (saeRelease === null
         ? artifact.variant === "raw" && artifact.variantIdentity === null
         : artifact.variant === "sae" && artifact.variantIdentity === saeRelease) &&
-      artifact.modelId === context.loadRequest.variant.runtimeIdentity.sourceModel &&
-      artifact.modelFingerprint === context.loadRequest.variant.runtimeIdentitySha256 &&
-      artifact.contextBindingSha256 === requireContextBinding(context.loadRequest)
+      artifact.modelId === context.loadRequest.variant.runtimeIdentity.model.sourceModel &&
+      modelPackBindings(context.loadRequest, context.loadRequest.contextTokens).some((binding) =>
+        artifact.modelFingerprint === binding.runtimeIdentitySha256 &&
+        artifact.contextBindingSha256 === binding.contextBindingSha256
+      )
     );
     if (!fitted) return null;
     const sidecarBytes = await readVerifiedDrowseArchiveFile(
@@ -1454,7 +1459,6 @@ function checkedSaeTransform(transform: BrowserCentroidTransform): BrowserCentro
  */
 function geometryRequest(
   manifold: BrowserFittableManifold,
-  profile: StructuredHookCapacityProfile,
   maxComponents: number,
   featureSpace: string,
 ): GeometryRequest {
@@ -1475,6 +1479,7 @@ function geometryRequest(
     };
   }
   const hyperparams = manifold.hyperparams;
+  const profile = BROWSER_FIT_LIMITS;
   const rank = integerHyperparameter(hyperparams.max_subspace_dim, maxComponents, profile.maxRank);
   const maxDimensions = integerHyperparameter(
     hyperparams.max_dim,
@@ -1532,21 +1537,19 @@ function selectedSaeProvenance(
 }
 
 function browserModelSourceFingerprint(request: BrowserModelLoadRequest): string {
-  const fingerprint = request.variant.runtimeIdentity.convertedManifestSha256;
+  const fingerprint = request.variant.runtimeIdentity.model.weightsSha256;
   if (!/^[a-f0-9]{64}$/.test(fingerprint)) {
     throw fittingError(
       "BROWSER_MODEL_SOURCE_IDENTITY_INVALID",
-      "The browser model runtime has no exact converted-manifest fingerprint",
+      "The browser model runtime has no exact weights fingerprint",
       500,
     );
   }
   return fingerprint;
 }
 
-function assertFitWithinProfile(
-  manifold: BrowserFittableManifold,
-  profile: StructuredHookCapacityProfile,
-): void {
+function assertFitWithinProfile(manifold: BrowserFittableManifold): void {
+  const profile = BROWSER_FIT_LIMITS;
   if (manifold.fitMode === "authored") {
     const intrinsicDimensions = manifold.nodes[0].coords.length;
     const embeddedDimensions = embeddedDomainDimensions(manifold.domain);
@@ -1562,7 +1565,7 @@ function assertFitWithinProfile(
     }
     return;
   }
-  assertDiscoverHyperparametersWithinProfile(manifold.hyperparams, profile);
+  assertDiscoverHyperparametersWithinProfile(manifold.hyperparams);
   if (manifold.fitMode === "spectral" && manifold.nodes.length > profile.maxCurveNodes) {
     throw fittingError(
       "BROWSER_FIT_PROFILE_LIMIT",
@@ -1583,8 +1586,8 @@ function embeddedDomainDimensions(domain: ManifoldDomain): number {
 
 function assertDiscoverHyperparametersWithinProfile(
   hyperparams: Readonly<Record<string, number | string>>,
-  profile: StructuredHookCapacityProfile,
 ): void {
+  const profile = BROWSER_FIT_LIMITS;
   const maxDimensions = hyperparams.max_dim;
   const maxSubspaceDimensions = hyperparams.max_subspace_dim;
   if (

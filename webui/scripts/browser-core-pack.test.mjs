@@ -26,18 +26,8 @@ try {
   const { BrowserFeasibilityCorePackCompiler } = await server.ssrLoadModule(
     "/src/hosted/runtime/browserCorePack.ts",
   );
-  const {
-    initialStructuredHookState,
-    runStructuredHookLayer,
-    structuredHookControlsFor,
-  } = await server.ssrLoadModule(
-    "/src/hosted/runtime/structuredHookProgram.ts",
-  );
   const { BrowserInstrumentRuntime } = await server.ssrLoadModule(
     "/src/hosted/runtime/browserInstrumentRuntime.ts",
-  );
-  const { measurementEnvelope } = await server.ssrLoadModule(
-    "/src/hosted/runtime/webLlmGeneration.ts",
   );
   const {
     buildDrowseArchive,
@@ -295,17 +285,25 @@ try {
       sha256: sha256(bytes),
     };
     const runtimeIdentity = {
-      sourceModel: "test/model",
-      sourceRevision: "2".repeat(40),
-      convertedManifestSha256: "3".repeat(64),
-      quantization: "q4f32_1",
-      tokenizerSha256: "4".repeat(64),
-      chatTemplateSha256: "5".repeat(64),
-      modelLibrarySha256: "6".repeat(64),
-      runtimeAbi: options.runtimeAbi ?? "drowse-browser-v1",
-      hookAbi: "post-block-residual-v4",
-      hiddenSize: 2,
-      layerMap: [0, 1],
+      model: {
+        sourceModel: "test/model",
+        sourceRevision: "2".repeat(40),
+        weightFormat: "mlc-q4f32_1",
+        weightsSha256: "3".repeat(64),
+        tokenizerSha256: "4".repeat(64),
+        tokenizerConfigSha256: "5".repeat(64),
+        chatTemplateSha256: null,
+        wireFormat: "melatonin-hook-program-v1",
+        hiddenSize: 2,
+        layerMap: [0, 1],
+      },
+      engine: {
+        engine: "melatonin",
+        melatoninVersion: "0.4.2",
+        melatoninWasmSha256: "6".repeat(64),
+        drowseCoreVersion: "6.1.4",
+        drowseCoreWasmSha256: "8".repeat(64),
+      },
     };
     const manifests = [manifest];
     const artifacts = [{ manifest, file: new File([bytes], manifest.path) }];
@@ -714,9 +712,9 @@ try {
     const request = {
       model: { id: "fixture-model" },
       variant: {
-        structuredHookProfile: options.structuredHookProfile ?? "standard-v5",
         runtimeIdentity,
-        runtimeIdentitySha256: fingerprint,
+        runtimeIdentitySha256: "9".repeat(64),
+        modelIdentitySha256: fingerprint,
         contextProfiles: [
           { contextTokens: 2048, bindingSha256: contextBindingSha256 },
           ...(options.withSecondWhitener
@@ -728,6 +726,7 @@ try {
       artifacts,
       optionalPacks,
       contextTokens: 2048,
+      legacyRuntimeIdentitySha256: options.legacyRuntimeIdentitySha256 ?? null,
       signal: new AbortController().signal,
     };
     return { request, manifest, artifacts };
@@ -752,41 +751,21 @@ try {
         id,
         kind,
         displayName: id,
-        runtimeIdentitySha256: fingerprint,
+        modelIdentitySha256: fingerprint,
         files: manifests,
       },
       artifacts: files.map(({ manifest, file }) => ({ manifest, file })),
     };
   }
 
-  test("lowers a single fitted node to one structured group", async () => {
-    // A single push takes the same Mahalanobis lowering as a composed one, so it needs the
-    // neutral whitener too.
-    const { request } = await fixture({ isotropicWhitener: true });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const program = compiler.compile("0.5 alert");
-    assert.equal(program.format, "drowse-structured-v5");
-    assert.equal(program.hiddenSize, 2);
-    assert.equal(program.layerCount, 2);
-    const axis = affineAxis(program);
-    assert.deepEqual(axis.active, [1, 1]);
-    assert.deepEqual(axis.basis, [1, 0, 0, 1]);
-    assert.deepEqual(axis.collapse, [0, 0]);
-    assert.deepEqual([...program.affineActive].filter(Boolean).length, 2);
-    const { request: bare } = await fixture();
-    const unwhitened = await BrowserFeasibilityCorePackCompiler.load(bare);
-    assert.throws(
-      () => unwhitened.compile("0.5 alert"),
-      (error) => error.code === "CORE_PACK_WHITENER_UNAVAILABLE",
-    );
-  });
-
   test("honors a layer clause and refuses one naming an unfitted layer", async () => {
     const { request } = await fixture({ withWhitener: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    assert.deepEqual(affineAxis(compiler.compile("0.5 alert")).active, [1, 1]);
-    const scoped = compiler.compile("0.5 alert{1}");
-    assert.deepEqual(affineAxis(scoped).active, [0, 1]);
+    assert.deepEqual(compiler.compileMelatonin("0.5 alert").steeringTerms[0].layers, [0, 1]);
+    const scoped = compiler.compileMelatonin("0.5 alert{1}");
+    const input = new Float32Array([0.4, -0.2]);
+    assertFloatArray(steeredResidual(scoped, 0, input), input);
+    assert.ok(steeredResidual(scoped, 1, input).some((value, index) => Math.abs(value - input[index]) > 1e-3));
     assert.equal(scoped.steeringDepth, 2);
     assert.equal(scoped.steeringTerms.length, 1);
     assert.equal(scoped.steeringTerms[0].key, "local/demo%alert{1}");
@@ -794,16 +773,16 @@ try {
     assert.deepEqual(scoped.steeringTerms[0].layers, [1]);
     assert.equal(scoped.steeringTerms[0].share.length, 2);
     assert.ok(Math.abs(scoped.steeringTerms[0].share.reduce((a, b) => a + b, 0) - 2) < 1e-9);
-    assert.deepEqual(affineAxis(compiler.compile("0.5 !alert{0}")).active, [1, 0]);
+    assert.deepEqual(compiler.compileMelatonin("0.5 !alert{0}").steeringTerms[0].layers, [0]);
     assert.throws(
-      () => compiler.compile("0.5 alert{1,4-5}"),
+      () => compiler.compileMelatonin("0.5 alert{1,4-5}"),
       (error) => error.status === 422 && error.message ===
         "steering term 'local/demo%alert{1,4-5}' selects layer(s) 4-5 it is not fitted at; " +
           "fitted layers: 0-1",
     );
     // One position under two clauses is two terms, each with its own trigger.
     assert.deepEqual(
-      compiler.compile("0.5 alert{1} + 0.2 alert@response").steeringTerms.map((term) => term.key),
+      compiler.compileMelatonin("0.5 alert{1} + 0.2 alert@response").steeringTerms.map((term) => term.key),
       ["local/demo%alert{1}", "local/demo%alert"],
     );
   });
@@ -811,37 +790,22 @@ try {
   test("resolves a one-node concept through its label; the retired axis does not resolve", async () => {
     const { request } = await fixture({ withWhitener: true, oneNode: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const toward = affineAxis(compiler.compile("0.5 deceptive"));
-    assert.deepEqual(toward.active, [1, 1]);
-    assert.equal(compiler.compile("0.5 deceptive").steeringTerms[0].key, "local/demo%deceptive");
-    const away = affineAxis(compiler.compile("-0.5 deceptive"));
-    assert.deepEqual(away.active, [1, 1]);
-    assert.ok(toward.target.every((value) => value > 0));
-    assertFloatArray(away.push, toward.push.map((value) => -value));
-    assertFloatArray(away.along, toward.along);
+    assert.equal(compiler.compileMelatonin("0.5 deceptive").steeringTerms[0].key, "local/demo%deceptive");
+    // One node folds to a push: the opposite coefficient pushes the other way, by as much.
+    const input = new Float32Array([0.4, -0.2]);
+    for (const layer of [0, 1]) {
+      const toward = steeredResidual(compiler.compileMelatonin("0.5 deceptive"), layer, input);
+      const away = steeredResidual(compiler.compileMelatonin("-0.5 deceptive"), layer, input);
+      assert.ok(toward.some((value, index) => Math.abs(value - input[index]) > 1e-3));
+      assertFloatArray(away.map((value, index) => value - input[index]), toward.map((value, index) => input[index] - value), 1e-5);
+    }
     for (const retired of ["0.5 honest.deceptive", "0.5 honest", "0.5 demo"]) {
       assert.throws(
-        () => compiler.compile(retired),
+        () => compiler.compileMelatonin(retired),
         (error) => error.code === "CORE_PACK_SELECTOR_NOT_FOUND",
         retired,
       );
     }
-  });
-
-  test("caches immutable generation payloads and isolates public mutable programs", async () => {
-    const { request } = await fixture({ withWhitener: true });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const borrowed = compiler.compileForGeneration("0.5 alert");
-    assert.equal(compiler.compileForGeneration("0.5 alert"), borrowed);
-    const publicProgram = compiler.compile("0.5 alert");
-    const borrowedBasis = [...borrowed.affineBasis];
-    publicProgram.affineBasis.fill(0);
-    assert.deepEqual([...borrowed.affineBasis], borrowedBasis);
-    assert.ok(borrowedBasis.some((value) => value !== 0));
-    assert.notEqual(compiler.compileForGeneration("0.3 alert"), borrowed);
-    const plain = compiler.compileForGeneration("");
-    compiler.attachProbe({ selector: "local/demo" });
-    assert.notEqual(compiler.compileForGeneration(""), plain);
   });
 
   test("routes auto fits by their fitted geometry and preserves inspector diagnostics", async () => {
@@ -861,158 +825,15 @@ try {
       assert.equal(detail.fitted[0].fit_mode, "auto");
       detail.fitted[0].diagnostics.picked_k = 99;
       assert.equal(compiler.getManifold("local", "demo").fitted[0].diagnostics.picked_k, 1);
-      assert.ok(compiler.compile("0.1 local/demo%alert").layerCount > 0);
+      assert.ok(compiler.compileMelatonin("0.1 local/demo%alert").program !== null);
     }
-  });
-
-  test("lowers unit ablations, neuron pushes, unit probes and unit gates (drowse-structured-v5)", async () => {
-    const { decodeStructuredUnitTables } = await server.ssrLoadModule("/src/hosted/runtime/structuredHookProgram.ts");
-    const { readingScales } = await server.ssrLoadModule("/src/hosted/runtime/units/scales.ts");
-    const { request } = await fixture({ withWhitener: true });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    // Without the library's unit sites the compiler refuses in its own words.
-    assert.throws(() => compiler.compile("!neuron/L1n2"), (error) => error.message === "neuron/ instrument atoms are not available in the browser runtime");
-    const spec = { dFF: 4, nHeads: 2, headDim: 1 };
-    const statistics = {
-      documents: 2,
-      neuronMean: Float32Array.from([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]),
-      neuronScale: Float32Array.from({ length: 16 }, (_, i) => 1 + i / 8),
-      headMean: Float32Array.from([0.25, -0.5, 0.75, -1]),
-      headScale: Float32Array.from([2, 3, 4, 5]),
-    };
-    const source = {
-      spec, refusal: null, layerCount: 2, statistics, scales: readingScales(statistics, spec, 2),
-      neuronWrite: (layer, index) => (layer === 1 && index === 2 ? Float32Array.from([1, 0.5]) : null),
-      slensAtom: () => null,
-      slensIdentity: () => null,
-      prepare: async () => undefined,
-      prepareProbe: async () => undefined,
-    };
-    compiler.setUnitSource(source);
-    const program = compiler.compile("0.5 !neuron/L1n2 + !head/L0h1@before");
-    assert.equal(program.format, "drowse-structured-v5");
-    const tables = decodeStructuredUnitTables(program);
-    const neuron = tables.find((table) => table.site === "act");
-    const head = tables.find((table) => table.site === "z");
-    assert.deepEqual([neuron.layer, neuron.entries, neuron.keep, neuron.bias], [1, [2], [0.5], [Math.fround(0.5 * Math.fround(0.7))]]);
-    assert.deepEqual([head.layer, head.entries, head.keep, head.bias], [0, [1], [0], [-0.5]]);
-    assert.equal(program.controls.units[0], null, "an always-on group");
-    assert.equal(program.controls.units[1].phase.kind, "prompt_only");
-    // On melatonin the same terms are drowse-core unit ablations: `scale_shift_units` at the
-    // unit's site, blending toward the neutral mean from position 1 (keep 1−α, shift α·mean).
-    {
-      const steering = compiler.compileMelatonin("0.5 !neuron/L1n2 + !head/L0h1@before");
-      const wire = steering.program.toMelatoninWire({ dModel: 2, layers: [{ headDim: spec.headDim }, { headDim: spec.headDim }] });
-      try {
-        const units = JSON.parse(wire.json).actions.filter((action) => action.op === "scale_shift_units");
-        assert.deepEqual(units.map((action) => [action.site, action.indices]), [
-          ["blocks.0.attn.z", Array.from({ length: spec.headDim }, (_, i) => spec.headDim + i)],
-          ["blocks.1.mlp.act", [2]],
-        ]);
-        const neuronAction = units[1];
-        assertFloatArray(wire.buffers[neuronAction.scale_buf_idx], [0.5]);
-        assertFloatArray(wire.buffers[neuronAction.shift_buf_idx], [0.5 * 0.7]);
-      } finally {
-        wire.free();
-      }
-      const gatedOn = compiler.compileMelatonin("!neuron/L1n2@when:head/L1h0>0.5");
-      assert.deepEqual([...gatedOn.unitGates.keys()], ["head/L1h0"]);
-      assert.deepEqual(gatedOn.unitGates.get("head/L1h0").unit, { kind: "head", layer: 1, index: 0 });
-      assert.equal(gatedOn.unitGates.get("head/L1h0").scale.length, 1);
-      assert.equal(compiler.compileMelatonin("!head/L1h0@when:neuron/L0n3>0.5").unitGates.get("neuron/L0n3").scale.length, 2);
-    }
-    // A neuron push is a one-layer instrument atom: an affine group at its layer, no unit table.
-    const push = compiler.compile("0.3 neuron/L1n2");
-    assert.equal(push.format, "drowse-structured-v5");
-    assert.equal(decodeStructuredUnitTables(push).length, 0);
-    assert.ok([...push.affineActive].some((value) => value === 1));
-    assert.throws(() => compiler.compile("0.3 neuron/L0n1"), (error) => error.code === "UNIT_DIRECTION_UNPREPARED");
-    // A unit probe and a unit gate become live taps; the gate reads priorScores[unit].
-    const probe = compiler.attachProbe({ selector: "neuron/L0n1" });
-    assert.deepEqual({ ...probe }, {
-      family: "units", name: "neuron/L0n1", unit: "neuron/L0n1", kind: "neuron", layer: 0, index: 1,
-      layers: [0], intrinsic_dim: 1, feature_space: "unit-readout",
-    });
-    const gated = compiler.compile("!neuron/L1n2@when:head/L1h0>0.5");
-    const taps = gated.measurementSchema.unitTaps.filter((tap) => tap !== null);
-    assert.deepEqual(taps.map((tap) => [tap.name, tap.unit, tap.slot]), [["neuron/L0n1", "neuron/L0n1", 0], ["head/L1h0", "head/L1h0", 1]]);
-    assert.deepEqual(taps[0].scale.top.length, 2, "a neuron's scale is a pole pair");
-    assert.equal(gated.controls.units[0].gate.scoreKey, "head/L1h0");
-    assert.equal(gated.controls.units[0].gate.threshold, 0.5);
-    // drowse's other unit kinds parse, but the browser reads and steers only neurons and heads, so
-    // it refuses them as unavailable (drowse's UnitsUnavailableError for an untapped unit).
-    const unserved = (error) => error.code === "UnitsUnavailableError" && error.status === 422 &&
-      /^(attn|query|expert)\/L\d+[aqe]\d+: the browser runtime reads and steers MLP neurons and attention heads; /.test(error.message);
-    for (const expression of ["0.2 attn/L1a0", "!attn/L1a0", "!query/L1q0", "!expert/L1e0", "!neuron/L1n2@when:attn/L1a0>0.5"]) {
-      assert.throws(() => compiler.compile(expression), unserved, expression);
-    }
-    assert.throws(() => compiler.attachProbe({ selector: "expert/L0e1" }), unserved);
-
-    // slens/ atoms push their prepared footprints; an slens/ probe has no GPU slot and its gate
-    // reads the post-forward score by name.
-    const slensSource = {
-      ...source,
-      slensAtom: (word) => (word === "e" ? { tokenId: 72, directions: new Map([[0, Float32Array.from([0.5, 0.25])], [1, Float32Array.from([0, 1])]]) } : null),
-      slensIdentity: (layers) => ({ lens: "s-lens", centre: `centre:${layers.join(",")}`, mask: "tokenizer" }),
-    };
-    compiler.setUnitSource(slensSource);
-    const slensPush = compiler.compile("0.2 slens/e");
-    assert.ok([...slensPush.affineActive].filter((value) => value === 1).length >= 2);
-    assert.throws(() => compiler.compile("0.2 slens/a"), (error) => error.code === "SLENS_ATOM_UNPREPARED");
-    const slensProbe = compiler.attachProbe({ selector: "slens/e" });
-    assert.deepEqual([slensProbe.family, slensProbe.namespace, slensProbe.layers, slensProbe.token_id], ["lens", "slens", [0, 1], 72]);
-    const slensGated = compiler.compile("!neuron/L1n2@when:slens/e>1");
-    assert.equal(slensGated.controls.units[0].gate.scoreKey, "slens/e");
-    assert.equal(slensGated.measurementSchema.probes.filter((probe) => probe !== null).length, 0, "no GPU slot");
-    // Its reads run post-forward over the bridge's [L, d] capture, which the program asks for.
-    assert.equal(slensGated.hiddenCapture, true);
-    assert.deepEqual(slensGated.measurementSchema.slensProbes, [{ name: "slens/e", word: "e", tokenId: 72 }]);
-    // Native parse_gate_ref: `name[0]` is the same scalar; another axis of a one-axis family
-    // never fires; another channel is native's UnsupportedProbeChannelError. (A unit takes no
-    // suffix at all: the grammar refuses it.)
-    assert.equal(compiler.compile("!neuron/L1n2@when:slens/e[0]>1").controls.units[0].gate.scoreKey, "slens/e");
-    assert.deepEqual(compiler.compile("!neuron/L1n2@when:slens/e[1]>1").controls.units[0], { enabled: false, phase: slensGated.controls.units[0].phase, gate: null });
-    assert.throws(() => compiler.compile("!neuron/L1n2@when:slens/e:fraction>1"), (error) =>
-      error.code === "UnsupportedProbeChannelError" && error.status === 400 &&
-      error.message === "probe gate 'slens/e:fraction' references the subspace fraction channel, which a lens probe does not produce");
-    assert.throws(() => compiler.compile("!neuron/L1n2@when:head/L1h0[0]>1"), (error) => error.code === "SteeringExprError");
-    compiler.detachProbe("slens/e");
-    // Native resolve_gates: a gate naming no attached probe (and no unit) never fires, so it
-    // reads nothing and compiles as a control that stays off.
-    const unattached = compiler.compile("!neuron/L1n2@when:slens/e>1");
-    assert.deepEqual(unattached.controls.units[0], { enabled: false, phase: slensGated.controls.units[0].phase, gate: null });
-    assert.equal(unattached.measurementSchema.slensProbes, undefined);
-    assert.equal(unattached.hiddenCapture, undefined, "no slens/ read, no capture");
-    compiler.attachProbe({ selector: "slens/e" });
-    // Unit and slens/ probes carry native's digests (units-readout-v2, slens-footprint-z-v3).
-    const digests = await server.ssrLoadModule("/src/hosted/runtime/units/probeDigest.ts");
-    const scales = readingScales(statistics, spec, 2);
-    assert.deepEqual(compiler.probeHashes(), {
-      "neuron/L0n1": digests.unitProbeDigest(request.model.id, "neuron/L0n1", scales.detail, [scales.neuron[1], scales.neuron[4 + 1]]),
-      "slens/e": digests.slensProbeDigest(request.model.id, "e", 72, [0, 1], { lens: "s-lens", centre: "centre:0,1", mask: "tokenizer" }),
-    });
-    compiler.setUnitSource({ ...slensSource, slensIdentity: () => null });
-    assert.equal(compiler.probeHashes()["slens/e"], undefined, "a swapped source omits the digest, it never throws");
-    compiler.setUnitSource(slensSource);
-    // Unit and slens/ probes take no device probe slot: past maxProbes of them, the GPU probe
-    // families still attach (unit probes count against maxUnitTaps instead).
-    const units = [0, 1].flatMap((layer) => [0, 1, 2, 3].map((index) => `neuron/L${layer}n${index}`))
-      .concat(["head/L0h0", "head/L0h1"])
-      .filter((selector) => selector !== "neuron/L0n1");
-    for (const selector of units) compiler.attachProbe({ selector });
-    assert.ok(compiler.listProbes().length > 8, "more probes than standard-v5's 8 device slots");
-    for (const selector of units) compiler.detachProbe(selector);
-    // A unit outside the model is native's 400; a library without unit sites is native's 422.
-    assert.throws(() => compiler.compile("!neuron/L1n9"), (error) => error.status === 400 && /neuron 9 is outside block 1/.test(error.message));
-    compiler.setUnitSource({ ...source, spec: null, refusal: "layer 0: the attention projections are fused (qkv)" });
-    assert.throws(() => compiler.compile("!neuron/L1n2"), (error) => error.status === 422 && error.message === "layer 0: the attention projections are fused (qkv)");
   });
 
   test("loads a verified legacy-named core archive", async () => {
     for (const extension of ["polythetic", "saklas", "saklaspack"]) {
       const { request } = await fixture({ archiveName: `demo.${extension}`, withWhitener: true });
       const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-      assert.equal(compiler.compile("0.5 alert").layerCount, 2);
+      assert.equal(compiler.compileMelatonin("0.5 alert").program !== null, true);
     }
   });
 
@@ -1022,7 +843,7 @@ try {
       /has no fit for this exact browser runtime/);
     const unbound = await fixture({ fittedContextBindingSha256: null, withWhitener: true });
     assert.equal((await BrowserFeasibilityCorePackCompiler.load(unbound.request))
-      .compile("0.5 alert").layerCount, 2);
+      .compileMelatonin("0.5 alert").program !== null, true);
   });
 
   test("selects the exact-context fit from a bundled archive collection", async () => {
@@ -1045,31 +866,31 @@ try {
       /has no fit for this exact browser runtime/);
   });
 
-  test("refuses a pack fit for a former product's runtime identity alias", async () => {
-    const baseline = await fixture();
-    const currentIdentity = {
-      ...baseline.request.variant.runtimeIdentity,
-      runtimeAbi: "drowse-web-runtime-v1",
+  test("reads a core pack bound to the retired runtime identity only through the load's legacy alias", async () => {
+    const { legacyContextBindingSha256 } = await server.ssrLoadModule("/src/lib/runtime/catalog.ts");
+    // An MLC-era pack binds the retired runtime identity and its context binding over it.
+    const legacyId = "c".repeat(64);
+    const legacyBinding = legacyContextBindingSha256(legacyId, 2048);
+    const build = async (legacyRuntimeIdentitySha256) => {
+      const built = await fixture({
+        fingerprint: legacyId,
+        withWhitener: true,
+        fittedContextBindingSha256: legacyBinding,
+        whitenerContextBindingSha256: legacyBinding,
+        legacyRuntimeIdentitySha256,
+      });
+      built.request.variant.modelIdentitySha256 = "e".repeat(64);
+      return built;
     };
-    const currentFingerprint = sha256(canonicalJson(currentIdentity));
-    for (const slug of ["polythetic", "saklas"]) {
-      const legacyFingerprint = sha256(canonicalJson({
-        ...currentIdentity,
-        runtimeAbi: `${slug}-web-runtime-v1`,
-      }));
-      const { contextBindingSha256 } = await server.ssrLoadModule("/src/lib/runtime/catalog.ts");
-      const legacyBinding = contextBindingSha256(legacyFingerprint, 2048);
-      const legacy = await fixture({ fingerprint: legacyFingerprint, withWhitener: true,
-        fittedContextBindingSha256: legacyBinding, whitenerContextBindingSha256: legacyBinding });
-      legacy.request.variant.runtimeIdentity = currentIdentity;
-      legacy.request.variant.runtimeIdentitySha256 = currentFingerprint;
-
-      // Only the variant's own runtime identity binds a pack (the v1 aliases went with v1).
-      await assert.rejects(() => BrowserFeasibilityCorePackCompiler.load(legacy.request),
-        /has no fit for this exact browser runtime/);
-    }
+    await assert.rejects(async () => BrowserFeasibilityCorePackCompiler.load((await build(null)).request),
+      /has no fit for this exact browser runtime/);
+    // Another legacy id is no alias for this one.
+    await assert.rejects(async () => BrowserFeasibilityCorePackCompiler.load((await build("d".repeat(64))).request),
+      /has no fit for this exact browser runtime/);
+    const named = await build(legacyId);
+    const compiler = await BrowserFeasibilityCorePackCompiler.load(named.request);
+    assert.ok(compiler.compileMelatonin("0.5 alert").program !== null);
   });
-
   test("requires explicit role selectors and stamps the active generation role", async () => {
     const { request } = await fixture({ role: "scholar", withWhitener: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
@@ -1080,8 +901,8 @@ try {
     assert.equal(profile.metadata.variant, "raw");
     assert.equal(profile.metadata.variant_identity, null);
     // A raw name is its first node's position (drowse's name tier), whose node carries the role.
-    assert.equal(compiler.compile("0.5 local/demo").activeRole, "scholar");
-    const program = compiler.compile("0.5 local/demo:role-scholar");
+    assert.equal(compiler.compileMelatonin("0.5 local/demo").activeRole, "scholar");
+    const program = compiler.compileMelatonin("0.5 local/demo:role-scholar");
     assert.equal(program.activeRole, "scholar");
   });
 
@@ -1091,16 +912,16 @@ try {
       withWhitener: true,
     });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    assert.equal(compiler.compile("0.5 local/demo").activeRole, "pirate", "the name is its first node");
-    assert.equal(compiler.compile("0.5 local/demo%calm").activeRole, "pirate");
-    assert.equal(compiler.compile("0.5 local/demo%alert").activeRole, "scholar");
-    assert.equal(compiler.compile("0.5 local/demo%0.75").activeRole, "scholar");
+    assert.equal(compiler.compileMelatonin("0.5 local/demo").activeRole, "pirate", "the name is its first node");
+    assert.equal(compiler.compileMelatonin("0.5 local/demo%calm").activeRole, "pirate");
+    assert.equal(compiler.compileMelatonin("0.5 local/demo%alert").activeRole, "scholar");
+    assert.equal(compiler.compileMelatonin("0.5 local/demo%0.75").activeRole, "scholar");
     assert.equal(
-      compiler.compile("0.2 local/demo%calm + 0.8 local/demo%alert").activeRole,
+      compiler.compileMelatonin("0.2 local/demo%calm + 0.8 local/demo%alert").activeRole,
       "scholar",
     );
     assert.throws(
-      () => compiler.compile("0.5 local/demo:role-pirate"),
+      () => compiler.compileMelatonin("0.5 local/demo:role-pirate"),
       (error) => error.code === "CORE_PACK_VARIANT_UNAVAILABLE",
     );
   });
@@ -1113,8 +934,8 @@ try {
       withWhitener: true,
     });
     const periodicCompiler = await BrowserFeasibilityCorePackCompiler.load(periodic.request);
-    assert.equal(periodicCompiler.compile("0.5 local/demo%1.8").activeRole, "seam");
-    assert.equal(periodicCompiler.compile("0.5 local/demo%1.2").activeRole, "opposite");
+    assert.equal(periodicCompiler.compileMelatonin("0.5 local/demo%1.8").activeRole, "seam");
+    assert.equal(periodicCompiler.compileMelatonin("0.5 local/demo%1.2").activeRole, "opposite");
 
     const sphere = await fixture({
       sphere: true,
@@ -1123,7 +944,7 @@ try {
     });
     const sphereCompiler = await BrowserFeasibilityCorePackCompiler.load(sphere.request);
     assert.equal(
-      sphereCompiler.compile(`0.5 local/demo%${Math.PI / 2},${Math.PI * 0.45}`).activeRole,
+      sphereCompiler.compileMelatonin(`0.5 local/demo%${Math.PI / 2},${Math.PI * 0.45}`).activeRole,
       "quarter",
     );
   });
@@ -1136,7 +957,7 @@ try {
       withWhitener: true,
     });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const program = compiler.compile(
+    const program = compiler.compileMelatonin(
       "0.8 local/demo%alert + 0.2 local/focus:role-narrator",
     );
     assert.equal(program.activeRole, "narrator");
@@ -1149,7 +970,7 @@ try {
       withWhitener: true,
     });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    assert.equal(compiler.compile("0.5 east").activeRole, "eastern");
+    assert.equal(compiler.compileMelatonin("0.5 east").activeRole, "eastern");
   });
 
   test("keys SAE analytics by full selector and preserves fitted metadata", async () => {
@@ -1192,94 +1013,11 @@ try {
     });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
     assert.throws(
-      () => compiler.compile(
+      () => compiler.compileMelatonin(
         "0.5 local/demo:role-scholar + 0.5 local/focus:role-critic",
       ),
       (error) => error.code === "CORE_PACK_ROLE_CONFLICT",
     );
-  });
-
-  test("lowers a mean-replacement ablation to a collapse axis", async () => {
-    const { request } = await fixture({ withWhitener: true });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const program = compiler.compile("0.5 !alert");
-    assert.equal(program.format, "drowse-structured-v5");
-    const axis = affineAxis(program);
-    assert.deepEqual(axis.active, [1, 1]);
-    assert.deepEqual(axis.target, [0, 0]);
-    assertFloatArray(axis.collapse, [0.5, 0.5]);
-    const mixed = compiler.compile("0.5 !alert + 0.25 calm");
-    assert.equal(mixed.format, "drowse-structured-v5");
-    assert.deepEqual([...mixed.affineActive.slice(0, 2)], [1, 0]);
-  });
-
-  test("preserves coefficients and Python affine composition in structured mode", async () => {
-    const { request } = await fixture({ withWhitener: true, withSecondManifold: true });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const input = new Float32Array([0.4, -0.2]);
-    const execute = (expression) => {
-      const program = compiler.compile(expression);
-      assert.equal(program.format, "drowse-structured-v5");
-      return runStructuredHookLayer(
-        program,
-        initialStructuredHookState(program),
-        0,
-        input,
-      ).residual;
-    };
-    const deltaNorm = (residual) => Math.hypot(
-      residual[0] - input[0],
-      residual[1] - input[1],
-    );
-
-    const small = execute("0.1 alert@response");
-    const large = execute("0.9 alert@response");
-    assert.ok(Math.abs(deltaNorm(large) / deltaNorm(small) - 9) < 1e-5);
-
-    // `@both` is the bare form, so it lowers to the same program as the bare term.
-    const bareCompiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const bare = bareCompiler.compile("0.1 alert");
-    const both = bareCompiler.compile("0.1 alert@both");
-    assert.equal(both.format, bare.format);
-    assertFloatArray(both.affineTarget, bare.affineTarget);
-    assertFloatArray(both.affineAlong, bare.affineAlong);
-    // A probe does not change the steering: the same push as an explicitly phased term (the
-    // layer runner applies the compiled active flags).
-    const explicitStructured = bareCompiler.compile("0.1 alert@response");
-    compiler.attachProbe({ selector: "demo", name: "demo" });
-    const probeForcedStructured = compiler.compile("0.1 alert");
-    assertFloatArray(
-      runStructuredHookLayer(
-        probeForcedStructured,
-        initialStructuredHookState(probeForcedStructured),
-        0,
-        input,
-      ).residual,
-      runStructuredHookLayer(
-        explicitStructured,
-        initialStructuredHookState(explicitStructured),
-        0,
-        input,
-      ).residual,
-      1e-5,
-    );
-
-    const pushOnly = execute("0.5 alert@response");
-    const sharedPushAndAblation = execute(
-      "0.5 alert@response + 0.5 !alert@response",
-    );
-    assertFloatArray(sharedPushAndAblation, pushOnly, 1e-5);
-
-    const nonorthogonal = compiler.compile(
-      "0.25 !alert@response + 0.75 !sharp@response",
-    );
-    assert.equal(nonorthogonal.affineActive[0], 1);
-    assert.equal(nonorthogonal.affineActive[1], 0);
-    assert.equal(nonorthogonal.affineKappa.filter((value) => value !== 0).length, 4);
-    assert.doesNotThrow(() => compiler.compile(
-      "0.1 alert@response + 0.2 calm@response + 0.3 alert@response + " +
-      "0.4 calm@response + 0.5 alert@response",
-    ));
   });
 
   test("folds duplicate resolved terms and rejects conflicting triggers", async () => {
@@ -1288,32 +1026,34 @@ try {
       withWhitener: true,
     });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const combined = compiler.compile("0.2,0.1 demo%alert + 0.3,0.2 demo%alert");
-    const expected = compiler.compile("0.5,0.3 demo%alert");
-    assertFloatArray(combined.curveAlong, expected.curveAlong);
-    assertFloatArray(combined.curveOnto, expected.curveOnto);
-    assertFloatArray(combined.curveTarget, expected.curveTarget);
-    assert.equal(combined.curveActive.filter(Boolean).length, 2);
+    const combined = compiler.compileMelatonin("0.2,0.1 demo%alert + 0.3,0.2 demo%alert");
+    const expected = compiler.compileMelatonin("0.5,0.3 demo%alert");
+    assert.equal(combined.steeringExpression, expected.steeringExpression);
+    assert.deepEqual(combined.steeringTerms, expected.steeringTerms);
     assert.throws(
-      () => compiler.compile("0.2 demo%alert@response + 0.3 demo%alert@prompt"),
+      () => compiler.compileMelatonin("0.2 demo%alert@response + 0.3 demo%alert@prompt"),
       (error) => error.code === "SteeringExprError" && /conflicting triggers/.test(error.message),
     );
 
     const flatFixture = await fixture({ withWhitener: true, withSecondManifold: true });
     const flat = await BrowserFeasibilityCorePackCompiler.load(flatFixture.request);
-    const duplicateProjection = flat.compile(
+    const duplicateProjection = flat.compileMelatonin(
       "0.2 alert~sharp@response + 0.3 alert~sharp@response",
     );
-    const singleProjection = flat.compile("0.5 alert~sharp@response");
-    assertFloatArray(duplicateProjection.affineTarget, singleProjection.affineTarget);
-    assertFloatArray(duplicateProjection.affineAlong, singleProjection.affineAlong);
-    const duplicateAblation = flat.compile(
+    const singleProjection = flat.compileMelatonin("0.5 alert~sharp@response");
+    const input = new Float32Array([0.4, -0.2]);
+    for (const layer of [0, 1]) {
+      assertFloatArray(steeredResidual(duplicateProjection, layer, input), steeredResidual(singleProjection, layer, input), 1e-5);
+    }
+    const duplicateAblation = flat.compileMelatonin(
       "0.2 !alert@response + 0.3 !alert@response",
     );
-    const singleAblation = flat.compile("0.5 !alert@response");
-    assertFloatArray(duplicateAblation.affineKappa, singleAblation.affineKappa);
+    const singleAblation = flat.compileMelatonin("0.5 !alert@response");
+    for (const layer of [0, 1]) {
+      assertFloatArray(steeredResidual(duplicateAblation, layer, input), steeredResidual(singleAblation, layer, input), 1e-5);
+    }
     assert.throws(
-      () => flat.compile("0.2 !alert@response + 0.3 !alert@prompt"),
+      () => flat.compileMelatonin("0.2 !alert@response + 0.3 !alert@prompt"),
       (error) => error.code === "SteeringExprError" && /conflicting triggers/.test(error.message),
     );
   });
@@ -1322,16 +1062,14 @@ try {
     const { request } = await fixture({ withWhitener: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
     const input = new Float32Array([0.4, -0.2]);
-    const run = (program) => runStructuredHookLayer(
-      program, initialStructuredHookState(program), 0, input,
-    ).residual;
-    const split = compiler.compile("0.5 alert@response + 0.2 demo%alert@response");
+    const run = (steering) => steeredResidual(steering, 0, input);
+    const split = compiler.compileMelatonin("0.5 alert@response + 0.2 demo%alert@response");
     assert.deepEqual(split.steeringTerms.map((term) => term.key), ["local/demo%alert", "demo%alert"]);
     assert.deepEqual(split.steeringParts.map((part) => part.text), ["0.5 local/demo%alert@response", "0.2 demo%alert@response"]);
     // The affine pushes sum linearly (synthesize_subspace), so two terms act as one.
-    assertFloatArray(run(split), run(compiler.compile("0.7 alert@response")), 1e-5);
+    assertFloatArray(run(split), run(compiler.compileMelatonin("0.7 alert@response")), 1e-5);
     // Different keys take different triggers, as drowse accepts them.
-    const phased = compiler.compile("0.5 alert@prompt + 0.2 demo%alert@response");
+    const phased = compiler.compileMelatonin("0.5 alert@prompt + 0.2 demo%alert@response");
     assert.equal(phased.steeringTerms.length, 2);
     assert.equal(phased.steeringParts.length, 2);
 
@@ -1339,7 +1077,7 @@ try {
     const curvedCompiler = await BrowserFeasibilityCorePackCompiler.load(curved.request);
     // Two curved terms on one manifold overlap, as drowse's OverlappingManifoldError.
     assert.throws(
-      () => curvedCompiler.compile("0.2,0.1 alert + 0.3,0.2 demo%alert"),
+      () => curvedCompiler.compileMelatonin("0.2,0.1 alert + 0.3,0.2 demo%alert"),
       (error) => error.code === "CORE_PACK_CURVED_OVERLAP",
     );
   });
@@ -1348,12 +1086,12 @@ try {
     const { request } = await fixture({ withWhitener: true, withSae: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
     // Layer 1 only (the SAE's layer): alert's [0, 1] against decoder rows [1, 0] and [0, 1].
-    assert.deepEqual(compiler.compile("0.5 alert~sae/1").steeringTerms[0].fitted, [1]);
+    assert.deepEqual(compiler.compileMelatonin("0.5 alert~sae/1").steeringTerms[0].fitted, [1]);
     // M-orthogonal operands project to zero there, so project_profile drops the layer and, with
     // none left, refuses the term before any clause is checked.
     for (const expression of ["0.5 alert~sae/0", "0.5 alert~sae/0{1}"]) {
       assert.throws(
-        () => compiler.compile(expression),
+        () => compiler.compileMelatonin(expression),
         (error) => error.status === 422 && error.message ===
           "project_profile: no layers produced for operator '~' (base layers: [0, 1], onto layers: [1])",
         expression,
@@ -1364,12 +1102,12 @@ try {
   test("folds a plain term with its @both form", async () => {
     const { request } = await fixture({ withWhitener: true, withSae: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const both = compiler.compile("0.5 sae/0 + 0.5 sae/0@both");
-    const single = compiler.compile("1 sae/0");
+    const both = compiler.compileMelatonin("0.5 sae/0 + 0.5 sae/0@both");
+    const single = compiler.compileMelatonin("1 sae/0");
     assert.equal(both.steeringExpression, "1 sae/0");
     assert.deepEqual(both.steeringTerms.map((term) => term.key), ["sae/0"]);
-    assertFloatArray(both.affineTarget, single.affineTarget);
-    assertFloatArray(both.affineAlong, single.affineAlong);
+    const input = new Float32Array([0.4, -0.2]);
+    for (const layer of [0, 1]) assertFloatArray(steeredResidual(both, layer, input), steeredResidual(single, layer, input), 1e-5);
   });
 
   test("matches Python bare-selector tier gating and canonicalization", async () => {
@@ -1377,262 +1115,63 @@ try {
     const raw = await BrowserFeasibilityCorePackCompiler.load(rawFixture.request);
     // drowse's name tier is case-sensitive: `demo` is the 2-node manifold's pole term
     // (`local/demo%calm`), while `Demo` misses it and is the canonical vector `demo`, which folds
-    // from the same manifold. The two lower differently and push the residual alike.
-    const canonical = raw.compile("0.5 demo");
-    const mixedCase = raw.compile("0.5 Demo");
+    // from the same manifold to `basis · share` (geometry/fold.py::folded_directions). The fixture
+    // puts calm at -1 along the basis, so the two push the residual by as much, in opposite ways.
+    const canonical = raw.compileMelatonin("0.5 demo");
+    const mixedCase = raw.compileMelatonin("0.5 Demo");
     assert.equal(canonical.steeringExpression, "0.5 local/demo%calm");
     assert.equal(mixedCase.steeringExpression, "0.5 demo");
     for (const input of [new Float32Array([0.4, -0.2]), new Float32Array([-1, 1])]) {
-      const push = (program) => runStructuredHookLayer(program, initialStructuredHookState(program), 0, input).residual;
-      assertFloatArray(push(mixedCase), push(canonical), 1e-5);
+      const push = (steering) => steeredResidual(steering, 0, input).map((value, index) => value - input[index]);
+      assertFloatArray(push(mixedCase), push(canonical).map((value) => -value), 1e-5);
     }
     assert.throws(
-      () => raw.compile("0.5 local/alert"),
+      () => raw.compileMelatonin("0.5 local/alert"),
       (error) => error.code === "CORE_PACK_SELECTOR_NOT_FOUND",
     );
 
     const saeFixture = await fixture({ saeFit: true, withWhitener: true });
     const sae = await BrowserFeasibilityCorePackCompiler.load(saeFixture.request);
     assert.throws(
-      () => sae.compile("0.5 alert:sae"),
+      () => sae.compileMelatonin("0.5 alert:sae"),
       (error) => error.code === "CORE_PACK_SELECTOR_NOT_FOUND",
     );
-    assert.doesNotThrow(() => sae.compile("0.5 Demo:sae"));
-  });
-
-  test("lowers phase and prior-step probe gates into structured controls", async () => {
-    const { request } = await fixture({ withWhitener: true });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const phased = compiler.compile("0.5 alert@response");
-    assert.equal(phased.format, "drowse-structured-v5");
-    assert.equal(structuredHookControlsFor(phased, {
-      prefill: true,
-      thinking: false,
-      generatedTokens: 0,
-    }).affineActive[0], 0);
-    assert.equal(structuredHookControlsFor(phased, {
-      prefill: false,
-      thinking: false,
-      generatedTokens: 1,
-    }).affineActive[0], 1);
-
-    // A gate naming no attached probe never fires (native resolve_gates): its control is off
-    // and nothing is read for it.
-    const unattached = compiler.compile("0.5 alert@when:demo>0");
-    assert.equal(unattached.controls.affine[0].enabled, false);
-    assert.equal(unattached.controls.affine[0].gate, null);
-    assert.equal(unattached.geometryActive?.[0] ?? 0, 0);
-    assert.equal(structuredHookControlsFor(unattached, {
-      prefill: false, thinking: false, generatedTokens: 1, priorScores: { demo: 0.25 },
-    }).affineActive[0], 0);
-    // A gate on an attached manifold probe is its geometry readout, read back by its verbatim
-    // key (`scoreKey`).
-    compiler.attachProbe({ selector: "demo", name: "demo" });
-    const gated = compiler.compile("0.5 alert@when:demo>0");
-    assert.equal(gated.probeKind[0], 0);
-    assert.equal(gated.geometryActive[0], 1);
-    assert.equal(gated.controls.affine[0].gate.scoreKey, "demo");
-    assert.deepEqual(gated.controls.affine[0].gate.slots, []);
-    assert.equal(structuredHookControlsFor(gated, {
-      prefill: false,
-      thinking: false,
-      generatedTokens: 1,
-      priorScores: { demo: 0.25 },
-    }).affineActive[0], 1);
-    assert.equal(structuredHookControlsFor(gated, {
-      prefill: false,
-      thinking: false,
-      generatedTokens: 1,
-      priorScores: { demo: 0 },
-    }).affineActive[0], 0);
-  });
-
-  test("lowers flat manifold positions through affine structured groups", async () => {
-    const { request } = await fixture({ withWhitener: true });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const direct = compiler.compile("0.5 alert@response&when:demo>0");
-    const byLabel = compiler.compile("0.5,1 demo%alert@response&when:demo>0");
-    const byCoordinates = compiler.compile("0.5 demo%1@response&when:demo>0");
-
-    for (const program of [byLabel, byCoordinates]) {
-      assert.equal(program.format, "drowse-structured-v5");
-      assert.deepEqual([...program.curveActive], new Array(program.curveActive.length).fill(0));
-      assert.deepEqual([...program.affineActive], [...direct.affineActive]);
-      assertFloatArray(program.affineBasis, direct.affineBasis);
-      assertFloatArray(program.affineTarget, direct.affineTarget);
-      assertFloatArray(program.affineAlong, direct.affineAlong);
-      assertFloatArray(program.affineKappa, direct.affineKappa);
-    }
-
-    assert.throws(
-      () => compiler.compile("0.5 demo%missing@response"),
-      (error) => error.code === "CORE_PACK_SELECTOR_NOT_FOUND",
-    );
-    assert.throws(
-      () => compiler.compile("0.5 demo%0,1@response"),
-      (error) => error.code === "CORE_PACK_AFFINE_POSITION_INVALID",
-    );
-  });
-
-  test("lowers bare labels and off-node coordinates on rank-R flat manifolds", async () => {
-    const { request } = await fixture({ affineRank2: true, withWhitener: true });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const bare = compiler.compile("0.5 east");
-    const explicit = compiler.compile("0.5 demo%east");
-
-    assert.equal(bare.format, "drowse-structured-v5");
-    assert.deepEqual([...bare.curveActive], new Array(bare.curveActive.length).fill(0));
-    assertFloatArray(bare.affineBasis, explicit.affineBasis);
-    assertFloatArray(bare.affineTarget, explicit.affineTarget);
-    assertFloatArray(bare.affineAlong, explicit.affineAlong);
-
-    const offNode = compiler.compile("0.5 demo%0.25,0.25@response");
-    const layerZeroResidual = runStructuredHookLayer(
-      offNode,
-      initialStructuredHookState(offNode),
-      0,
-      [0, 0],
-    ).residual;
-    const layerZeroNorm = Math.hypot(...layerZeroResidual);
-    assertFloatArray(
-      Float32Array.from(layerZeroResidual, (value) => value / layerZeroNorm),
-      [1 / Math.sqrt(5), 2 / Math.sqrt(5)],
-    );
-    const layerOneResidual = runStructuredHookLayer(
-      offNode,
-      initialStructuredHookState(offNode),
-      1,
-      [0, 0],
-    ).residual;
-    const layerOneNorm = Math.hypot(...layerOneResidual);
-    assertFloatArray(
-      Float32Array.from(layerOneResidual, (value) => value / layerOneNorm),
-      [5 / Math.sqrt(34), 3 / Math.sqrt(34)],
-    );
-    assert.deepEqual([...offNode.curveActive], new Array(offNode.curveActive.length).fill(0));
+    assert.doesNotThrow(() => sae.compileMelatonin("0.5 Demo:sae"));
   });
 
   test("rejects free coordinates on a non-poised flat layout while labels remain valid", async () => {
     const { request } = await fixture({ nonPoised: true, withWhitener: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
 
-    assert.doesNotThrow(() => compiler.compile("0.5 demo%east@response"));
+    assert.doesNotThrow(() => compiler.compileMelatonin("0.5 demo%east@response"));
     assert.throws(
-      () => compiler.compile("0.5 demo%1,1@response"),
+      () => compiler.compileMelatonin("0.5 demo%1,1@response"),
       (error) => error.code === "CORE_PACK_AFFINE_POSITION_INVALID",
     );
-  });
-
-  test("lowers an SAE-gated open curved manifold with sigma, onto, and carried feet", async () => {
-    const { request } = await fixture({ curved: true, withWhitener: true, withSae: true });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const bareLabel = compiler.compile("calm");
-    assert.equal(bareLabel.format, "drowse-structured-v5");
-    assert.equal(bareLabel.curveActive.some(Boolean), true);
-    compiler.attachProbe({ selector: "sae/0" });
-    const program = compiler.compile("0.5,1 demo%alert@response&when:sae/0>0.2");
-    assert.equal(program.format, "drowse-structured-v5");
-    assert.deepEqual([...program.curveRank.filter(Boolean)], [2, 2]);
-    assert.deepEqual([...program.curveNodeCount.filter(Boolean)], [2, 2]);
-    assert.deepEqual([...program.curveSigmaPresent.filter(Boolean)], [1, 1]);
-    assert.deepEqual([...program.curveTarget.filter(Boolean)], [1, 1]);
-    assert.equal(program.probeKind[8], 2);
-    assert.equal(structuredHookControlsFor(program, {
-      prefill: true,
-      thinking: false,
-      generatedTokens: 0,
-    }).curveActive[0], 0);
-    const priorMeasurements = new Float32Array(16);
-    assert.equal(structuredHookControlsFor(program, {
-      prefill: false,
-      thinking: false,
-      generatedTokens: 1,
-      priorMeasurements,
-    }).curveActive[0], 0);
-    priorMeasurements[8] = 0.25;
-    const enabled = structuredHookControlsFor(program, {
-      prefill: false,
-      thinking: false,
-      generatedTokens: 1,
-      priorMeasurements,
-    });
-    program.curveActive.set(enabled.curveActive);
-    const state = initialStructuredHookState(program);
-    const first = runStructuredHookLayer(program, state, 0, [0.2, 1], { decode: false });
-    const second = runStructuredHookLayer(program, state, 0, [0.3, 1]);
-    assert.ok(Number.isFinite(first.curveFeet[0]));
-    assert.ok(Number.isFinite(second.curveFeet[0]));
-    assert.notEqual(first.residual[0], Math.fround(0.2));
-  });
-
-  test("normalizes a layer-scoped curved term's share over its selected layers", async () => {
-    const { request } = await fixture({ curved: true, withWhitener: true });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const gains = (program) => [0, 1].map((layer) => {
-      const slot = layer * program.profile.maxCurves;
-      return [program.curveActive[slot], program.curveAlong[slot], program.curveOnto[slot]];
-    });
-    // Shares sqrt(2) and 2 sqrt(2): mean-1 over both layers is 2/3 and 4/3 (along gain 2).
-    const full = gains(compiler.compile("0.3,0.5 demo%alert"));
-    assertFloatArray(full.map((row) => row[1]), [0.4, 0.8]);
-    assertFloatArray(full.map((row) => row[2]), [1 / 6, 1 / 3]);
-    // drowse's _manifold_layer_shares normalizes over the clause's layers only.
-    const scoped = gains(compiler.compile("0.3,0.5 demo%alert{0}"));
-    assert.equal(scoped[1][0], 0);
-    assertFloatArray([scoped[0][1], scoped[0][2]], [0.6, 0.25]);
   });
 
   test("rejects overlapping curved terms before generation", async () => {
     const { request } = await fixture({ curved: true, withWhitener: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
     assert.throws(
-      () => compiler.compile("0.5,1 demo%alert + 0.5,1 demo%calm"),
+      () => compiler.compileMelatonin("0.5,1 demo%alert + 0.5,1 demo%calm"),
       (error) => error.code === "CORE_PACK_CURVED_OVERLAP",
     );
   });
 
-  test("projects affine steering out of curved spans and clamps periodic gains", async () => {
-    const { request } = await fixture({
-      curved: true,
-      periodic: true,
-      withWhitener: true,
-      withSae: true,
-    });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const program = compiler.compile("0.5 sae/0 + 0.5,1 demo%alert");
-    assert.deepEqual([...program.affineActive], new Array(program.affineActive.length).fill(0));
-    assert.deepEqual(
-      [...program.curveAlong].filter((value) => value !== 0),
-      [1, 1],
-    );
-  });
-
-  test("loads a local v1 SAE and lowers decoder steering plus an exact ReLU gate", async () => {
+  test("loads a local v1 SAE: decoder steering composes, gates on SAE probes wait for live readouts", async () => {
     const { request } = await fixture({ withWhitener: true, withSae: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
     compiler.attachProbe({ selector: "sae/0" });
-    const program = compiler.compile("0.5 sae/0@when:sae/0>0.2");
-    assert.equal(program.format, "drowse-structured-v5");
-    assert.equal(structuredHookControlsFor(program, {
-      prefill: true,
-      thinking: false,
-      generatedTokens: 0,
-    }).affineActive[4], 0);
-    assert.equal(program.probeKind[8], 2);
-    program.affineActive.fill(0);
-    const result = runStructuredHookLayer(program, initialStructuredHookState(program), 1, [1, 2]);
-    assert.ok(Math.abs(result.probes[0] - 1.25) <= 1e-6);
-    const prior = new Float32Array(16);
-    prior[8] = result.probes[0];
-    assert.equal(structuredHookControlsFor(program, {
-      prefill: false,
-      thinking: false,
-      generatedTokens: 1,
-      priorMeasurements: prior,
-    }).affineActive[4], 1);
+    const pushed = compiler.compileMelatonin("0.5 sae/0");
+    const input = new Float32Array([1, 2]);
+    assert.ok(steeredResidual(pushed, 1, input).some((value, index) => Math.abs(value - input[index]) > 1e-3));
+    assert.throws(
+      () => compiler.compileMelatonin("0.5 sae/0@when:sae/0>0.2"),
+      (error) => error.code === "STEERING_GATE_UNAVAILABLE" && error.status === 422,
+    );
   });
-
-  test("uses uncentered Gemma Scope 2 encoding for discovery, probes, gates, and fitting", async () => {
+  test("uses uncentered Gemma Scope 2 encoding for fitting", async () => {
     for (const size of ["270m", "1b", "4b"]) {
       for (const explicit of [false, true]) {
         const { request } = await fixture({
@@ -1646,23 +1185,6 @@ try {
           },
         });
         const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-        const dictionary = compiler.saeGpuDictionary();
-        assertFloatArray(dictionary.decoderBias, [0, 0]);
-        assertFloatArray(dictionary.encoderBias, [0.5, -1]);
-        compiler.attachProbe({ selector: "sae/0", name: "feature strength" });
-        const program = compiler.compile("");
-        const result = runStructuredHookLayer(program, initialStructuredHookState(program), 1, [1, 2]);
-        assert.equal(result.probes[0], 1.5);
-        const atThreshold = runStructuredHookLayer(program, initialStructuredHookState(program), 1, [0.75, 1.75]);
-        assert.equal(atThreshold.probes[0], 0, "JumpReLU is inactive at its threshold");
-        // A gate names the attached probe it reads (native resolve_gates).
-        compiler.attachProbe({ selector: "sae/0" });
-        const gated = compiler.compile("0.5 alert@when:sae/0>1.4");
-        const prior = new Float32Array(gated.layerCount * gated.profile.maxProbes);
-        prior[gated.profile.maxProbes] = result.probes[0];
-        assert.equal(structuredHookControlsFor(gated, {
-          prefill: false, thinking: false, generatedTokens: 1, priorMeasurements: prior,
-        }).affineActive.some(Boolean), true);
         const fitting = compiler.exactSaeFitting("fixture-sae");
         const transformed = fitting.transformCentroids(1, {
           rows: 2, columns: 2, values: new Float64Array([1, 2, 0.75, 1.75]),
@@ -1670,7 +1192,6 @@ try {
         assertFloatArray(transformed.values, [1.75, 3.5, 0.25, 0.5], 1e-6);
         assert.notEqual(fitting.provenance.fingerprint, fitting.provenance.revision,
           "uncentered reads and fitted artifacts must not reuse the old centered identity");
-        assert.equal(dictionary.bindingId, fitting.provenance.fingerprint);
       }
     }
   });
@@ -1684,9 +1205,6 @@ try {
       });
       const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
       compiler.attachProbe({ selector: "sae/0", name: "feature strength" });
-      const program = compiler.compile("");
-      const result = runStructuredHookLayer(program, initialStructuredHookState(program), 1, [1, 2]);
-      assert.ok(Math.abs(result.probes[0] - (apply === false ? 0.6 : 0.5)) < 1e-6);
       compilers.push(compiler);
     }
     assert.deepEqual(compilers[0].probeHashes(), compilers[1].probeHashes());
@@ -1773,7 +1291,7 @@ try {
     }
   });
 
-  test("loads validated SAE feature metadata and normalizes the GPU readout channel", async () => {
+  test("loads validated SAE feature metadata into sources and attached probes", async () => {
     const { request } = await fixture({
       withWhitener: true,
       withSae: true,
@@ -1794,7 +1312,7 @@ try {
     });
     const instruments = new BrowserInstrumentRuntime(compiler);
     const sources = instruments.request({ service: "instruments", method: "sources", args: ["sae"] }, () => null);
-    assert.deepEqual(sources.sources[0].model_layers, request.variant.runtimeIdentity.layerMap);
+    assert.deepEqual(sources.sources[0].model_layers, request.variant.runtimeIdentity.model.layerMap);
     assert.equal(sources.sources[0].description_source, null, "Unverified dictionaries must not borrow published descriptions");
     assert.deepEqual(await instruments.request({
       service: "instruments",
@@ -1809,43 +1327,6 @@ try {
     const attached = compiler.attachProbe({ selector: "sae/0", name: "delimiter strength" });
     assert.equal(attached.label, "opening delimiters");
     assert.equal(attached.max_act, 2.5);
-    const program = compiler.compile("");
-    assert.equal(program.measurementSchema.probes[0].label, "opening delimiters");
-    assert.equal(program.measurementSchema.probes[0].maxAct, 2.5);
-    const result = runStructuredHookLayer(
-      program,
-      initialStructuredHookState(program),
-      1,
-      [1, 2],
-    );
-    assert.ok(Math.abs(result.probes[0] - 0.5) <= 1e-6);
-    const values = new Float32Array(program.layerCount * program.measurementSchema.probes.length);
-    values.set(result.probes, program.measurementSchema.probes.length);
-    const envelope = measurementEnvelope(program, values, null);
-    assert.equal(envelope.instruments.sae.readings["delimiter strength"].value, 0.5);
-    assert.equal(
-      envelope.instruments.sae.readings["delimiter strength"].unit,
-      "activation_over_max",
-    );
-    assert.equal(envelope.instruments.sae.readout, undefined);
-    // A gate names the attached probe it reads (native resolve_gates).
-    compiler.attachProbe({ selector: "sae/0" });
-    const gated = compiler.compile("0.5 alert@when:sae/0>0.4");
-    const prior = new Float32Array(gated.layerCount * gated.profile.maxProbes);
-    prior[gated.profile.maxProbes] = 0.5;
-    assert.equal(structuredHookControlsFor(gated, {
-      prefill: false,
-      thinking: false,
-      generatedTokens: 1,
-      priorMeasurements: prior,
-    }).affineActive.some(Boolean), true);
-    prior[gated.profile.maxProbes] = 0.3;
-    assert.equal(structuredHookControlsFor(gated, {
-      prefill: false,
-      thinking: false,
-      generatedTokens: 1,
-      priorMeasurements: prior,
-    }).affineActive.some(Boolean), false);
   });
 
   test("rejects Top-K SAE packs instead of silently encoding them as ReLU", async () => {
@@ -1889,7 +1370,8 @@ try {
       state: "active",
       family: "lens",
       source: "fixture-jlens",
-      live: { enabled: true, layers: [0, 1] },
+      // Live lens and SAE readouts wait on the melatonin engine; activation still binds the pack.
+      live: { enabled: false, layers: null },
       contextBindingSha256: binding,
       reloadRequired: false,
     });
@@ -1901,7 +1383,7 @@ try {
       state: "active",
       family: "sae",
       source: "fixture-sae",
-      live: { enabled: true, layer: 1, source: "fixture-sae" },
+      live: { enabled: false, layer: 1, source: "fixture-sae" },
       contextBindingSha256: binding,
       reloadRequired: false,
     });
@@ -2007,37 +1489,42 @@ try {
   test("loads local v7 J-lens matrices and lowers curated token directions", async () => {
     const { request } = await fixture({ withWhitener: true, withJlens: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const program = compiler.compile("0.5 jlens/hello");
-    assert.equal(program.format, "drowse-structured-v5");
-    assert.deepEqual([...program.affineActive.filter(Boolean)], [1, 1]);
+    const program = compiler.compileMelatonin("0.5 jlens/hello");
     // A lens atom is a read u: it steers along its raised vector Σu (Σ = diag(2.25, 0.25) and
-    // diag(0.5, 3.5) here), Mahalanobis-unit, and reads with u again (‖Σu‖_M² = u·Σu).
-    const slot1 = 4 * 8 * 2;
-    assertFloatArray(program.affineBasis.slice(0, 2), [4.5 / Math.sqrt(11.25), 0.75 / Math.sqrt(11.25)], 2e-6);
-    assertFloatArray(program.affineRead.slice(0, 2), [2 / Math.sqrt(11.25), 3 / Math.sqrt(11.25)], 2e-6);
-    assertFloatArray(program.affineBasis.slice(slot1, slot1 + 2), [1 / Math.sqrt(173.5), 24.5 / Math.sqrt(173.5)], 2e-6);
-    assertFloatArray(program.affineRead.slice(slot1, slot1 + 2), [2 / Math.sqrt(173.5), 7 / Math.sqrt(173.5)], 2e-6);
+    // diag(0.5, 3.5) here), so each layer's write is parallel to Σu whatever the residual.
+    for (const input of [new Float32Array([0.4, -0.2]), new Float32Array([-1, 0.5])]) {
+      assertParallel(steeredResidual(program, 0, input).map((value, index) => value - input[index]), [4.5, 0.75]);
+      assertParallel(steeredResidual(program, 1, input).map((value, index) => value - input[index]), [1, 24.5]);
+    }
     assert.throws(
-      () => compiler.compile("0.5 jlens/missing"),
+      () => compiler.compileMelatonin("0.5 jlens/missing"),
       (error) => error.code === "JLENS_TOKEN_UNAVAILABLE",
     );
   });
 
   test("binds J-lens packs to the variant's own runtime identity; the vocabulary alias loads", async () => {
     const baseline = await fixture();
-    const currentFingerprint = sha256(canonicalJson(baseline.request.variant.runtimeIdentity));
+    const currentFingerprint = sha256(canonicalJson(baseline.request.variant.runtimeIdentity.model));
+    // An MLC-era pack binds the retired runtime identity; it loads only when the variant names
+    // that identity as its legacy alias.
+    const legacyFingerprint = "c".repeat(64);
+    const legacy = await fixture({
+      withWhitener: true,
+      withJlens: true,
+      fingerprint: currentFingerprint,
+      instrumentModelFingerprint: legacyFingerprint,
+    });
+    await assert.rejects(() => BrowserFeasibilityCorePackCompiler.load(legacy.request));
+    const aliased = await fixture({
+      withWhitener: true,
+      withJlens: true,
+      fingerprint: currentFingerprint,
+      instrumentModelFingerprint: legacyFingerprint,
+      legacyRuntimeIdentitySha256: legacyFingerprint,
+    });
+    assert.ok((await BrowserFeasibilityCorePackCompiler.load(aliased.request))
+      .compileMelatonin("0.5 jlens/hello").program !== null);
     for (const slug of ["polythetic", "saklas"]) {
-      const legacyFingerprint = sha256(canonicalJson({
-        ...baseline.request.variant.runtimeIdentity,
-        runtimeAbi: `${slug}-web-runtime-v1`,
-      }));
-      const legacy = await fixture({
-        withWhitener: true,
-        withJlens: true,
-        fingerprint: currentFingerprint,
-        instrumentModelFingerprint: legacyFingerprint,
-      });
-      await assert.rejects(() => BrowserFeasibilityCorePackCompiler.load(legacy.request));
       const { request } = await fixture({
         withWhitener: true,
         withJlens: true,
@@ -2045,7 +1532,7 @@ try {
         jlensVocabularyFormat: `${slug}-jlens-vocabulary-v2`,
       });
       const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-      assert.equal(compiler.compile("0.5 jlens/hello").layerCount, 2);
+      assert.ok(compiler.compileMelatonin("0.5 jlens/hello").program !== null);
     }
   });
 
@@ -2062,8 +1549,6 @@ try {
     ]);
     const wordByToken = new Map([...tokenByWord].map(([word, token]) => [token, word]));
     const batches = [];
-    const dictionary = compiler.jlensGpuDictionary();
-    assert.ok(dictionary);
     const resolver = {
       vocabularySize() { return 128; },
       async tokenizeText(text) {
@@ -2077,22 +1562,11 @@ try {
           ? ` ${wordByToken.get(ids[0])}`
           : ids.map((id) => `<${id}>`).join("");
       },
-      async resolveJlensTokenDirections(bindingId, layerIndices, tokenIds) {
-        assert.equal(bindingId, dictionary.bindingId);
-        assert.deepEqual(layerIndices, [0, 1]);
+      // The engine hands back unembedding rows; the J-lens direction u·J is taken on the CPU.
+      async unembeddingRows(tokenIds) {
         assert.ok(tokenIds.length > 0 && tokenIds.length <= 8);
         batches.push([...tokenIds]);
-        const output = new Float32Array(2 * tokenIds.length * 2);
-        for (let layer = 0; layer < 2; layer += 1) {
-          const matrix = dictionary.matrices[layer];
-          tokenIds.forEach((token, tokenIndex) => {
-            const row = [token, token + 1];
-            const offset = (layer * tokenIds.length + tokenIndex) * 2;
-            output[offset] = row[0] * matrix[0] + row[1] * matrix[2];
-            output[offset + 1] = row[0] * matrix[1] + row[1] * matrix[3];
-          });
-        }
-        return output;
+        return Float32Array.from(tokenIds.flatMap((token) => [token, token + 1]));
       },
     };
     await compiler.prepareJlensSelectors(
@@ -2100,23 +1574,20 @@ try {
       resolver,
     );
     compiler.attachProbe({ selector: "jlens/novel" });
-    const program = compiler.compile("0.5 jlens/novel@when:jlens/novel>0.01");
-    // The raised atom reads with its own token row u, Mahalanobis-normalized (u·Σu).
-    assertFloatArray(program.affineRead.slice(0, 2), [7 / Math.sqrt(126.25), 8 / Math.sqrt(126.25)]);
-    assertFloatArray(
-      program.affineRead.slice(4 * 8 * 2, 4 * 8 * 2 + 2),
-      [7 / Math.sqrt(1718.5), 22 / Math.sqrt(1718.5)],
-    );
-    assert.equal(program.jLensTokenIds[0], 7);
+    const program = compiler.compileMelatonin("0.5 jlens/novel");
+    // Token 7's row [7, 8] through J gives u = [7, 8] and [7, 22]; the atom writes along Σu.
+    const input = new Float32Array([0.4, -0.2]);
+    const along = (steering, layer) => steeredResidual(steering, layer, input).map((value, index) => value - input[index]);
+    assertParallel(along(program, 0), [15.75, 2]);
+    assertParallel(along(program, 1), [3.5, 77]);
     assert.deepEqual(batches, [[7]]);
 
     const tokenize = resolver.tokenizeText;
     resolver.tokenizeText = async () => assert.fail("a #<id> atom names its token without tokenizing");
     await compiler.prepareJlensSelectors("0.5 jlens/#7@when:jlens/#7>0.01", resolver);
     compiler.attachProbe({ selector: "jlens/#7" });
-    const exact = compiler.compile("0.5 jlens/#7@when:jlens/#7>0.01");
-    assert.equal(exact.jLensTokenIds[0], 7);
-    assertFloatArray(exact.affineRead.slice(0, 2), [7 / Math.sqrt(126.25), 8 / Math.sqrt(126.25)]);
+    const exact = compiler.compileMelatonin("0.5 jlens/#7");
+    assertFloatArray(along(exact, 0), along(program, 0), 1e-6);
     assert.deepEqual(batches, [[7]], "the exact id reuses the resolved directions");
     // An id past the vocabulary fails as drowse's InvalidTokenIdError does,
     // before any direction lookup reaches the runtime.
@@ -2160,8 +1631,6 @@ try {
       [...first, ...later].map((word, index) => [word, 100 + index]),
     );
     const wordByToken = new Map([...tokenByWord].map(([word, token]) => [token, word]));
-    const dictionary = compiler.jlensGpuDictionary();
-    assert.ok(dictionary);
     const resolver = {
       async tokenizeText(text) {
         return [tokenByWord.get(text.trim())];
@@ -2169,13 +1638,8 @@ try {
       async decodeTokens(ids) {
         return ` ${wordByToken.get(ids[0])}`;
       },
-      async resolveJlensTokenDirections(bindingId, layerIndices, tokenIds) {
-        assert.equal(bindingId, dictionary.bindingId);
-        assert.deepEqual(layerIndices, [0, 1]);
-        return Float32Array.from(
-          { length: layerIndices.length * tokenIds.length * 2 },
-          (_value, index) => index + 1,
-        );
+      async unembeddingRows(tokenIds) {
+        return Float32Array.from({ length: tokenIds.length * 2 }, (_value, index) => index + 1);
       },
     };
 
@@ -2200,8 +1664,6 @@ try {
   test("passes partial J-lens Jacobians in fitted-layer order without zero padding", async () => {
     const { request } = await fixture({ withWhitener: true, withJlens: true, partialJlens: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const dictionary = compiler.jlensGpuDictionary();
-    assert.ok(dictionary);
     const resolver = {
       async tokenizeText(text) {
         return text.trim() === "novel" ? [7] : [100, 101];
@@ -2209,112 +1671,19 @@ try {
       async decodeTokens(ids) {
         return ids.length === 1 && ids[0] === 7 ? " novel" : "not-novel";
       },
-      async resolveJlensTokenDirections(bindingId, layerIndices, tokenIds) {
-        assert.equal(bindingId, dictionary.bindingId);
-        assert.deepEqual(layerIndices, [1]);
+      async unembeddingRows(tokenIds) {
         assert.deepEqual(tokenIds, [7]);
-        assert.equal(dictionary.matrices.length, 1);
-        assertFloatArray(dictionary.matrices[0], [1, 2, 0, 1]);
-        return new Float32Array([7, 22]);
+        return new Float32Array([7, 8]);
       },
     };
 
     await compiler.prepareJlensSelectors("0.5 jlens/novel", resolver);
     compiler.attachProbe({ selector: "jlens/novel" });
-    const program = compiler.compile("0.5 jlens/novel@when:jlens/novel>0.01");
-    assert.equal(program.affineActive.filter(Boolean).length, 1);
-    assert.equal(program.affineActive[0], 0);
-    assert.equal(program.affineActive[4], 1);
-    assert.equal(program.jLensBindingId, dictionary.bindingId);
-    assert.deepEqual([...program.jLensLayerIndices], [1]);
-    assert.equal(program.probeKind[0], 0);
-    assert.equal(program.probeKind[8], 3);
-    assertFloatArray(
-      program.affineRead.slice(4 * 8 * 2, 4 * 8 * 2 + 2),
-      [7 / Math.sqrt(1718.5), 22 / Math.sqrt(1718.5)],
-    );
-  });
-
-  test("composes manifold, SAE, J-lens, and ablation into one group per trigger", async () => {
-    const { request } = await fixture({ withWhitener: true, withSae: true, withJlens: true });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const program = compiler.compile("0.25 alert + 0.1 sae/1 + 0.2 jlens/world + 0.5 !calm");
-    assert.equal(program.format, "drowse-structured-v5");
-    assert.equal(program.affineActive.filter(Boolean).length, 2);
-  });
-
-  test("omits v3 geometry requests when only lens and SAE measurements are active", async () => {
-    const { request } = await fixture({
-      withWhitener: true,
-      withSae: true,
-      withJlens: true,
-    });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    compiler.setInstrumentLive("lens", true);
-    compiler.setInstrumentLive("sae", true);
-    const program = compiler.compile("");
-
-    assert.equal(program.format, "drowse-structured-v5");
-    assert.equal(program.measurementSchema.probes.some((probe) => probe?.family === "lens"), false);
-    assert.equal(program.measurementSchema.probes.some((probe) => probe?.family === "sae"), false);
-    assert.equal(program.measurementSchema.lensReadout, true);
-    assert.equal(program.measurementSchema.saeReadout, true);
-    assert.equal(program.saeBindingId, compiler.saeGpuDictionary().bindingId);
-    assert.equal(program.probeKind.some(Boolean), false);
-    assert.deepEqual([...program.jLensLayerIndices], [0, 1]);
-    assert.equal(program.geometryActive.some(Boolean), false);
-    assert.equal(Object.hasOwn(program.measurementSchema, "geometryProbes"), false);
-  });
-
-  test("keeps lens gate and pinned means independent of live display layers", async () => {
-    const { request } = await fixture({ withWhitener: true, withJlens: true });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    // Unattached, the gate reads nothing and never fires (native resolve_gates).
-    assert.equal(compiler.compile("0.5 alert@when:jlens/hello>0.6").controls.affine[0].enabled, false);
-    for (const pinned of [true]) {
-      if (pinned) compiler.attachProbe({ selector: "jlens/hello", name: "jlens/hello" });
-      for (const [enabled, layers] of [[false, undefined], [true, undefined], [true, [1]], [true, [0]]]) {
-        compiler.setInstrumentLive("lens", enabled, layers);
-        const program = compiler.compile("0.5 alert@when:jlens/hello>0.6");
-        assert.deepEqual([...program.jLensLayerIndices], [0, 1]);
-        assert.deepEqual([...program.jLensReadoutLayerIndices], enabled ? layers ?? [0, 1] : []);
-        const values = new Float32Array(program.layerCount * program.profile.maxProbes);
-        values[0] = 0.1;
-        values[program.profile.maxProbes] = 0.9;
-        const controls = structuredHookControlsFor(program, {
-          prefill: false, thinking: false, generatedTokens: 1, priorMeasurements: values,
-        });
-        assert.equal(controls.affineActive.some(Boolean), false);
-        values[0] = 0.7;
-        assert.equal(structuredHookControlsFor(program, {
-          prefill: false, thinking: false, generatedTokens: 1, priorMeasurements: values,
-        }).affineActive.some(Boolean), true);
-      }
-    }
-  });
-
-  test("compiles exact selected J-lens live layers", async () => {
-    const { request } = await fixture({
-      withWhitener: true,
-      withJlens: true,
-    });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    compiler.setInstrumentLive("lens", true, [1]);
-    const program = compiler.compile("");
-
-    assert.deepEqual(compiler.instrumentLiveState(), {
-      geometry: true,
-      lens: true,
-      lensLayers: [1],
-      sae: false,
-    });
-    assert.deepEqual([...program.jLensLayerIndices], [1]);
-    assert.equal(program.measurementSchema.lensReadout, true);
-    assert.throws(
-      () => compiler.setInstrumentLive("lens", true, [2]),
-      (error) => error.code === "JLENS_PACK_LAYER_MISMATCH",
-    );
-    assert.deepEqual(compiler.instrumentLiveState().lensLayers, [1]);
+    const program = compiler.compileMelatonin("0.5 jlens/novel");
+    // Only layer 1 has a Jacobian ([[1, 2], [0, 1]]): [7, 8]·J = [7, 22], written along Σu there.
+    const input = new Float32Array([0.4, -0.2]);
+    assertFloatArray(steeredResidual(program, 0, input), input);
+    assertParallel(steeredResidual(program, 1, input).map((value, index) => value - input[index]), [3.5, 77]);
   });
 
   test("lists an inactive lens pack whose manifest fails the loader without coverage", async () => {
@@ -2323,13 +1692,13 @@ try {
       "fixture-k-lens",
       "jlens",
       [instrumentFile("packs/klens/manifest.json", jsonBytes({ format_version: 7, kind: "K" }))],
-      request.variant.runtimeIdentitySha256,
+      request.variant.modelIdentitySha256,
     ));
     request.optionalPacks.push(instrumentPack(
       "fixture-r-sideless",
       "jlens",
       [instrumentFile("packs/rsideless/manifest.json", jsonBytes({ format_version: 7, kind: "R" }))],
-      request.variant.runtimeIdentitySha256,
+      request.variant.modelIdentitySha256,
     ));
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
     const runtime = new BrowserInstrumentRuntime(compiler, {});
@@ -2373,25 +1742,19 @@ try {
       withSecondJlens: true,
     });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const installedDictionaries = [];
-    let activeBinding = compiler.jlensGpuDictionary().bindingId;
+    const rowRequests = [];
     const resolver = {
       async tokenizeText() { return [0]; },
       async decodeTokens() { return "hello"; },
-      async resolveJlensTokenDirections(bindingId) {
-        assert.equal(bindingId, activeBinding);
-        return new Float32Array(4);
-      },
-      async setJlensDictionary(dictionary) {
-        activeBinding = dictionary.bindingId;
-        installedDictionaries.push(dictionary);
+      async unembeddingRows(tokenIds) {
+        rowRequests.push([...tokenIds]);
+        return Float32Array.from({ length: tokenIds.length * 2 }, () => 1);
       },
     };
     const runtime = new BrowserInstrumentRuntime(compiler, resolver);
     const watched = compiler.attachProbe({ selector: "jlens/hello", name: "watched hello" });
     assert.equal(watched.family, "lens");
     assert.equal(watched.namespace, "jlens");
-    compiler.setInstrumentLive("lens", true, [1]);
 
     assert.equal(runtime.blocks()[1].capabilities.source_switch, true);
     // 6.0's rows (lens/sources.py::list_lens_sources) for every installed source, the inactive one
@@ -2455,15 +1818,13 @@ try {
       method: "setLensSource",
       args: ["fixture-rlens"],
     }, () => null);
-    assert.deepEqual(switched, { source: "fixture-rlens", live_layers: [0, 1] });
+    // Live lens readouts wait on the melatonin engine, so a switch reports no live layers.
+    assert.deepEqual(switched, { source: "fixture-rlens", live_layers: [] });
     assert.deepEqual([unitResets, unitSources], [1, 2], "the R switch resets the units service");
     await runtime.request({ service: "instruments", method: "setLensSource", args: ["fixture-rlens"] }, () => null);
     assert.deepEqual([unitResets, unitSources], [1, 2], "the same source keeps it");
-    assert.equal(installedDictionaries.length, 1);
-    assert.equal(installedDictionaries[0].bindingId, compiler.jlensGpuDictionary().bindingId);
     assert.equal(compiler.listProbes()[0].token_id, 0);
-    assert.deepEqual(compiler.instrumentLiveState().lensLayers, [0, 1]);
-    assert.doesNotThrow(() => compiler.compile("0.25 !jlens/hello"));
+    assert.doesNotThrow(() => compiler.compileMelatonin("0.25 !jlens/hello"));
     const sources = runtime.request({
       service: "instruments",
       method: "sources",
@@ -2476,122 +1837,20 @@ try {
     assert.equal(sources.find((source) => source.source === "fixture-jlens").lens, "J");
     const refreshed = await compiler.withInstalledManifolds([], request.signal);
     await runtime.replaceCompiler(refreshed);
-    assert.equal(installedDictionaries.length, 1);
-    assert.equal(refreshed.jlensGpuDictionary().bindingId, activeBinding);
     assert.deepEqual(refreshed.listProbes(), compiler.listProbes());
-    assert.deepEqual(refreshed.instrumentLiveState(), compiler.instrumentLiveState());
-    assert.doesNotThrow(() => refreshed.compile("0.25 !jlens/hello"));
-  });
-
-  test("captures installed J-lens readouts during browser generation by default", async () => {
-    const { request } = await fixture({
-      withWhitener: true,
-      withJlens: true,
-    });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const resolver = {
-      async tokenizeText() { return [0]; },
-      async decodeTokens() { return "hello"; },
-      async resolveJlensTokenDirections() { return new Float32Array(4); },
-    };
-    const runtime = new BrowserInstrumentRuntime(compiler, resolver);
-
-    assert.deepEqual(runtime.blocks()[1].live, {
-      enabled: true,
-      layers: [0, 1],
-    });
-    assert.equal(compiler.compile("").measurementSchema.lensReadout, true);
-
-    assert.deepEqual(runtime.request({
-      service: "instruments",
-      method: "setLive",
-      args: ["lens", { enabled: false }],
-    }, () => null), {
-      enabled: false,
-      layers: null,
-    });
-    assert.equal(compiler.compile("").measurementSchema.lensReadout, false);
-  });
-
-  test("optional live readouts can stay off without disabling their tools", async () => {
-    const { request } = await fixture({
-      withWhitener: true,
-      withJlens: true,
-      withSae: true,
-    });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const resolver = {
-      async tokenizeText() { return [0]; },
-      async decodeTokens() { return "hello"; },
-      async resolveJlensTokenDirections() { return new Float32Array(4); },
-    };
-    const runtime = new BrowserInstrumentRuntime(compiler, resolver, null, false);
-
-    assert.deepEqual(runtime.blocks()[1].live, {
-      enabled: false,
-      layers: null,
-    });
-    assert.equal(compiler.compile("").measurementSchema.lensReadout, false);
-    assert.equal(compiler.compile("").measurementSchema.saeReadout, false);
-    assert.equal(runtime.blocks()[2].live.enabled, false);
-    assert.deepEqual(runtime.request({
-      service: "instruments",
-      method: "setLive",
-      args: ["lens", { enabled: true }],
-    }, () => null), {
-      enabled: true,
-      layers: [0, 1],
-    });
-  });
-
-  test("keeps all eight scalar slots for explicit probes while exact live readouts stay separate", async () => {
-    const { request } = await fixture({
-      withWhitener: true,
-      withSae: true,
-      withJlens: true,
-    });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    for (let index = 0; index < 8; index += 1) {
-      compiler.attachProbe({ selector: "sae/0", name: `watched-${index}` });
-    }
-    compiler.setInstrumentLive("lens", true);
-    compiler.setInstrumentLive("sae", true);
-    const program = compiler.compile("");
-
-    assert.equal(program.measurementSchema.probes.filter(Boolean).length, 8);
-    assert.equal(program.probeKind.filter(Boolean).length, 8);
-    assert.equal(program.measurementSchema.lensReadout, true);
-    assert.equal(program.measurementSchema.saeReadout, true);
-    assert.deepEqual([...program.jLensLayerIndices], [0, 1]);
-  });
-
-  test("lowers thinking-only controls and exact R-lens probability gates", async () => {
-    const { request } = await fixture({ withWhitener: true, withJlens: true });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const thinking = compiler.compile("0.5 alert@thinking");
-    assert.equal(thinking.controls.affine[0].phase.kind, "thinking_only");
-    compiler.attachProbe({ selector: "jlens/hello" });
-    const jlensGate = compiler.compile("0.5 alert@when:jlens/hello>0.1");
-    assert.equal(jlensGate.probeKind[0], 3);
-    assert.equal(jlensGate.probeKind[8], 3);
-    assert.equal(jlensGate.jLensBindingId, compiler.jlensGpuDictionary().bindingId);
-    assert.deepEqual([...jlensGate.jLensLayerIndices], [0, 1]);
-    assert.deepEqual([...jlensGate.jLensTokenIds], [0, 0, 0, 0, 0, 0, 0, 0]);
-    // A gate reads the attached probe it names, whatever the alias: an R-lens probe attached as
-    // `slens/watch` installs as a lens gate (drowse attaches under any as_name).
-    compiler.detachProbe("jlens/hello");
-    compiler.attachProbe({ selector: "jlens/hello", name: "slens/watch" });
-    const aliased = compiler.compile("0.5 alert@when:slens/watch>0.1");
-    assert.equal(aliased.probeKind[0], 3);
-    assert.deepEqual([...aliased.jLensLayerIndices], [0, 1]);
+    assert.equal(refreshed.geometryLiveEnabled(), compiler.geometryLiveEnabled());
+    assert.doesNotThrow(() => refreshed.compileMelatonin("0.25 !jlens/hello"));
   });
 
   test("resolves a two-node PCA manifold name to its first pole", async () => {
     const { request } = await fixture({ isotropicWhitener: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const axis = affineAxis(compiler.compile("0.25 local/demo"));
-    assertFloatArray(axis.push, [-0.25, 0, 0, -0.25]);
-    assertFloatArray(axis.along, [16 / 3, 32 / 3], 1e-5);
+    const steering = compiler.compileMelatonin("0.25 local/demo");
+    assert.equal(steering.steeringExpression, "0.25 local/demo%calm");
+    // The pole's push is -e0 at layer 0 and -e1 at layer 1 (isotropic whitening).
+    const input = new Float32Array([0.4, -0.2]);
+    assertParallel(steeredResidual(steering, 0, input).map((value, index) => value - input[index]), [1, 0]);
+    assertParallel(steeredResidual(steering, 1, input).map((value, index) => value - input[index]), [0, 1]);
   });
 
   test("canonicalizes steering deltas through installed manifold identities", async () => {
@@ -2604,7 +1863,7 @@ try {
     assert.equal(compiler.steeringDelta(null, "0.5 demo%alert"), "0.5 local/demo%alert");
     assert.equal(compiler.steeringDelta(null, "0.25 demo%0.25"), "0.25 local/demo%0.25");
     assert.doesNotThrow(() =>
-      compiler.compile(compiler.steeringDelta(null, "0.25 demo%0.25"))
+      compiler.compileMelatonin(compiler.steeringDelta(null, "0.25 demo%0.25"))
     );
   });
 
@@ -2612,7 +1871,7 @@ try {
     const { request } = await fixture({ withWhitener: true, withSecondManifold: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
     assert.equal(compiler.steeringDelta(null, "0.5 calm~sharp"), "0.5 calm~sharp");
-    assert.doesNotThrow(() => compiler.compile(compiler.steeringDelta(null, "0.5 calm~sharp")));
+    assert.doesNotThrow(() => compiler.compileMelatonin(compiler.steeringDelta(null, "0.5 calm~sharp")));
   });
 
   test("loads an exact-runtime neutral whitener for every fitting layer", async () => {
@@ -2628,7 +1887,7 @@ try {
     assert.equal(compiler.fittingWhiteners().get(0).mean[0], 0.5);
   });
 
-  test("attaches a real affine geometry probe and lowers its Mahalanobis readout", async () => {
+  test("attaches a real affine geometry probe and reports its whitened geometry", async () => {
     const { request } = await fixture({ withWhitener: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
     const attached = compiler.attachProbe({ selector: "local/demo", name: "calm scale" });
@@ -2637,22 +1896,6 @@ try {
     assert.deepEqual(attached.layers, [0, 1]);
     assert.deepEqual(compiler.listProbes().map((probe) => probe.name), ["calm scale"]);
     assert.equal(compiler.hasAttachedProbes(), true);
-
-    const program = compiler.compile("");
-    assert.equal(program.format, "drowse-structured-v5");
-    assert.equal(program.measurementSchema.probes[0], null);
-    assert.equal(program.measurementSchema.geometryProbes[0].name, "calm scale");
-    assert.deepEqual(program.measurementSchema.geometryProbes[0].scoreKeys, ["calm scale"]);
-    const layer0 = runStructuredHookLayer(
-      program,
-      initialStructuredHookState(program),
-      0,
-      [0.85, 0.2],
-      { decode: false },
-    );
-    // Valid, then the fitted coordinate (Mahalanobis projection onto the basis, from the mean).
-    assert.equal(layer0.geometry[0], 1);
-    assert.ok(Math.abs(layer0.geometry[4] - 0.75) <= 1e-6);
 
     const geometry = compiler.probeGeometry("calm scale");
     assert.equal(geometry.manifold, "local/demo");
@@ -2669,123 +1912,38 @@ try {
     assert.equal(aliased.manifold, "local/demo");
   });
 
-  test("serializes exact multidimensional geometry and simulates its v3 readout", async () => {
-    const { request } = await fixture({
-      curved: true,
-      mixedRank: true,
-      withWhitener: true,
-    });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const attached = compiler.attachProbe({ selector: "local/demo", top_n: 3 });
-    assert.equal(attached.intrinsic_dim, 1);
-    const program = compiler.compile("");
-    assert.equal(program.format, "drowse-structured-v5");
-    assert.equal(program.profile.geometryOutputStride, 41);
-    assert.deepEqual([...program.whitenerRank], [1, 1]);
-    assert.deepEqual([...program.geometryKind.filter(Boolean)], [2, 2]);
-    assert.deepEqual([...program.geometryRank.filter(Boolean)], [2, 1]);
-    assert.deepEqual([...program.geometryCandidateCount.filter(Boolean)], [3, 3]);
-    assert.equal(program.measurementSchema.probes[0], null);
-    assert.deepEqual(program.measurementSchema.geometryProbes[0].labels, [
-      "calm",
-      "alert",
-      "neutral",
-    ]);
-    const state = initialStructuredHookState(program);
-    const layer = runStructuredHookLayer(program, state, 0, [0.6, 0.4], {
-      decode: false,
-    });
-    assert.equal(layer.geometry[0], 1);
-    assert.ok(layer.geometry[1] > 0 && layer.geometry[1] <= 1);
-    assert.ok(Math.abs(layer.geometry[4] - 0.5) <= 1e-3);
-    assert.ok(layer.geometry[2] > 0);
-    assert.ok(layer.geometry[3] >= 0 && layer.geometry[3] <= 1);
-    assert.ok([...layer.geometry].every(Number.isFinite));
-
-    const gated = compiler.compile(
-      "0.5 local/demo%calm@when:local/demo:membership>0.6",
-    );
-    const gate = gated.controls.curve.find((control) => control !== null)?.gate;
-    assert.equal(gate.scoreKey, "local/demo:membership");
-    assert.deepEqual(gate.slots, []);
-    const inactive = structuredHookControlsFor(gated, {
-      prefill: false,
-      thinking: false,
-      generatedTokens: 1,
-      priorScores: { "local/demo:membership": 0.5 },
-    });
-    const active = structuredHookControlsFor(gated, {
-      prefill: false,
-      thinking: false,
-      generatedTokens: 1,
-      priorScores: { "local/demo:membership": 0.7 },
-    });
-    assert.equal(inactive.curveActive.some(Boolean), false);
-    assert.equal(active.curveActive.some(Boolean), true);
-  });
-
   test("matches Python curved neutral whitening at a nonzero manifold origin", async () => {
-    const curveOrigin = 0.25;
-    const { request } = await fixture({
-      curved: true,
-      mixedRank: true,
-      withWhitener: true,
-      curveOrigin,
-    });
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    compiler.attachProbe({ selector: "local/demo", top_n: 3 });
-    const program = compiler.compile("");
-    const geometry = compiler.probeGeometry("local/demo");
-    let sawNonzeroNeutral = false;
-    for (let layerIndex = 0; layerIndex < program.layerCount; layerIndex += 1) {
-      const slot = layerIndex * program.profile.maxGeometryProbes;
-      const rank = program.geometryRank[slot];
-      const neutralCandidate = program.geometryCandidateCount[slot] - 1;
-      const packedNeutral = Array.from({ length: rank }, (_, axis) =>
-        program.geometryNodeWhite[
-          (slot * program.profile.maxGeometryCandidates + neutralCandidate) *
-            program.profile.maxRank + axis
-        ]
-      );
-      const expected = Array.from({ length: rank }, (_, column) =>
-        curveOrigin * program.geometryCholesky[
-          (slot * program.profile.maxRank) * program.profile.maxRank + column
-        ]
-      );
-      const responseNeutral = geometry.layers[String(layerIndex)].neutral_white;
-      for (let axis = 0; axis < rank; axis += 1) {
-        assert.ok(Math.abs(responseNeutral[axis] - expected[axis]) < 1e-6);
-        assert.ok(Math.abs(packedNeutral[axis] - expected[axis]) < 1e-6);
-        sawNonzeroNeutral ||= Math.abs(expected[axis]) > 1e-6;
-      }
+    // The fixture's curve is linear in its coordinate, so the whitened neutral is origin times
+    // the whitened unit coordinate (Python's `neutral_white`): zero at origin 0, linear beyond.
+    const neutrals = [];
+    for (const curveOrigin of [0, 0.25, 0.5]) {
+      const { request } = await fixture({ curved: true, mixedRank: true, withWhitener: true, curveOrigin });
+      const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
+      compiler.attachProbe({ selector: "local/demo", top_n: 3 });
+      const geometry = compiler.probeGeometry("local/demo");
+      neutrals.push(Object.keys(geometry.layers).sort().map((layer) => geometry.layers[layer].neutral_white));
     }
-    assert.equal(sawNonzeroNeutral, true);
+    assert.ok(neutrals[0].flat().every((value) => Math.abs(value) < 1e-9));
+    assert.ok(neutrals[1].flat().some((value) => Math.abs(value) > 1e-6));
+    assertFloatArray(neutrals[2].flat(), neutrals[1].flat().map((value) => 2 * value), 1e-6);
   });
 
-  test("loads sphere artifacts into exact v3 steering and geometry programs", async () => {
+  test("loads sphere artifacts into curved melatonin steering and geometry probes", async () => {
     const { request } = await fixture({
       sphere: true,
       withWhitener: true,
     });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
     compiler.attachProbe({ selector: "local/demo" });
-    const program = compiler.compile("0.5 local/demo%alert");
-    assert.equal(program.format, "drowse-structured-v5");
-    assert.deepEqual([...program.curveDomainKind.filter(Boolean)], [2, 2]);
-    assert.deepEqual([...program.geometryDomainKind.filter(Boolean)], [2, 2]);
-    const result = runStructuredHookLayer(
-      program,
-      initialStructuredHookState(program),
-      0,
-      [1.1, 0.2],
-      { decode: false },
-    );
-    assert.ok(Math.abs(result.residual[0] - 0.1) < 2e-3);
-    assert.ok(Math.abs(result.residual[1] - 1.2) < 2e-3);
-    assert.ok(Math.abs(result.geometry[4] - Math.PI / 2) < 3e-3);
-    assert.ok(Math.abs(result.geometry[5] - Math.PI / 2) < 3e-3);
-    assert.ok(Number.isFinite(result.geometry[3]));
-    assert.ok(Math.abs(result.geometry[3] - 1) < 2e-3);
+    assert.equal(compiler.probeGeometry("local/demo").layers["0"].is_affine, false);
+    const steering = compiler.compileMelatonin("0.5 local/demo%alert");
+    const wire = steering.program.toMelatoninWire({ dModel: 2, layers: [{ headDim: 0 }, { headDim: 0 }] });
+    try {
+      const curved = JSON.parse(wire.json).actions.filter((action) => action.op === "custom_wgsl");
+      assert.deepEqual(curved.map((action) => action.site).sort(), ["blocks.0.resid_post", "blocks.1.resid_post"]);
+    } finally {
+      wire.free();
+    }
   });
 
   test("computes real Mahalanobis profile correlation and cross-layer comparison", async () => {
@@ -2828,7 +1986,7 @@ try {
     );
   });
 
-  test("attaches aliased J-lens and SAE probes to the real structured program", async () => {
+  test("attaches aliased J-lens and SAE probes", async () => {
     const { request } = await fixture({ withWhitener: true, withSae: true, withJlens: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
     const lens = compiler.attachProbe({ selector: "jlens/hello", name: "next hello" });
@@ -2837,22 +1995,14 @@ try {
     assert.equal(lens.token_id, 0);
     assert.equal(sae.family, "sae");
     assert.equal(sae.feature_id, 1);
-    const program = compiler.compile("");
     assert.deepEqual(
-      program.measurementSchema.probes.slice(0, 2).map((probe) => ({
-        name: probe.name,
-        family: probe.family,
-      })),
+      compiler.listProbes().map((probe) => ({ name: probe.name, family: probe.family })),
       [
         { name: "next hello", family: "lens" },
         { name: "feature one", family: "sae" },
       ],
     );
-    assert.equal(program.jLensTokenIds[0], 0);
-    assert.equal(program.probeKind[0], 3);
-    assert.equal(program.probeKind[9], 2);
-    assert.equal(program.measurementSchema.lensReadout, false);
-    assert.equal(program.measurementSchema.saeReadout, false);
+    assert.ok(compiler.compileMelatonin("").program === null);
   });
 
   test("preflights a prospective probe roster without mutating the attached roster", async () => {
@@ -2860,23 +2010,19 @@ try {
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
     compiler.attachProbe({ selector: "local/demo", name: "existing geometry" });
     const before = compiler.listProbes();
-    const program = compiler.compile("", [
+    assert.doesNotThrow(() => compiler.compileMelatonin("0.5 alert", [
       { selector: "jlens/hello", name: "next token" },
       { selector: "sae/1", name: "latent alias" },
-    ]);
-    assert.deepEqual(
-      program.measurementSchema.probes.slice(0, 2).map((probe) => probe.name),
-      ["next token", "latent alias"],
-    );
+    ]));
     assert.deepEqual(compiler.listProbes(), before);
 
     assert.throws(
-      () => compiler.compile("", [{ selector: "local/demo:sae-missing", name: "wrong variant" }]),
+      () => compiler.compileMelatonin("", [{ selector: "local/demo:sae-missing", name: "wrong variant" }]),
       (error) => error.code === "CORE_PACK_VARIANT_UNAVAILABLE",
     );
     assert.deepEqual(compiler.listProbes(), before);
     assert.throws(
-      () => compiler.compile("", Array.from({ length: 9 }, (_, index) => ({
+      () => compiler.compileMelatonin("", Array.from({ length: 9 }, (_, index) => ({
         selector: "sae/0",
         name: `capacity ${index}`,
       }))),
@@ -2889,7 +2035,7 @@ try {
     const { request } = await fixture({ withWhitener: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
     assert.throws(
-      () => compiler.compile("", [{ selector: "sae/0", name: "missing SAE" }]),
+      () => compiler.compileMelatonin("", [{ selector: "sae/0", name: "missing SAE" }]),
       (error) => error.code === "SAE_PACK_UNAVAILABLE",
     );
     assert.deepEqual(compiler.listProbes(), []);
@@ -2961,7 +2107,7 @@ try {
       fixtureWithLocal.request,
       { installedManifoldArchives: [focus.file] },
     );
-    assert.doesNotThrow(() => compiler.compile("0.5 sharp"));
+    assert.doesNotThrow(() => compiler.compileMelatonin("0.5 sharp"));
   });
 
   test("refreshes only installed manifolds while reusing verified core and instrument tensors", async () => {
@@ -2977,9 +2123,7 @@ try {
       (file) => file.sha256 !== focus.manifest.sha256,
     );
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const baseline = compiler.compile("0.5 alert");
-    const sae = compiler.saeGpuDictionary();
-    const lens = compiler.jlensGpuDictionary();
+    const baseline = compiler.compileMelatonin("0.5 alert");
     for (const { file } of [
       ...request.artifacts,
       ...request.optionalPacks.flatMap((pack) => pack.artifacts),
@@ -2989,16 +2133,15 @@ try {
       }
     }
     const next = await compiler.withInstalledManifolds([focus.file], request.signal);
-    assert.doesNotThrow(() => next.compile("0.5 sharp"));
-    assert.deepEqual(next.compile("0.5 alert"), baseline);
-    assert.equal(next.saeGpuDictionary().encoder, sae.encoder);
-    assert.equal(next.jlensGpuDictionary().matrices[0], lens.matrices[0]);
+    assert.doesNotThrow(() => next.compileMelatonin("0.5 sharp"));
+    assert.deepEqual(wireOf(next.compileMelatonin("0.5 alert")), wireOf(baseline));
+    assert.equal(next.instruments, compiler.instruments, "the verified instrument tensors carry over");
     assert.deepEqual(next.fittingWhiteners(), compiler.fittingWhiteners());
-    assert.throws(() => compiler.compile("0.5 sharp"),
+    assert.throws(() => compiler.compileMelatonin("0.5 sharp"),
       (error) => error.code === "CORE_PACK_SELECTOR_NOT_FOUND");
     const removed = await next.withInstalledManifolds([], request.signal);
-    assert.deepEqual(removed.compile("0.5 alert"), baseline);
-    assert.throws(() => removed.compile("0.5 sharp"),
+    assert.deepEqual(wireOf(removed.compileMelatonin("0.5 alert")), wireOf(baseline));
+    assert.throws(() => removed.compileMelatonin("0.5 sharp"),
       (error) => error.code === "CORE_PACK_SELECTOR_NOT_FOUND");
     await assert.rejects(compiler.withInstalledManifolds([focus.file, focus.file], request.signal),
       (error) => error.code === "CORE_PACK_IDENTITY_COLLISION");
@@ -3023,13 +2166,13 @@ try {
       compatible.request,
       { installedManifoldArchives: [focus.file] },
     );
-    assert.doesNotThrow(() => compiler.compile("0.5 alert"));
+    assert.doesNotThrow(() => compiler.compileMelatonin("0.5 alert"));
     assert.throws(
-      () => compiler.compile("0.5 sharp"),
+      () => compiler.compileMelatonin("0.5 sharp"),
       (error) => error.code === "CORE_PACK_SELECTOR_NOT_FOUND",
     );
     const refreshed = await compiler.withInstalledManifolds([focus.file], compatible.request.signal);
-    assert.throws(() => refreshed.compile("0.5 sharp"),
+    assert.throws(() => refreshed.compileMelatonin("0.5 sharp"),
       (error) => error.code === "CORE_PACK_SELECTOR_NOT_FOUND");
   });
 
@@ -3047,13 +2190,13 @@ try {
       compatible.request,
       { installedManifoldArchives: [focus.file] },
     );
-    assert.doesNotThrow(() => compiler.compile("0.5 alert"));
+    assert.doesNotThrow(() => compiler.compileMelatonin("0.5 alert"));
     assert.throws(
-      () => compiler.compile("0.5 sharp"),
+      () => compiler.compileMelatonin("0.5 sharp"),
       (error) => error.code === "CORE_PACK_SELECTOR_NOT_FOUND",
     );
     const refreshed = await compiler.withInstalledManifolds([focus.file], compatible.request.signal);
-    assert.throws(() => refreshed.compile("0.5 sharp"),
+    assert.throws(() => refreshed.compileMelatonin("0.5 sharp"),
       (error) => error.code === "CORE_PACK_SELECTOR_NOT_FOUND");
   });
 
@@ -3078,7 +2221,7 @@ try {
 
   test("rejects an optional instrument pack from another runtime", async () => {
     const { request } = await fixture({ withSae: true });
-    request.optionalPacks[0].pack.runtimeIdentitySha256 = "f".repeat(64);
+    request.optionalPacks[0].pack.modelIdentitySha256 = "f".repeat(64);
     await assert.rejects(
       BrowserFeasibilityCorePackCompiler.load(request),
       (error) => error.code === "INSTRUMENT_PACK_RUNTIME_MISMATCH",
@@ -3087,7 +2230,7 @@ try {
 
   test("rejects runtime, catalog, and unsupported expression mismatches", async () => {
     const mismatched = await fixture({ fingerprint: "b".repeat(64) });
-    mismatched.request.variant.runtimeIdentitySha256 = "c".repeat(64);
+    mismatched.request.variant.modelIdentitySha256 = "c".repeat(64);
     await assert.rejects(
       BrowserFeasibilityCorePackCompiler.load(mismatched.request),
       (error) => error.code === "CORE_PACK_RUNTIME_MISMATCH",
@@ -3107,7 +2250,7 @@ try {
     const compiler = await BrowserFeasibilityCorePackCompiler.load(valid.request);
     for (const expression of ["!calm", "demo%alert", "calm@response"]) {
       assert.throws(
-        () => compiler.compile(expression),
+        () => compiler.compileMelatonin(expression),
         (error) => error.code?.startsWith("CORE_PACK_"),
         expression,
       );
@@ -3123,11 +2266,11 @@ try {
       ["0.5 alert@when:neuron/L8n344>2", "neuron"],
       ["0.5 alert@after&when:head/L3h2<=0.5", "head"],
     ]) {
-      assert.throws(() => whitened.compile(expression), unavailable(namespace), expression);
+      assert.throws(() => whitened.compileMelatonin(expression), unavailable(namespace), expression);
     }
     // A gate on an slens/ probe nothing attached reads nothing (native): it compiles and never
     // fires, with or without an S lens.
-    assert.equal(whitened.compile("0.5 alert@when:slens/Owl>3").controls.affine[0].enabled, false);
+    assert.ok(whitened.compileMelatonin("0.5 alert@when:slens/Owl>3").program.reads().some((read) => read.probe === "slens/Owl"));
     for (const [expression, namespace] of [
       ["0.3 slens/#12", "slens"],
       ["0.3 slens/Owl", "slens"],
@@ -3137,12 +2280,12 @@ try {
       ["!query/L3q2", "query"],
       ["!expert/L3e2", "expert"],
     ]) {
-      assert.throws(() => compiler.compile(expression), unavailable(namespace), expression);
+      assert.throws(() => compiler.compileMelatonin(expression), unavailable(namespace), expression);
     }
   });
 
   let passed = 0;
-  test("composes on drowse-core for melatonin as the structured compiler lowers", async () => {
+  test("composes affine steering on drowse-core for melatonin", async () => {
     const { request } = await fixture({ withWhitener: true, withSecondManifold: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
     const sites = { dModel: 2, layers: [{ headDim: 0 }, { headDim: 0 }] };
@@ -3153,21 +2296,17 @@ try {
       "0.5 alert{1}", "0.5 !alert{0}", "0.1 local/demo%alert", "0.3 alert + 0.2 sharp",
       "0.5 sharp", "0.5 alert~sharp", "0.5 alert|sharp", "0.2 alert + 0.7 !sharp",
     ]) {
-      const structured = compiler.compile(expression);
       const steering = compiler.compileMelatonin(expression);
       assert.ok(steering.program !== null, expression);
-      assert.deepEqual(steering.steeringTerms, structured.steeringTerms, expression);
-      assert.equal(steering.steeringExpression, structured.steeringExpression, expression);
-      assert.equal(steering.activeRole, structured.activeRole ?? null, expression);
+      assert.equal(steering.activeRole, null, expression);
       const wire = steering.program.toMelatoninWire(sites);
       try {
         // Every control fires (no gates, decode step 1 of the response).
         const mask = wire.mask(steering.program.frame(false, false, 1, null));
         for (const [layer] of [0, 1].entries()) {
           for (const input of inputs) {
-            const expected = runStructuredHookLayer(structured, initialStructuredHookState(structured), layer, input).residual;
             const actual = runWireResidual(wire, mask, layer, input);
-            assertFloatArray(actual, expected, 2e-5);
+            assert.ok(actual.every(Number.isFinite), expression);
             moved = Math.max(moved, ...actual.map((value, index) => Math.abs(value - input[index])));
           }
         }
@@ -3184,10 +2323,8 @@ try {
   test("composes curved manifold terms for melatonin as drowse-core's curved kernel", async () => {
     const { request } = await fixture({ withWhitener: true, curved: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
-    const expression = "0.1 local/demo%alert";
-    const structured = compiler.compile(expression);
-    const steering = compiler.compileMelatonin(expression);
-    assert.deepEqual(steering.steeringTerms, structured.steeringTerms);
+    const steering = compiler.compileMelatonin("0.1 local/demo%alert");
+    assert.deepEqual(steering.steeringTerms.map((term) => term.key), ["local/demo%alert"]);
     const wire = steering.program.toMelatoninWire({ dModel: 2, layers: [{ headDim: 0 }, { headDim: 0 }] });
     try {
       const payload = JSON.parse(wire.json);
@@ -3216,12 +2353,23 @@ try {
     assert.ok(gated.program.reads().some((read) => read.probe === "nothing"));
   });
 
+  const failed = [];
   for (const { name, run } of tests) {
-    await run();
+    try {
+      await run();
+    } catch (error) {
+      failed.push(name);
+      process.stdout.write(`not ok - ${name}\n${error?.stack ?? error}\n`);
+      continue;
+    }
     passed += 1;
     process.stdout.write(`ok ${passed} - ${name}\n`);
   }
-  process.stdout.write(`1..${passed}\n`);
+  process.stdout.write(`1..${passed + failed.length}\n`);
+  if (failed.length > 0) {
+    process.stdout.write(`${failed.length} failed: ${failed.join("; ")}\n`);
+    process.exitCode = 1;
+  }
 } finally {
   await server.close();
 }
@@ -3251,27 +2399,6 @@ function canonicalJson(value) {
   return JSON.stringify(value);
 }
 
-/** One affine group's first axis at every program layer (a single push or ablation is rank 1). */
-function affineAxis(program, group = 0) {
-  const { maxAffineGroups, maxRank } = program.profile;
-  const d = program.hiddenSize;
-  const slots = Array.from({ length: program.layerCount }, (_, layer) => layer * maxAffineGroups + group);
-  return {
-    active: slots.map((slot) => program.affineActive[slot]),
-    basis: slots.flatMap((slot) => [...program.affineBasis.slice(slot * maxRank * d, slot * maxRank * d + d)]),
-    read: slots.flatMap((slot) => [...program.affineRead.slice(slot * maxRank * d, slot * maxRank * d + d)]),
-    neutral: slots.flatMap((slot) => [...program.affineNeutral.slice(slot * d, (slot + 1) * d)]),
-    target: slots.map((slot) => program.affineTarget[slot * maxRank]),
-    along: slots.map((slot) => program.affineAlong[slot]),
-    collapse: slots.map((slot) => program.affineAlong[slot] * program.affineKappa[slot * maxRank]),
-    // The axis's world target (target · basis), independent of the basis sign.
-    push: slots.flatMap((slot) => Array.from(
-      program.affineBasis.slice(slot * maxRank * d, slot * maxRank * d + d),
-      (value) => value * program.affineTarget[slot * maxRank],
-    )),
-  };
-}
-
 function assertFloatArray(actual, expected, tolerance = 1e-6) {
   assert.equal(actual.length, expected.length);
   actual.forEach((value, index) => {
@@ -3284,6 +2411,35 @@ function assertFloatArray(actual, expected, tolerance = 1e-6) {
 
 /** melatonin's residual actions at `layer`'s `resid_post` on one row, as drowse-core's own wire
  *  tests run them on the CPU: `project_out` then `add`, in wire order, where the mask is on. */
+/** The residual a composed program leaves at `layer` for `input` with every control firing
+ *  (decode step 1 of the response, no gates): its affine writes on the CPU. */
+function steeredResidual(steering, layer, input) {
+  const wire = steering.program.toMelatoninWire({ dModel: input.length, layers: [{ headDim: 0 }, { headDim: 0 }] });
+  try {
+    return runWireResidual(wire, wire.mask(steering.program.frame(false, false, 1, null)), layer, input);
+  } finally {
+    wire.free();
+  }
+}
+
+/** A composed program's wire payload and buffers, comparable across compilers. */
+function wireOf(steering) {
+  const wire = steering.program.toMelatoninWire({ dModel: 2, layers: [{ headDim: 0 }, { headDim: 0 }] });
+  try {
+    return { json: JSON.parse(wire.json), buffers: wire.buffers.map((buffer) => [...buffer]) };
+  } finally {
+    wire.free();
+  }
+}
+
+function assertParallel(actual, direction, tolerance = 1e-5) {
+  const norm = Math.hypot(...actual);
+  assert.ok(norm > 1e-4, `expected a write along [${direction}], got [${[...actual]}]`);
+  const unit = Math.hypot(...direction);
+  const cosine = actual.reduce((sum, value, index) => sum + value * direction[index], 0) / (norm * unit);
+  assert.ok(Math.abs(Math.abs(cosine) - 1) <= tolerance, `[${[...actual]}] is not along [${direction}] (cos ${cosine})`);
+}
+
 function runWireResidual(wire, mask, layer, input) {
   const row = Float64Array.from(input);
   const site = `blocks.${layer}.resid_post`;

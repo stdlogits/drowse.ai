@@ -53,7 +53,7 @@ try {
   assert.deepEqual(lensReadoutLayers([...Array(36).keys()], 2560), [0, 5, 10, 15, 19, 24, 29, 34]);
   assert.throws(() => lensReadoutLayers([0], 64), /block before the last/u);
 
-  const identity = { runtimeIdentity: { layerMap: [0, 1, 2, 3, 4], hiddenSize: 4 } };
+  const identity = { runtimeIdentity: { model: { layerMap: [0, 1, 2, 3, 4], hiddenSize: 4 } } };
   const jlens = { kind: "jlens" };
   assert.deepEqual(packLayerShard(jlens, "packs/jlens/mid.layer-3.safetensors"), { kind: "lens", site: "mid", layer: 3 });
   assert.equal(packLayerShard(jlens, "packs/jlens/layers.safetensors"), null);
@@ -90,15 +90,16 @@ try {
   };
   const variant = {
     id: "fixture-q0f32",
-    runtimeIdentitySha256: "e".repeat(64),
-    runtimeIdentity: { layerMap, hiddenSize: d, sourceRevision: "f".repeat(40), runtimeAbi: "drowse-web-runtime-v3" },
+    modelIdentitySha256: "e".repeat(64),
+    runtimeIdentitySha256: "b".repeat(64),
+    runtimeIdentity: { model: { layerMap, hiddenSize: d, sourceRevision: "f".repeat(40) }, engine: { engine: "melatonin" } },
   };
   const manifest = {
     format_version: 7, kind: "R", sites: { out: site("out", [0, 1, 2, 3]), mid: site("mid", layerMap) },
     estimator_policy: {}, n_prompts: 64, d_model: d, dtype: "float32", corpus_spec: "fixture",
     corpus_sha256: "0".repeat(64), seq_len: 128, dim_batch: 256, corpus_hash_kind: "token_ids_v1",
     raw_corpus_sha256: null, raw_prompt_count: null, usable_prompt_count: 64, model_layer_count: 5,
-    model_fingerprint: variant.runtimeIdentitySha256, model_source_fingerprint: variant.runtimeIdentity.sourceRevision,
+    model_fingerprint: variant.modelIdentitySha256, model_source_fingerprint: variant.runtimeIdentity.model.sourceRevision,
     checkpoint: false, consumed_prefix_sha256: null,
   };
   files.set("packs/jlens/manifest.json", new TextEncoder().encode(JSON.stringify(manifest)));
@@ -114,7 +115,7 @@ try {
   }));
   const pack = {
     id: "fixture-jlens", kind: "jlens", displayName: "fixture R lens",
-    runtimeIdentitySha256: variant.runtimeIdentitySha256, files: catalogFiles,
+    modelIdentitySha256: variant.modelIdentitySha256, files: catalogFiles,
   };
   const installs = packInstallFiles(pack, variant).map((file) => file.path).sort();
   assert.deepEqual(installs, [
@@ -235,7 +236,7 @@ try {
     contextProfiles: [2048, 4096].map((contextTokens) => ({ contextTokens, bindingSha256: "9".repeat(64) })),
   };
   const statisticsRecord = {
-    format: "drowse-neutral-statistics-v1", runtime_identity_sha256: variant.runtimeIdentitySha256,
+    format: "drowse-neutral-statistics-v1", runtime_identity_sha256: variant.modelIdentitySha256,
     model_layer_count: L, n_documents: 96, neutral: { sha256: "c".repeat(64), rows_sha256: "d".repeat(64) }, shapes,
     tensor_file: "neutral-statistics.safetensors", tensor_sha256: sha(statisticsBytes),
     whitener: {
@@ -259,6 +260,18 @@ try {
   assert.deepEqual(statistics.tensors.get("neuron_scale").shape, [L, 2, 6]);
   assert.equal(statistics.tensors.get("neuron_scale").data.length, L * 12);
   assert.equal(await readNeutralStatistics([], { variant: coreVariant, signal }), null, "a pack without units has none");
+  // A pack published against the model's pre-melatonin runtime identity reads through the lock's
+  // legacy alias, and only through it.
+  const legacy = "a".repeat(64);
+  const legacyPack = corePack({ ...statisticsRecord, runtime_identity_sha256: legacy });
+  assert.equal(
+    (await readNeutralStatistics(legacyPack, { variant: coreVariant, legacyRuntimeIdentitySha256: legacy, signal })).nDocuments,
+    96,
+  );
+  await assert.rejects(
+    readNeutralStatistics(legacyPack, { variant: coreVariant, legacyRuntimeIdentitySha256: null, signal }),
+    { code: "CORE_NEUTRAL_STATISTICS_INVALID" },
+  );
   for (const [label, pack] of [
     ["another runtime", corePack({ ...statisticsRecord, runtime_identity_sha256: "0".repeat(64) })],
     ["a whitener from other rows", corePack({

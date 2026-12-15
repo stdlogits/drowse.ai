@@ -20,7 +20,6 @@ try {
   );
   const {
     compilerBackedFittingDependencies,
-    prepareBrowserInstrumentDictionaries,
     withInstalledManifoldArchives,
   } = await server.ssrLoadModule(
     "/src/hosted/runtime/browserModelBackend.ts",
@@ -63,74 +62,6 @@ try {
   await compilerDependencies.validateFittedPack(loadRequest(), fittedArchive);
   assert.deepEqual(validatedArchives, [fittedArchive]);
   assert.equal(compilerLookups, 3);
-  const dictionaryCalls = [];
-  const dictionaryProgress = [];
-  const dictionaryRequest = {
-    ...loadRequest(),
-    onProgress(event) { dictionaryProgress.push(event); },
-  };
-  const saeDictionary = { bindingId: "fixture-sae" };
-  const jlensDictionary = { bindingId: "fixture-jlens" };
-  await prepareBrowserInstrumentDictionaries(dictionaryRequest, {
-    saeGpuDictionary() { return saeDictionary; },
-    jlensGpuDictionary() { return jlensDictionary; },
-  }, {
-    async setSaeDictionary(dictionary) {
-      assert.equal(dictionary, saeDictionary);
-      dictionaryCalls.push("stage-sae");
-    },
-    async setJlensDictionary(dictionary) {
-      assert.equal(dictionary, jlensDictionary);
-      dictionaryCalls.push("stage-jlens");
-    },
-    async warmSaeDictionary() { dictionaryCalls.push("upload-sae"); },
-    async warmJlensDictionary() { dictionaryCalls.push("upload-jlens"); },
-  });
-  assert.deepEqual(dictionaryCalls, [
-    "stage-sae",
-    "stage-jlens",
-    "upload-sae",
-    "upload-jlens",
-  ]);
-  assert.deepEqual(dictionaryProgress.map((event) => event.data.phase), [
-    "instrument_dictionaries_staging",
-    "instrument_dictionaries_staged",
-    "sae_dictionary_uploading",
-    "sae_dictionary_ready",
-    "jlens_dictionary_uploading",
-    "jlens_dictionary_ready",
-  ]);
-  const mobileDictionaryCalls = [];
-  await prepareBrowserInstrumentDictionaries({
-    ...loadRequest(), runtimeClass: "apple-mobile-webkit",
-  }, {
-    saeGpuDictionary() { return saeDictionary; },
-    jlensGpuDictionary() { return jlensDictionary; },
-  }, {
-    async setSaeDictionary(dictionary) {
-      assert.equal(dictionary, saeDictionary);
-      mobileDictionaryCalls.push("stage-sae");
-    },
-    async setJlensDictionary(dictionary) {
-      assert.equal(dictionary, jlensDictionary);
-      mobileDictionaryCalls.push("stage-jlens");
-    },
-    async warmSaeDictionary() { assert.fail("Do not warm unused SAE data on iOS"); },
-    async warmJlensDictionary() { assert.fail("Do not warm unused J-lens data on iOS"); },
-  });
-  assert.deepEqual(mobileDictionaryCalls, ["stage-sae", "stage-jlens"]);
-  const mobileAbort = new AbortController();
-  await assert.rejects(prepareBrowserInstrumentDictionaries({
-    ...loadRequest(), runtimeClass: "apple-mobile-webkit", signal: mobileAbort.signal,
-  }, {
-    saeGpuDictionary() { return saeDictionary; },
-    jlensGpuDictionary() { return jlensDictionary; },
-  }, {
-    async setSaeDictionary() { mobileAbort.abort(); },
-    async setJlensDictionary() { assert.fail("Stop staging after cancellation"); },
-    async warmSaeDictionary() { assert.fail("Cancelled"); },
-    async warmJlensDictionary() { assert.fail("Cancelled"); },
-  }), { name: "AbortError" });
   const {
     defaultTuning,
     maxDimensionValidationMessage,
@@ -504,20 +435,22 @@ function loadRequest() {
   return {
     model: { id: "fixture-model" },
     variant: {
-      structuredHookProfile: "standard-v5",
-      runtimeIdentitySha256: "a".repeat(64),
+      runtimeIdentitySha256: "9".repeat(64),
+      modelIdentitySha256: "a".repeat(64),
       runtimeIdentity: {
-        sourceModel: "fixture/source",
-        sourceRevision: "c".repeat(40),
-        convertedManifestSha256: "d".repeat(64),
-        quantization: "fixture-fp32",
-        tokenizerSha256: "e".repeat(64),
-        chatTemplateSha256: "f".repeat(64),
-        modelLibrarySha256: "1".repeat(64),
-        runtimeAbi: "fixture-runtime-v1",
-        hookAbi: "post-block-residual-v4",
-        hiddenSize: 2,
-        layerMap: [0],
+        model: {
+          sourceModel: "fixture/source",
+          sourceRevision: "c".repeat(40),
+          weightFormat: "safetensors-f16",
+          weightsSha256: "d".repeat(64),
+          tokenizerSha256: "e".repeat(64),
+          tokenizerConfigSha256: "f".repeat(64),
+          chatTemplateSha256: null,
+          wireFormat: "melatonin-hook-program-v1",
+          hiddenSize: 2,
+          layerMap: [0],
+        },
+        engine: { engine: "melatonin" },
       },
       contextProfiles: [{ contextTokens: 2048, bindingSha256: "b".repeat(64) }],
     },
