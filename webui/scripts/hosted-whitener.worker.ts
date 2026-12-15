@@ -16,51 +16,31 @@ import {
 import { BrowserFittingWorkerClient } from "../src/hosted/fitting/fittingWorkerClient";
 import { loadDrowseCore } from "../src/hosted/runtime/drowseCore";
 import type { SerializedMahalanobisWhitener } from "../src/hosted/fitting/workerContracts";
+import type { GeometryResult } from "../src/hosted/fitting/workerContracts";
+import { contextBindingSha256 } from "../src/lib/runtime/catalog";
+import type { MelatoninRuntime } from "../src/hosted/runtime/melatonin/melatoninRuntime";
+import type { CaptureRow } from "../src/hosted/runtime/generationPlan";
 import {
-  contextBindingSha256,
-  runtimeIdentitySha256,
-} from "../src/lib/runtime/catalog";
-import type { BlockSpec } from "../src/hosted/runtime/structuredHookProfile";
-import type { ModelVariant, RuntimeIdentity } from "@stdlogits/drowse/webui/lib/runtime/contracts";
-import {
-  DrowseWebLlmRuntime,
-  type DrowseCaptureRow,
-  type DrowseWebLlmModule,
-} from "../src/hosted/runtime/webLlmEngine";
-import {
-  prepareWebLlmActivationCaptureRows,
-  WebLlmActivationCaptureSource,
-} from "../src/hosted/runtime/webLlmActivationCapture";
+  prepareActivationCaptureRows,
+  ActivationCaptureSource,
+} from "../src/hosted/runtime/activationCapture";
+import { loadBuilderRuntime, type BuilderModel } from "./melatonin-builder-runtime";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 
-interface ArtifactEntry {
-  path: string;
-  role: string;
-  bytes: number;
-  sha256: string;
-}
-
 interface BuildRequest {
   type: "run";
-  modelId: string;
-  modelType: "chat" | "base";
-  artifacts: ArtifactEntry[];
+  model: BuilderModel;
+  /** The source repository the archives name as their model (`ModelIdentity.sourceModel`). */
+  sourceModel: string;
+  /** What every output binds: the lock model's identity digest (`modelIdentitySha256`). */
+  modelIdentitySha256: string;
   baselinePrompts: string[];
   contexts: number[];
   /** The neutral statements, captured when there are no native neutral rows. */
-  rows: DrowseCaptureRow[];
+  rows: CaptureRow[];
   /** The builder serves `build_hosted_packs.py`'s neutral rows at `/neutral-rows`. */
   nativeNeutralRows: boolean;
-  runtimeIdentity: RuntimeIdentity;
-  quantization: "q4f16_1" | "q4f32_1" | "q0f32";
-  requiredFeatures: GPUFeatureName[];
-  structuredHookProfile: ModelVariant["structuredHookProfile"];
-  /** The runtime lock's block spec (standard-v5) and unit refusal (standard-v5-residual). */
-  blockSpec: BlockSpec | null;
-  unitRefusal: string | null;
-  prefillChunkSize: number;
-  thinkingProfile: ModelVariant["thinkingProfile"];
   artifactProducer: {
     drowseVersion: string;
     producerVersion: string;
@@ -87,157 +67,89 @@ self.onmessage = async (event: MessageEvent<BuildRequest>) => {
   // Only the page that started this worker posts to it.
   if (event.origin && event.origin !== self.location.origin) return;
   if (event.data?.type !== "run") return;
-  let runtime: DrowseWebLlmRuntime | null = null;
+  let runtime: MelatoninRuntime | null = null;
   try {
-    const webLlmUrl = "/webllm.js";
-    const webllm = await import(/* @vite-ignore */ webLlmUrl) as unknown as DrowseWebLlmModule;
+    const request = event.data;
     const fitting = await loadDrowseCore();
-    runtime = new DrowseWebLlmRuntime(webllm);
-    const root = await navigator.storage.getDirectory();
-    const directory = await root.getDirectoryHandle("drowse-whitener-build", { create: true });
-    const artifacts = [];
-    const revision = "a".repeat(40);
-    let stagedBytes = 0;
-    for (const entry of event.data.artifacts) {
-      try {
-        const response = await fetch(
-          `/model?path=${encodeURIComponent(entry.path)}`,
-          { cache: "no-store" },
-        );
-        if (!response.ok) throw new Error(`artifact fetch failed for ${entry.path}`);
-        const handle = await directory.getFileHandle(entry.path, { create: true });
-        const writable = await handle.createWritable();
-        await writable.write(await response.blob());
-        await writable.close();
-        stagedBytes += entry.bytes;
-        artifacts.push({
-          manifest: {
-            ...entry,
-            revision,
-            url: `https://huggingface.co/drowse/local/resolve/${revision}/${entry.path}`,
-          },
-          file: await handle.getFile(),
-        });
-      } catch (error) {
-        const estimate = await navigator.storage.estimate();
-        throw new Error(
-          `Could not stage ${entry.path} after ${stagedBytes} bytes ` +
-          `(usage ${estimate.usage ?? "unknown"}, quota ${estimate.quota ?? "unknown"}): ` +
-          `${error instanceof Error ? error.message : String(error)}`,
-          { cause: error },
-        );
-      }
-    }
-    const identitySha256 = runtimeIdentitySha256(event.data.runtimeIdentity);
-    const contexts = event.data.contexts.map((contextTokens) => ({
+    const identitySha256 = request.modelIdentitySha256;
+    const contexts = request.contexts.map((contextTokens) => ({
       contextTokens,
       bindingSha256: contextBindingSha256(identitySha256, contextTokens),
     }));
-    const columns = event.data.runtimeIdentity.hiddenSize;
-    const layerMap = event.data.runtimeIdentity.layerMap;
-    let nativeWhitener: FittedNeutralWhitener | null = null;
-    if (event.data.nativeNeutralRows) {
+    const columns = request.model.hiddenSize;
+    const layerMap = request.model.layerMap;
+    // Residuals do not depend on the session's length, so one load in the largest context
+    // captures every context's rows: the contexts share the whitener and each concept's fit, and
+    // differ only in the context binding their sidecars and archives carry.
+    runtime = await loadBuilderRuntime(request.model, Math.max(...request.contexts));
+    let fitted: FittedNeutralWhitener;
+    if (request.nativeNeutralRows) {
+      // The whitener's rows: the native neutral pass's (the units pack's write norms are measured
+      // with drowse's whitener over the same rows).
       const response = await fetch("/neutral-rows", { cache: "no-store" });
       if (!response.ok) throw new Error("the native neutral rows could not be fetched");
       const native = decodeNeutralRows(new Uint8Array(await response.arrayBuffer()), layerMap, columns);
-      nativeWhitener = fitNeutralWhitener(fitting, native.matrices, native.rows, columns, layerMap);
+      fitted = fitNeutralWhitener(fitting, native.matrices, native.rows, columns, layerMap);
+    } else {
+      // A model drowse has no neutral pass for: the same statements captured here.
+      const captured = await captureNeutralRows(runtime, request.rows, layerMap, columns);
+      fitted = fitNeutralWhitener(fitting, captured.matrices, captured.rows, columns, layerMap);
     }
+    const tensorPayload = fitted.tensorBytes as Uint8Array<ArrayBuffer>;
+    const tensorsSha256 = bytesToHex(sha256(tensorPayload));
+    const concepts = [];
+    for (const [index, manifold] of request.manifolds.entries()) {
+      concepts.push(await fitCoreManifold(runtime, request, manifold, index, contexts[0], fitted.whiteners));
+    }
+    runtime.free();
+    runtime = null;
     const fittedContexts = [];
     for (const context of contexts) {
-      const adapter = await navigator.gpu.requestAdapter();
-      if (!adapter) throw new Error("no WebGPU adapter was returned");
-      await runtime.load({
-        model: { id: event.data.modelId, modelType: event.data.modelType },
-        variant: {
-          id: `${event.data.modelId}-${event.data.quantization}`,
-          structuredHookProfile: event.data.structuredHookProfile,
-          thinkingProfile: event.data.thinkingProfile,
-          runtimeIdentity: event.data.runtimeIdentity,
-          runtimeIdentitySha256: identitySha256,
-          contextProfiles: contexts,
-          requirements: {
-            features: event.data.requiredFeatures,
-            limits: {
-              maxStorageBufferBindingSize: 134217728,
-              maxComputeWorkgroupSizeX: 256,
-              maxComputeInvocationsPerWorkgroup: 256,
-            },
-          },
-        },
-        contextTokens: context.contextTokens,
-        blockSpec: event.data.blockSpec,
-        unitRefusal: event.data.unitRefusal,
-        prefillChunkSize: event.data.prefillChunkSize,
-        adapter,
-        artifacts,
-        signal: new AbortController().signal,
-        onDeviceLost() {},
-      } as never);
-      // The whitener's rows: the native neutral pass's (the units pack's write norms are measured
-      // with drowse's whitener over the same rows), or, for a model drowse has no neutral pass
-      // for, the same statements captured here.
-      let fitted = nativeWhitener;
-      if (fitted === null) {
-        const captured = await captureNeutralRows(runtime, event.data.rows, layerMap, columns);
-        fitted = fitNeutralWhitener(fitting, captured.matrices, captured.rows, columns, layerMap);
-      }
-      const whiteners = fitted.whiteners;
-      const ridgePerLayer = fitted.ridgePerLayer;
-      const tensorBytes = fitted.tensorBytes;
-      const tensorPayload = tensorBytes as Uint8Array<ArrayBuffer>;
-      const tensorsSha256 = [...new Uint8Array(
-        await crypto.subtle.digest("SHA-256", tensorPayload),
-      )].map((byte) => byte.toString(16).padStart(2, "0")).join("");
       const response = await fetch(`/output?context=${context.contextTokens}`, { method: "POST", body: tensorPayload });
       if (!response.ok) throw new Error("failed to return the fitted neutral whitener");
       const manifoldSha256: string[] = [];
-      for (const [index, manifold] of event.data.manifolds.entries()) {
-        manifoldSha256.push(await fitCoreManifold(
-          runtime,
-          manifold,
-          index,
-          event.data.runtimeIdentity,
-          identitySha256,
-          context.bindingSha256,
-          context.contextTokens,
-          whiteners,
-          event.data.baselinePrompts,
-          event.data.artifactProducer,
-        ));
+      for (const [index, concept] of concepts.entries()) {
+        manifoldSha256.push(await authorCoreManifold(request, concept, index, context));
       }
-      await runtime.unload();
-      fittedContexts.push({ ...context, ridgePerLayer, tensorsSha256, manifoldSha256 });
+      fittedContexts.push({ ...context, ridgePerLayer: fitted.ridgePerLayer, tensorsSha256, manifoldSha256 });
     }
-    runtime = null;
     self.postMessage({
       type: "done",
       result: {
-        runtimeIdentitySha256: identitySha256,
+        modelIdentitySha256: identitySha256,
         contexts: fittedContexts,
       },
     });
   } catch (error) {
-    try { await runtime?.unload(); } catch {}
+    try { runtime?.free(); } catch {}
     self.postMessage({
       type: "error",
       message: error instanceof Error ? error.stack ?? error.message : String(error),
     });
   }
 };
+// Chromium drops a message posted to a module worker before its module graph has evaluated
+// (melatonin's and drowse-core's wasm modules make the graph async), so the page waits for this.
+self.postMessage({ type: "ready" });
 
+interface FittedConcept {
+  manifold: BuildRequest["manifolds"][number];
+  captureRenderSha256: string;
+  geometry: GeometryResult;
+}
+
+/** One core concept's capture and fit. The fit is the context's (its spool binds the first
+ *  context); the geometry is the same in every context. */
 async function fitCoreManifold(
-  runtime: DrowseWebLlmRuntime,
+  runtime: MelatoninRuntime,
+  request: BuildRequest,
   manifold: BuildRequest["manifolds"][number],
   manifoldIndex: number,
-  runtimeIdentity: RuntimeIdentity,
-  identitySha256: string,
-  contextBindingSha256: string,
-  contextTokens: number,
+  context: { contextTokens: number; bindingSha256: string },
   whiteners: ReadonlyMap<number, SerializedMahalanobisWhitener>,
-  baselinePrompts: string[],
-  artifactProducer: BuildRequest["artifactProducer"],
-): Promise<string> {
-  const rows: DrowseCaptureRow[] = [];
+): Promise<FittedConcept> {
+  const { baselinePrompts, model } = request;
+  const rows: CaptureRow[] = [];
   const groupOffsets = new Uint32Array(manifold.nodes.length + 1);
   for (let nodeIndex = 0; nodeIndex < manifold.nodes.length; nodeIndex += 1) {
     const node = manifold.nodes[nodeIndex];
@@ -256,29 +168,23 @@ async function fitCoreManifold(
     }
     groupOffsets[nodeIndex + 1] = rows.length;
   }
-  const rendered = await prepareWebLlmActivationCaptureRows(runtime, rows, groupOffsets);
-  const captureSha256 = digest({
-    captureRenderSha256: rendered.captureRenderSha256,
-    captureVersion: 3,
-    contextBindingSha256,
-    runtimeIdentitySha256: identitySha256,
-  });
+  const rendered = await prepareActivationCaptureRows(runtime, rows, groupOffsets);
   const descriptor = {
-    runtimeIdentitySha256: identitySha256,
-    contextBindingSha256,
-    captureSha256,
-    layers: runtimeIdentity.layerMap.map((layer) => ({
+    runtimeIdentitySha256: request.modelIdentitySha256,
+    contextBindingSha256: context.bindingSha256,
+    captureSha256: captureSha256(request, rendered.captureRenderSha256, context.bindingSha256),
+    layers: model.layerMap.map((layer) => ({
       layer,
       rows: rows.length,
-      width: runtimeIdentity.hiddenSize,
-      expectedBytes: rows.length * runtimeIdentity.hiddenSize * 4,
+      width: model.hiddenSize,
+      expectedBytes: rows.length * model.hiddenSize * 4,
     })),
   };
-  const source = new WebLlmActivationCaptureSource(runtime, {
+  const source = new ActivationCaptureSource(runtime, {
     descriptor,
     rows,
     preparedRows: rendered.preparedRows,
-    layerMap: runtimeIdentity.layerMap,
+    layerMap: model.layerMap,
   });
   const fittingWorker = new BrowserFittingWorkerClient({ requestTimeoutMs: 30 * 60_000 });
   const coordinator = new BrowserFittingCoordinator(
@@ -289,6 +195,7 @@ async function fitCoreManifold(
     onProgress(progress: BrowserFittingCoordinatorProgress) {
       self.postMessage({
         type: "manifold-progress",
+        manifold: manifoldIndex,
         stage: progress.stage,
         layer: progress.layer,
         completed: progress.completed,
@@ -313,6 +220,17 @@ async function fitCoreManifold(
     },
     fitSigma: false,
   }, source, progress).finally(() => fittingWorker.dispose());
+  return { manifold, captureRenderSha256: rendered.captureRenderSha256, geometry: fitted.geometry };
+}
+
+/** A fitted core concept's archive in one context, returned to the builder; its digest. */
+async function authorCoreManifold(
+  request: BuildRequest,
+  concept: FittedConcept,
+  manifoldIndex: number,
+  context: { contextTokens: number; bindingSha256: string },
+): Promise<string> {
+  const { manifold } = concept;
   const packInput: BrowserFittedPackInput = {
     manifold,
     closure: {
@@ -320,35 +238,44 @@ async function fitCoreManifold(
       tags: manifold.tags,
       template: null,
     },
-    modelId: runtimeIdentity.sourceModel,
-    producerVersion: artifactProducer.producerVersion,
-    drowseVersion: artifactProducer.drowseVersion,
+    modelId: request.sourceModel,
+    producerVersion: request.artifactProducer.producerVersion,
+    drowseVersion: request.artifactProducer.drowseVersion,
     identity: {
-      runtimeIdentitySha256: identitySha256,
-      contextBindingSha256,
+      runtimeIdentitySha256: request.modelIdentitySha256,
+      contextBindingSha256: context.bindingSha256,
       modelSourceFingerprint: null,
-      captureSha256,
+      captureSha256: captureSha256(request, concept.captureRenderSha256, context.bindingSha256),
       captureVersion: 3,
-      captureRenderSha256: rendered.captureRenderSha256,
-      baselinePromptsSha256: digest(baselinePrompts),
+      captureRenderSha256: concept.captureRenderSha256,
+      baselinePromptsSha256: digest(request.baselinePrompts),
       fitPolicyVersion: FIT_POLICY_VERSION,
     },
-    geometry: fitted.geometry,
+    geometry: concept.geometry,
   };
   const archive = await browserFittedPack(packInput);
   const bytes = new Uint8Array(await archive.arrayBuffer());
   const archiveSha256 = bytesToHex(sha256(bytes));
   const response = await fetch(
-    `/manifold-output?context=${contextTokens}&manifold=${manifoldIndex}`,
+    `/manifold-output?context=${context.contextTokens}&manifold=${manifoldIndex}`,
     { method: "POST", body: bytes },
   );
   if (!response.ok) throw new Error("failed to return the fitted core manifold");
   return archiveSha256;
 }
 
+function captureSha256(request: BuildRequest, captureRenderSha256: string, contextBindingSha256: string): string {
+  return digest({
+    captureRenderSha256,
+    captureVersion: 3,
+    contextBindingSha256,
+    runtimeIdentitySha256: request.modelIdentitySha256,
+  });
+}
+
 async function captureNeutralRows(
-  runtime: DrowseWebLlmRuntime,
-  captureRows: DrowseCaptureRow[],
+  runtime: MelatoninRuntime,
+  captureRows: CaptureRow[],
   layerMap: readonly number[],
   columns: number,
 ): Promise<{ rows: number; matrices: Float64Array[] }> {

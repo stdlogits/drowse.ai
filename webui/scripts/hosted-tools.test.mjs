@@ -6,10 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
-  browserRuntimeIdentityBlockers,
-  validateInstalledWebLlmDependency,
-  validateWebLlmDependency,
+  installedEngine,
+  parseArguments as parseCheckArguments,
+  pendingRuntimeModels,
+  validateInstalledEngine,
 } from "./check-runtime-lock.mjs";
+import { lockedModelIdentity, digestCanonical } from "./hosted-runtime-identity.mjs";
 import { validateRuntimeLock } from "./runtime-lock-document.mjs";
 
 const exec = promisify(execFile);
@@ -41,68 +43,61 @@ const dir = await mkdtemp(join(tmpdir(), "drowse-catalog-test-"));
   assert.equal(envelope.keyId, "test-key");
 }
 
-// The repository's locks pass the checker.
+// The repository's locks pass the checker; a release refuses pending models.
 {
   const { stdout } = await exec(process.execPath, [script("check-runtime-lock.mjs")]);
-  assert.match(stdout, /Browser runtime lock: /);
+  assert.match(stdout, /Browser runtime lock: verified, melatonin /);
   assert.match(stdout, /Browser distribution lock: /);
+  assert.deepEqual(parseCheckArguments([]), { release: false });
+  assert.deepEqual(parseCheckArguments(["--release"]), { release: true });
+  assert.throws(() => parseCheckArguments(["--force"]), /usage/);
 }
 
-// The lock's structure: profiles follow the architecture, and block specs and refusals are exact.
+// The lock (schema 3): its engine is the installed build; pending models are listed, not offered;
+// the legacy alias is the MLC catalog's identity for each model.
 {
   const lock = JSON.parse(await readFile(new URL("../../browser-runtime/runtime-lock.json", import.meta.url), "utf8"));
   assert.doesNotThrow(() => validateRuntimeLock(lock));
-  assert.deepEqual(browserRuntimeIdentityBlockers(lock), []);
+  validateInstalledEngine(lock.engine, await installedEngine());
+  assert.throws(
+    () => validateInstalledEngine(lock.engine, { ...lock.engine, melatoninWasmSha256: "0".repeat(64) }),
+    /melatoninWasmSha256 locks/,
+  );
   const withModel = (id, edit) => {
     const candidate = structuredClone(lock);
     edit(candidate.models.find((model) => model.id === id));
     return candidate;
   };
-  assert.throws(() => validateRuntimeLock({ ...lock, hookAbi: "post-block-residual-v4" }), /unsupported schema or ABI/);
+  assert.throws(() => validateRuntimeLock({ ...lock, wireFormat: "block-sites-v6" }), /unsupported schema or wire format/);
+  assert.throws(() => validateRuntimeLock({ ...lock, schemaVersion: 2 }), /unsupported schema/);
   assert.throws(
-    () => validateRuntimeLock(withModel("qwen3-1.7b", (model) => {
-      model.structuredHookProfile = "standard-v5-residual";
-      delete model.blockSpec;
-      model.unitRefusal = "refused";
-    })),
-    /qwen3 libraries attest standard-v5, not standard-v5-residual/,
+    () => validateRuntimeLock(withModel("qwen3-1.7b", (model) => { model.weightFormat = "q4f32_1"; })),
+    /qwen3-1.7b is invalid/,
   );
   assert.throws(
-    () => validateRuntimeLock(withModel("pythia-70m-base", (model) => { model.unitRefusal = ""; })),
-    /no unit refusal text/,
+    () => validateRuntimeLock(withModel("qwen3-1.7b", (model) => { model.weightsSha256 = null; })),
+    /qwen3-1.7b is invalid/,
   );
   assert.throws(
-    () => validateRuntimeLock(withModel("gemma3-1b-instruct", (model) => { model.blockSpec.slidingPattern = null; })),
-    /block spec is invalid/,
+    () => validateRuntimeLock(withModel("gpt2-base", (model) => { model.prefillChunkSize = 2048; })),
+    /prefill chunk size is invalid/,
   );
+  assert.throws(
+    () => validateRuntimeLock(withModel("gpt2-base", (model) => { model.blockSpec = {}; })),
+    /unknown or missing fields/,
+  );
+  const pending = pendingRuntimeModels(lock);
   assert.deepEqual(
-    browserRuntimeIdentityBlockers(withModel("gpt2-base", (model) => { model.librarySha256 = null; })),
-    ["models.gpt2-base.librarySha256 is unresolved"],
+    pending,
+    lock.models.filter((model) => model.convertedRevision === null).map((model) => model.id),
   );
-}
-
-// The installed WebLLM is the lock's archive.
-{
-  const manifest = { dependencies: { "@drowse/web-llm": "file:../browser-runtime/vendor/drowse-web-llm-0.2.84-drowse.3.tgz" } };
-  const packageLock = {
-    packages: {
-      "node_modules/@drowse/web-llm": {
-        resolved: "file:browser-runtime/vendor/drowse-web-llm-0.2.84-drowse.3.tgz",
-        version: "0.2.84-drowse.3",
-      },
-    },
-  };
-  const pin = { path: "browser-runtime/vendor/drowse-web-llm-0.2.84-drowse.3.tgz" };
-  validateWebLlmDependency(manifest, packageLock, pin);
-  validateInstalledWebLlmDependency(manifest, packageLock, { name: "@drowse/web-llm", version: "0.2.84-drowse.3" });
-  assert.throws(
-    () => validateInstalledWebLlmDependency(manifest, packageLock, { name: "@drowse/web-llm", version: "0.2.84-drowse.2" }),
-    /does not match the exact package lock/,
-  );
-  assert.throws(
-    () => validateWebLlmDependency(manifest, packageLock, { path: "browser-runtime/vendor/drowse-web-llm-0.2.84-drowse.4.tgz" }),
-    /runtime-locked Drowse WebLLM archive/,
-  );
+  assert.throws(() => lockedModelIdentity(lock, pending[0] ?? "none"), /pending|unknown/);
+  // Every published model carries its v3 catalog identity as the legacy alias.
+  for (const model of lock.models) assert.match(model.legacyRuntimeIdentitySha256, /^[0-9a-f]{64}$/);
+  const offered = lock.models.find((model) => model.convertedRevision !== null);
+  const identity = lockedModelIdentity(lock, offered.id);
+  assert.equal(identity.wireFormat, "melatonin-hook-program-v1");
+  assert.match(digestCanonical(identity), /^[0-9a-f]{64}$/);
 }
 
 // An artifact manifest lists every file, sorted, with its size and digest.

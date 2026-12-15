@@ -13,10 +13,11 @@ const webuiRoot = resolve(import.meta.dirname, "..");
 const buildScript = resolve(import.meta.dirname, "build-hosted-sae.mjs");
 await exec(process.execPath, ["--check", buildScript]);
 const buildSource = await readFile(buildScript, "utf8");
-assert.match(buildSource, /\.\.\.executionProfiles/);
+assert.match(buildSource, /prepareBuilderModel\(runtimeLock, options\.modelId, options\.modelDirectory\)/);
 assert.match(buildSource, /selectHostedSaeLayer\(lock\.layerMap, options\.layer\)/);
 const help = await exec(process.execPath, [buildScript, "--help"]);
-assert.match(help.stdout, /CORPUS\.json OUTPUT_DIR/);
+assert.match(help.stdout, /MODEL_ID MODEL_DIR CORPUS\.json OUTPUT_DIR/);
+assert.doesNotMatch(help.stdout, /WEBLLM|\.wasm/);
 assert.match(help.stdout, /--feature-metadata FEATURES\.json/);
 assert.match(help.stdout, /nearest 65% model depth/);
 
@@ -49,27 +50,26 @@ const vite = await createServer({
 });
 let decodeFp32Safetensors;
 try {
-  const transformed = await vite.transformRequest("/scripts/hosted-sae-capture.worker.ts");
-  assert.ok(transformed?.code.includes("capturePreparedPositions"));
-  assert.ok(transformed.code.includes("structuredHookProfile: event.data.structuredHookProfile"));
-  assert.ok(transformed.code.includes("thinkingProfile: event.data.thinkingProfile"));
-  assert.ok(transformed.code.includes("maxComputeWorkgroupSizeX"));
-  assert.ok(transformed.code.includes("maxComputeInvocationsPerWorkgroup"));
-  const residualWorker = await vite.transformRequest(
-    "/scripts/hosted-residual-capture.worker.ts",
-  );
-  assert.ok(residualWorker?.code.includes("capturePreparedPositions"));
-  assert.ok(residualWorker.code.includes("structuredHookProfile: event.data.structuredHookProfile"));
-  assert.ok(residualWorker.code.includes("thinkingProfile: event.data.thinkingProfile"));
-  assert.ok(residualWorker.code.includes("maxComputeWorkgroupSizeX"));
-  assert.ok(residualWorker.code.includes("maxComputeInvocationsPerWorkgroup"));
+  // Both capture workers load the model on melatonin as the app does (MelatoninRuntime).
+  for (const worker of ["/scripts/hosted-sae-capture.worker.ts", "/scripts/hosted-residual-capture.worker.ts"]) {
+    const transformed = await vite.transformRequest(worker);
+    assert.ok(transformed?.code.includes("capturePreparedPositions"), worker);
+    assert.ok(transformed.code.includes("loadBuilderRuntime(request.model, request.contextTokens)"), worker);
+    assert.ok(!/webLlm|WebLlm|structuredHook/.test(transformed.code), worker);
+    // The page posts the request only once the module graph has evaluated (Chromium drops an
+    // earlier message to an async module worker).
+    assert.ok(transformed.code.includes('self.postMessage({ type: "ready" })'), worker);
+  }
+  const runtimeModule = await vite.transformRequest("/scripts/melatonin-builder-runtime.ts");
+  assert.ok(runtimeModule?.code.includes("HttpRangeWeightSource"));
+  assert.ok(runtimeModule.code.includes("MelatoninRuntime.load"));
   ({ decodeFp32Safetensors } = await vite.ssrLoadModule(
     "/src/hosted/artifacts/safetensors.ts",
   ));
 } finally {
   await vite.close();
 }
-assert.match(await readFile(captureScript, "utf8"), /\.\.\.executionProfiles/);
+assert.match(await readFile(captureScript, "utf8"), /prepareBuilderModel\(runtimeLock, options\.modelId, options\.modelDirectory\)/);
 
 const root = await mkdtemp(join(tmpdir(), "drowse-sae-trainer-"));
 const activationPath = join(root, "activations.f32");

@@ -20,57 +20,16 @@ const runtimeLock = JSON.parse(await readFile(
   "utf8",
 ));
 const qwen4b = runtimeLock.models.find((model) => model.id === "qwen3-4b");
-assert.equal(qwen4b.quantization, "q4f32_1");
-const executionProfiles = lockedModelExecutionProfiles(qwen4b, {
-  structuredHookProfile: qwen4b.structuredHookProfile,
+assert.equal(qwen4b.weightFormat, "mlc-q4f32_1");
+assert.deepEqual(lockedModelExecutionProfiles(qwen4b), {
   thinkingProfile: qwen4b.thinkingProfile,
-  quantization: qwen4b.quantization,
-});
-assert.deepEqual(executionProfiles, {
-  structuredHookProfile: "standard-v5",
-  thinkingProfile: qwen4b.thinkingProfile,
-  quantization: "q4f32_1",
+  weightFormat: "mlc-q4f32_1",
   requiredFeatures: [],
-  blockSpec: qwen4b.blockSpec,
-  unitRefusal: null,
   prefillChunkSize: 2048,
 });
-assert.ok(qwen4b.blockSpec, "the lock records qwen3-4b's block spec");
-// The lock's prefill chunk travels with the profiles; a closure that says otherwise is refused.
 assert.throws(
-  () => lockedModelExecutionProfiles({ ...qwen4b, prefillChunkSize: undefined }, executionProfiles),
-  /prefill chunk does not match/,
-);
-assert.throws(
-  () => lockedModelExecutionProfiles(qwen4b, { ...executionProfiles, prefillChunkSize: 1024 }),
-  /prefill chunk does not match/,
-);
-// A v5 library: the block spec travels with standard-v5, the refusal with -residual.
-const blockSpec = { dFF: 9728, nHeads: 32 };
-const { blockSpec: _lockedSpec, unitRefusal: _lockedRefusal, ...bareQwen4b } = qwen4b;
-const v5 = (profile, extra) => lockedModelExecutionProfiles(
-  { ...bareQwen4b, structuredHookProfile: profile, ...extra },
-  { structuredHookProfile: profile, thinkingProfile: qwen4b.thinkingProfile, quantization: qwen4b.quantization },
-);
-assert.deepEqual(v5("standard-v5", { blockSpec }).blockSpec, blockSpec);
-assert.equal(v5("standard-v5-residual", { unitRefusal: "fused qkv" }).unitRefusal, "fused qkv");
-for (const [profile, extra] of [
-  ["standard-v5", {}],
-  ["standard-v5", { blockSpec, unitRefusal: "fused qkv" }],
-  ["standard-v5-residual", {}],
-  ["standard-v5-residual", { blockSpec, unitRefusal: "fused qkv" }],
-]) {
-  assert.throws(() => v5(profile, extra), /blockSpec and unitRefusal/, `${profile} ${JSON.stringify(extra)}`);
-}
-// Hook ABI v5 only: no other profile is a hosted profile.
-assert.throws(() => v5("unknown-profile", { blockSpec }), /structuredHookProfile is not allow-listed/);
-assert.throws(
-  () => lockedModelExecutionProfiles(qwen4b, {
-    structuredHookProfile: "standard-v5-residual",
-    thinkingProfile: qwen4b.thinkingProfile,
-    quantization: qwen4b.quantization,
-  }),
-  /runtime-lock execution profile/,
+  () => lockedModelExecutionProfiles({ ...qwen4b, prefillChunkSize: undefined }),
+  /prefill chunk does not fit/,
 );
 const seedSource = resolve(
   repositoryRoot,
@@ -123,35 +82,29 @@ assert.deepEqual(JSON.parse(loaded.stdout), {
   nodes: ["welcoming", "detached"],
   groups: [48, 48],
 });
-assert.throws(
-  () => lockedModelExecutionProfiles(qwen4b, {
-    structuredHookProfile: qwen4b.structuredHookProfile,
-    thinkingProfile: {
-      start: "<think>",
-      end: "</think>",
-      startsInThinking: false,
-      startTokenIds: [1],
-      endTokenIds: [2],
-    },
-    quantization: qwen4b.quantization,
-  }),
-  /runtime-lock execution profile/,
-);
-
 const help = await exec(process.execPath, [
   resolve(import.meta.dirname, "build-hosted-whitener.mjs"),
   "--help",
 ]);
-assert.match(help.stdout, /MODEL_ID MODEL_DIR MODEL\.wasm WEBLLM\.js OUTPUT_DIR/);
+assert.match(help.stdout, /MODEL_ID MODEL_DIR OUTPUT_DIR/);
+assert.doesNotMatch(help.stdout, /WEBLLM|\.wasm/);
+assert.match(help.stdout, /--browser-neutral-rows/);
 assert.match(help.stdout, /--manifold-source DIR/);
 assert.match(help.stdout, /--runtime-lock PATH/);
 assert.match(help.stdout, /--manual-browser/);
 await assert.rejects(
   exec(process.execPath, [
     resolve(import.meta.dirname, "build-hosted-whitener.mjs"),
-    "model", "directory", "model.wasm", "webllm.js", "output",
+    "model", "directory", "output",
   ]),
   /--manifold-source is required/,
+);
+await assert.rejects(
+  exec(process.execPath, [
+    resolve(import.meta.dirname, "build-hosted-whitener.mjs"),
+    "model", "directory", "output", "--manifold-source", "x", "--browser-neutral-rows", "--neutral-statistics", "y",
+  ]),
+  /are exclusive/,
 );
 
 const vite = await createServer({
@@ -166,14 +119,13 @@ try {
   const transformed = await vite.transformRequest("/scripts/hosted-whitener.worker.ts");
   assert.ok(transformed?.code.includes("await loadDrowseCore()"));
   assert.ok(transformed.code.includes("BrowserFittingCoordinator"));
-  assert.ok(transformed.code.includes("structuredHookProfile: event.data.structuredHookProfile"));
-  assert.ok(transformed.code.includes("thinkingProfile: event.data.thinkingProfile"));
-  assert.ok(transformed.code.includes("modelType: event.data.modelType"));
-  assert.ok(transformed.code.includes("maxComputeWorkgroupSizeX"));
-  assert.ok(transformed.code.includes("maxComputeInvocationsPerWorkgroup"));
-  assert.ok(transformed.code.includes("contextBindingSha256"));
+  // The model runs on melatonin as the app loads it, once, in the largest context; every
+  // context's sidecars and archives bind its own context binding.
+  assert.ok(transformed.code.includes("loadBuilderRuntime(request.model, Math.max(...request.contexts))"));
+  assert.ok(!/webLlm|WebLlm|structuredHook/.test(transformed.code));
+  assert.ok(transformed.code.includes('self.postMessage({ type: "ready" })'));
+  assert.ok(transformed.code.includes("contextBindingSha256(identitySha256, contextTokens)"));
   assert.ok(transformed.code.includes("for (const context of contexts)"));
-  assert.ok(transformed.code.includes("contextTokens: context.contextTokens"));
   assert.ok(transformed.code.includes("fittingWorker.dispose()"));
   // drowse-core fits every concept (a one-node one folds monopolar) and one builder writes the
   // pack; the whitener comes from the native neutral rows when given.
@@ -306,14 +258,15 @@ try {
 }
 
 const builderSource = await readFile(resolve(import.meta.dirname, "build-hosted-whitener.mjs"), "utf8");
-assert.match(builderSource, /\.\.\.executionProfiles/);
+assert.match(builderSource, /prepareBuilderModel\(runtimeLock, options\.modelId, options\.modelDirectory\)/);
+assert.match(builderSource, /serveBuilderModelFile\(/);
 assert.match(builderSource, /readRuntimeLock\(runtimeLockPath\)/);
 assert.match(builderSource, /options\.manualBrowser \? null : await launchReleaseToolContext/);
 assert.match(builderSource, /message\.type !== "done"/);
 assert.doesNotMatch(builderSource, /manifold === null|manifold !== null/);
 const validatorSource = await readFile(resolve(import.meta.dirname, "validate-hosted-core-pack.mjs"), "utf8");
-assert.match(validatorSource, /structuredHookProfile: lock\.structuredHookProfile/);
-assert.match(validatorSource, /id: `\$\{modelId\}-\$\{lock\.quantization\}`/);
+assert.match(validatorSource, /variant: binding\.variant\(\)/);
+assert.match(validatorSource, /legacyRuntimeIdentitySha256: binding\.legacyRuntimeIdentitySha256/);
 assert.match(validatorSource, /readRuntimeLock\(runtimeLockPath\)/);
 
 // drowse 6.0's default concepts, as core sources: the checked-in copies equal the pinned drowse's

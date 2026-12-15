@@ -2,10 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
-import {
-  LEGACY_WEBLLM_CACHE_STORAGE_NAMES as AUDITED_CACHE_NAMES,
-  LEGACY_WEBLLM_INDEXED_DB_NAMES as AUDITED_DATABASE_NAMES,
-} from "./browser-production-app-runtime-contract.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const server = await createServer({
@@ -23,11 +19,6 @@ try {
     LEGACY_PRODUCT_INDEXED_DB_NAMES,
     clearOwnedRuntimeStorage,
   } = await server.ssrLoadModule("/src/hosted/runtime/legacyRuntimeStorage.ts");
-
-  test("clear-all and physical audit use the same pinned WebLLM store allowlist", () => {
-    assert.deepEqual([...LEGACY_WEBLLM_CACHE_STORAGE_NAMES], AUDITED_CACHE_NAMES);
-    assert.deepEqual([...LEGACY_WEBLLM_INDEXED_DB_NAMES], AUDITED_DATABASE_NAMES);
-  });
 
   test("clear-all removes only Drowse and exact pinned WebLLM CacheStorage names", async () => {
     const deleted = [];
