@@ -15,13 +15,16 @@
 // - Head write grams run drowse-core's gram kernel (`packHeadGram`) once per layer on the GPU.
 // - Static reads are host fp32/f64 over melatonin's weight reads (`neuronWeights`,
 //   `headWeights`, `normWeights`, `embedRows`, `unembedRows`), with the large products on the
-//   GPU through a tiled custom-WGSL product (`ctx.runCustomWgsl`). Products with the neurons'
-//   write vectors (contributions, write scores) run on melatonin's `neuronWriteDots`, which
-//   reads `down_proj` where it lives, so no weight comes back to the host.
+//   GPU through a tiled custom-WGSL product (`ctx.runCustomWgsl`). Products with the units'
+//   write vectors (neuron and head contributions, write scores) run on melatonin's
+//   `neuronWriteDots` and `headWriteDots`, which read `down_proj` and `o_proj` where they live,
+//   so no weight comes back to the host.
+// - Lens matrices live on the GPU from upload to release (`createLensMatrix`); every product
+//   with one runs on melatonin's `lensTransport`, many matrices in one submission.
 // - Full-vocabulary logits run a forward over placeholder tokens whose final norm output is
 //   patched (alpha 1, exact) with the rows: `lm_head` itself, so `W_U · x` for every token.
 //   This needs tied embeddings for the `E`-side products (every model with unit sites has them).
-import type { MelatoninContext, MelatoninModel, MelatoninSession, PreparedHookProgram, TensorRead } from "@stdlogits/melatonin";
+import type { MelatoninContext, MelatoninLensMatrix, MelatoninModel, MelatoninSession, PreparedHookProgram, TensorRead } from "@stdlogits/melatonin";
 import {
   activityStateLayout,
   anatomyTapLayout,
@@ -66,8 +69,9 @@ import {
 /** The slice of a loaded `MelatoninModel` the surface reads. */
 export type BlockSitesModelPort = Pick<
   MelatoninModel,
-  | "info" | "sites" | "normSites" | "normWeights" | "neuronWeights" | "neuronWriteDots" | "headWeights" | "embedRows"
-  | "unembedRows" | "forward" | "newSession" | "prepareHooksFromWire" | "lensRead"
+  | "info" | "sites" | "normSites" | "normWeights" | "neuronWeights" | "neuronWriteDots" | "headWeights" | "headWriteDots"
+  | "embedRows" | "unembedRows" | "forward" | "newSession" | "prepareHooksFromWire" | "lensRead" | "createLensMatrix"
+  | "lensTransport"
 >;
 
 /** A replay's program as the melatonin loom compiled it: the controls a replay segments on,
@@ -230,7 +234,8 @@ interface StoredLens {
   readonly family: LensFamily;
   readonly site: LensSite;
   readonly layer: number;
-  readonly matrix: Float32Array;
+  /** The `[d, d]` matrix on the GPU, freed on release. */
+  readonly matrix: MelatoninLensMatrix;
 }
 
 interface StoredStatistics {
@@ -289,7 +294,7 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
   const siteNames = new Set(model.sites().map((site) => site.name));
   const normNames = new Set(model.normSites());
 
-  // ---- residents (host-held: each is a few d×d matrices at most)
+  // ---- residents (lens matrices on the GPU; the rest host-held, each a few d×d at most)
   const residents = new Map<string, { handle: BlockSitesResident; data: unknown }>();
   let serial = 0;
   const resident = <K extends BlockSitesResidentKind>(kind: K, shape: readonly number[], data: unknown, extra: object = {}): BlockSitesResident<K> => {
@@ -348,15 +353,24 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
     }
   };
-  /** `γ_ao ⊙ W_O` of every head at `layer` as `[H·hd, d]` rows (row `h·hd + j` is column
-   *  `h·hd + j` of `W_O`). */
-  const headWrites = async (layer: number): Promise<Float32Array> => {
-    const s = requireUnits();
-    checkLayer(layer);
-    const o = Float32Array.from((await model.headWeights(layer, allIds(s.nHeads))).o);
-    const g = s.sandwich ? (await attnOutGain(layer))?.weight ?? null : null;
-    if (g !== null) for (let r = 0; r < s.nHeads * s.headDim; r += 1) for (let i = 0; i < d; i += 1) o[r * d + i] *= g[i];
-    return o;
+  /** `vectors [m, d] · W_O` over every head's columns at `layer` → `[m, H·hd]`, on the GPU. */
+  const headDots = async (layer: number, vectors: Float32Array): Promise<Float32Array> => {
+    try {
+      return await model.headWriteDots(layer, vectors, allIds(requireUnits().nHeads));
+    } catch (error) {
+      throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+    }
+  };
+  /** Rows `[c, m, d]` through resident lens matrices `handles [c]`: `x @ M`, or with
+   *  `transposed` `x @ Mᵀ`, in one GPU submission. */
+  const transportRows = async (rows: Float32Array, handles: readonly BlockSitesLensLayer[], transposed: boolean): Promise<Float32Array> => {
+    if (rows.length === 0) return new Float32Array(0);
+    const matrices = handles.map((handle) => lens(handle).matrix);
+    try {
+      return await model.lensTransport(rows, matrices, { transpose: transposed });
+    } catch (error) {
+      throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+    }
   };
   const gramCache = new Map<number, Promise<Float32Array>>();
   /** LayerNorm models centre each head's write over `d` (drowse-core's gram kernel `centred`). */
@@ -751,7 +765,13 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
     async uploadLensLayer(family, lensSite, layer, matrix) {
       requireTensorShape(matrix, "f32", [d, d], "lens matrix");
       if (lensSite === "mid") requireUnits();
-      return resident("lens_layer", [1, d, d], { family, site: lensSite, layer, matrix: Float32Array.from(matrix.data) } satisfies StoredLens, { family, site: lensSite, layer }) as BlockSitesLensLayer;
+      let gpu: MelatoninLensMatrix;
+      try {
+        gpu = model.createLensMatrix(matrix.data);
+      } catch (error) {
+        throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+      }
+      return resident("lens_layer", [1, d, d], { family, site: lensSite, layer, matrix: gpu } satisfies StoredLens, { family, site: lensSite, layer }) as BlockSitesLensLayer;
     },
     async uploadEmbeddingStatistics(value: BlockSitesEmbeddingStatistics) {
       requireTensorShape(value.meanE, "f32", [d], "mean_E");
@@ -761,7 +781,10 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       return resident("embedding_statistics", [d + d * d], { meanE: Float32Array.from(value.meanE.data), sigmaE: Float32Array.from(value.sigmaE.data), keep } satisfies StoredStatistics);
     },
     async release(handle) {
-      if (handle.kind !== "head_grams") residents.delete(handle.id);
+      if (handle.kind === "head_grams") return;
+      const entry = residents.get(handle.id);
+      residents.delete(handle.id);
+      if (entry?.handle.kind === "lens_layer") (entry.data as StoredLens).matrix.free();
     },
 
     openReplay,
@@ -919,16 +942,15 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       const hd = s.headDim;
       const out = new Float32Array(c * H);
       for (let l = 0; l < c; l += 1) {
-        const writes = await headWrites(layers[l]);
+        checkLayer(layers[l]);
+        const ga = s.sandwich ? (await attnOutGain(layers[l]))?.weight ?? null : null;
         const r = s.sandwich ? rmsScale(attnO.data, l * d, d, s.rmsEps) : 1;
+        // ((g ⊙ γ_ao)ᵀ W_O)[h·hd + j] for every head's columns.
+        const factor = Float32Array.from({ length: d }, (_, i) => g.data[l * d + i] * (ga === null ? 1 : ga[i]));
+        const dots = await headDots(layers[l], factor);
         for (let h = 0; h < H; h += 1) {
           let total = 0;
-          for (let j = 0; j < hd; j += 1) {
-            const col = h * hd + j;
-            let dot = 0;
-            for (let i = 0; i < d; i += 1) dot += g.data[l * d + i] * writes[col * d + i];
-            total += dot * z.data[l * H * hd + col];
-          }
+          for (let j = 0; j < hd; j += 1) total += dots[h * hd + j] * z.data[l * H * hd + h * hd + j];
           out[l * H + h] = r * total;
         }
       }
@@ -960,18 +982,12 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       const n = request.ids.length;
       const stats = request.kind === "embed" ? statistics(request.statistics!) : null;
       const rows = await vocabRows(request.kind, request.ids, stats);
-      let factor: Float32Array;
-      let m: number;
       if ("lens" in request.factor) {
-        const matrix = lens(request.factor.lens).matrix;
-        m = d;
-        factor = request.factor.transpose ? transpose(matrix, d, d) : matrix;
-      } else {
-        requireTensorShape(request.factor, "f32", [d, null], "vocabulary factor");
-        m = request.factor.shape[1];
-        factor = request.factor.data;
+        return f32Tensor(await transportRows(rows, [request.factor.lens], request.factor.transpose), [n, d]);
       }
-      return f32Tensor(await product(rows, n, d, factor, m), [n, m]);
+      requireTensorShape(request.factor, "f32", [d, null], "vocabulary factor");
+      const m = request.factor.shape[1];
+      return f32Tensor(await product(rows, n, d, request.factor.data, m), [n, m]);
     },
     async vocabReadoutTopK(rows, k) {
       checkK(k);
@@ -1071,11 +1087,15 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       const stats = statistics(request.statistics);
       const P = request.eTilde.shape[0];
       const out = new Float32Array(request.lens.length * P);
+      // `u = (h_L − μ_L) @ K_L` for every layer at once.
+      const x = new Float32Array(request.lens.length * d);
       request.lens.forEach((handle, c) => {
-        const { layer, matrix } = lens(handle);
-        const x = Float32Array.from({ length: d }, (_, i) => request.hidden.data[layer * d + i] - request.meansOut.data[layer * d + i]);
-        const u = new Float32Array(d);
-        for (let i = 0; i < d; i += 1) for (let j = 0; j < d; j += 1) u[j] += x[i] * matrix[i * d + j];
+        const { layer } = lens(handle);
+        for (let i = 0; i < d; i += 1) x[c * d + i] = request.hidden.data[layer * d + i] - request.meansOut.data[layer * d + i];
+      });
+      const moved = await transportRows(x, request.lens, false);
+      request.lens.forEach((_, c) => {
+        const u = moved.subarray(c * d, (c + 1) * d);
         const scale = Math.sqrt(Math.max(variance(stats, u, 0), SCALE_EPS));
         for (let q = 0; q < P; q += 1) {
           let dot = 0;
@@ -1088,24 +1108,14 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
     async footprintDirections(handles, ids, statsHandle) {
       const stats = statistics(statsHandle);
       const e = await vocabRows("embed", ids, stats);
-      const out = new Float32Array(handles.length * ids.length * d);
-      for (const [c, handle] of handles.entries()) {
-        // M e_v for every v: rows e [n, d] times Mᵀ.
-        const part = await product(e, ids.length, d, transpose(lens(handle).matrix, d, d), d);
-        out.set(part, c * ids.length * d);
-      }
-      return f32Tensor(out, [handles.length, ids.length, d]);
+      // M e_v for every v and matrix: rows e [n, d] times each Mᵀ, in one submission.
+      const rows = new Float32Array(handles.length * ids.length * d);
+      handles.forEach((_, c) => rows.set(e, c * ids.length * d));
+      return f32Tensor(await transportRows(rows, handles, true), [handles.length, ids.length, d]);
     },
     async lensTransport(rows, handles, transposed) {
       requireTensorShape(rows, "f32", [handles.length, null, d], "transport rows");
-      const m = rows.shape[1];
-      const out = new Float32Array(rows.data.length);
-      for (const [c, handle] of handles.entries()) {
-        const { matrix } = lens(handle);
-        const part = await product(rows.data.subarray(c * m * d, (c + 1) * m * d), m, d, transposed ? transpose(matrix, d, d) : matrix, d);
-        out.set(part, c * m * d);
-      }
-      return f32Tensor(out, rows.shape);
+      return f32Tensor(await transportRows(rows.data, handles, transposed), rows.shape);
     },
     async batchedMatmul(a, b) {
       const [B, m, k] = a.shape;
@@ -1189,13 +1199,6 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
     },
   };
   return backend;
-}
-
-/** `[rows, cols]` → `[cols, rows]`. */
-function transpose(matrix: Float32Array, rows: number, cols: number): Float32Array {
-  const out = new Float32Array(rows * cols);
-  for (let r = 0; r < rows; r += 1) for (let c = 0; c < cols; c += 1) out[c * rows + r] = matrix[r * cols + c];
-  return out;
 }
 
 /** `1 / sqrt(mean(x²) + ε)` of the row at `offset`. */

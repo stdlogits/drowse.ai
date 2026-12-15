@@ -209,24 +209,6 @@ export async function transport(
   return out.data;
 }
 
-/** R top-k `(p, ids)` of rows `[n, d]` through `J` (`x @ Jᵀ`) or the identity. */
-export async function readR(
-  context: UnitsReadContext,
-  rows: Float32Array,
-  matrix: BlockSitesLensLayer | null,
-  k: number,
-): Promise<{ values: Float32Array; ids: Int32Array; width: number }> {
-  const x = matrix === null ? rows : await transport(context, rows, matrix, true);
-  const n = x.length / context.hiddenSize;
-  const width = Math.min(k, context.vocabSize);
-  const top = await context.backend.vocabReadoutTopK(f32Tensor(x, [n, context.hiddenSize]), width);
-  const values = new Float32Array(n * width);
-  for (let r = 0; r < n; r += 1) {
-    for (let j = 0; j < width; j += 1) values[r * width + j] = Math.exp(top.logits.data[r * width + j] - top.logSumExp.data[r]);
-  }
-  return { values, ids: top.ids.data, width };
-}
-
 /** S top-k `(z, ids)` of rows `[n, d]` (already centred) through `K` (`u = x @ K`). */
 export async function readS(
   context: UnitsReadContext,
@@ -241,7 +223,9 @@ export async function readS(
   return { values: top.z.data, ids: top.ids.data, width: top.ids.shape[1] };
 }
 
-/** Native `plan_reads` → `PendingReads.finish`: per request, one `LensReadJSON` per row. */
+/** Native `plan_reads` → `PendingReads.finish`: per request, one `LensReadJSON` per row. Each
+ *  family's live rows run as one batch: one transport through their lenses (a row per block, so
+ *  every row keeps its own matrix), one vocabulary readout and one token decode. */
 export async function readVectors(
   context: UnitsReadContext,
   requests: readonly VectorReadRequest[],
@@ -249,72 +233,149 @@ export async function readVectors(
 ): Promise<LensReadJSON[][]> {
   const weights = kindWeights(context.nLayers, context.band);
   const d = context.hiddenSize;
-  const out: LensReadJSON[][] = [];
   for (const request of requests) {
-    const layer = request.layer;
-    if (!(layer >= 0 && layer < context.nLayers)) {
-      throw new RangeError(`layer ${layer} is outside the model's ${context.nLayers} layers`);
+    if (!(request.layer >= 0 && request.layer < context.nLayers)) {
+      throw new RangeError(`layer ${request.layer} is outside the model's ${context.nLayers} layers`);
     }
-    const n = request.rows.length / d;
-    const [ws, wr] = weights[layer];
-    const half = async (
-      family: LensFamilyName,
-      weight: number,
-      unit: FamilyReadJSON["unit"],
-      run: (matrix: BlockSitesLensLayer | null) => Promise<{ values: Float32Array; ids: Int32Array; width: number }>,
-      centred: boolean,
-    ): Promise<FamilyReadJSON[]> => {
-      const lens = family === "R" ? context.r : context.s;
-      const absent = (label: string | null, why: string): FamilyReadJSON[] =>
-        Array.from({ length: n }, () => ({ family, weight: round6(weight), unit, lens: label, centred: false, tokens: [], absent: why }));
-      if (lens === null) return absent(null, context.noLens[family]);
-      let label = lensLabel(family, request.site);
-      let matrix: BlockSitesLensLayer | null;
-      try {
-        if (family === "R") {
-          ({ matrix, label } = await outputTransport(context, lens, layer, request.site));
-        } else {
-          requireLensMatrix(lens, request.site, layer);
-          matrix = await lens.matrix(request.site, layer);
-        }
-      } catch (error) {
-        if (error instanceof LensNotFittedError) return absent(label, error.message);
-        throw error;
-      }
-      const result = await run(matrix);
-      const texts = await context.tokenTexts(Array.from(result.ids.subarray(0, n * result.width)));
-      return Array.from({ length: n }, (_, row) => ({
-        family,
-        weight: round6(weight),
-        unit,
-        lens: label,
-        centred,
-        tokens: Array.from({ length: result.width }, (_, j) => {
-          const at = row * result.width + j;
-          return { token_id: result.ids[at], token: texts[at], value: round6(result.values[at]) };
-        }),
-        absent: null,
-      }));
-    };
-    const r = await half("R", wr, "probability", (matrix) => readR(context, request.rows, matrix, k), false);
-    const s = await half("S", ws, "footprint_z", async (matrix) => {
-      let x = request.rows;
-      if (request.of === "residual") {
-        const means = context.means[request.site];
-        if (means === null) throw new Error("a residual read needs the neutral means its S half centres on");
-        x = Float32Array.from(x, (value, i) => value - means[layer * d + (i % d)]);
-      }
-      return readS(context, x, matrix!, k);
-    }, request.of === "residual");
-    const depth = round6(layerDepth(layer, context.nLayers));
-    out.push(Array.from({ length: n }, (_, row) => ({
-      layer,
-      site: request.site,
-      depth,
-      of: request.of,
-      r: r[row],
-      s: s[row],
-    })));
   }
-  return out;
+
+  // ---- plan: each request's R and S halves, live (a lens matrix or the logit lens) or absent
+  interface Half {
+    readonly family: LensFamilyName;
+    readonly weight: number;
+    readonly unit: FamilyReadJSON["unit"];
+    readonly centred: boolean;
+    readonly label: string | null;
+    readonly absent: string | null;
+    /** Live only: the rows read and the lens they go through (`null`: none, the logit lens). */
+    readonly rows: Float32Array | null;
+    readonly matrix: BlockSitesLensLayer | null;
+  }
+  const plan = async (request: VectorReadRequest, family: LensFamilyName): Promise<Half> => {
+    const [ws, wr] = weights[request.layer];
+    const lens = family === "R" ? context.r : context.s;
+    const base = family === "R"
+      ? { family, weight: wr, unit: "probability" as const, centred: false }
+      : { family, weight: ws, unit: "footprint_z" as const, centred: request.of === "residual" };
+    const absent = (label: string | null, why: string): Half => ({ ...base, centred: false, label, absent: why, rows: null, matrix: null });
+    if (lens === null) return absent(null, context.noLens[family]);
+    let label = lensLabel(family, request.site);
+    let matrix: BlockSitesLensLayer | null;
+    try {
+      if (family === "R") {
+        ({ matrix, label } = await outputTransport(context, lens, request.layer, request.site));
+      } else {
+        requireLensMatrix(lens, request.site, request.layer);
+        matrix = await lens.matrix(request.site, request.layer);
+      }
+    } catch (error) {
+      if (error instanceof LensNotFittedError) return absent(label, error.message);
+      throw error;
+    }
+    let rows = request.rows;
+    if (family === "S" && request.of === "residual") {
+      const means = context.means[request.site];
+      if (means === null) throw new Error("a residual read needs the neutral means its S half centres on");
+      rows = Float32Array.from(rows, (value, i) => value - means[request.layer * d + (i % d)]);
+    }
+    return { ...base, label, absent: null, rows, matrix };
+  };
+  const halves: Record<LensFamilyName, Half[]> = { R: [], S: [] };
+  for (const request of requests) {
+    halves.R.push(await plan(request, "R"));
+    halves.S.push(await plan(request, "S"));
+  }
+
+  // ---- run: each family's live rows through their lenses, then one top-k over all of them
+  const batch = async (
+    family: LensFamilyName,
+    top: (x: Float32Array, n: number) => Promise<{ values: Float32Array; ids: Int32Array; width: number }>,
+  ): Promise<{ values: Float32Array; ids: Int32Array; width: number; first: number[] } | null> => {
+    if (halves[family].every((half) => half.absent !== null)) return null;
+    const first: number[] = [];
+    let n = 0;
+    for (const half of halves[family]) {
+      first.push(n);
+      if (half.absent === null) n += half.rows!.length / d;
+    }
+    const x = new Float32Array(n * d);
+    const moved: { at: number; rows: Float32Array; matrix: BlockSitesLensLayer }[] = [];
+    halves[family].forEach((half, i) => {
+      if (half.absent !== null) return;
+      if (half.matrix === null) x.set(half.rows!, first[i] * d);
+      else moved.push({ at: first[i], rows: half.rows!, matrix: half.matrix });
+    });
+    // One block per row: `[c, 1, d]` with each row's own matrix.
+    const blocks = moved.flatMap(({ rows, matrix }) => Array.from({ length: rows.length / d }, () => matrix));
+    if (blocks.length) {
+      const input = new Float32Array(blocks.length * d);
+      let row = 0;
+      for (const { rows } of moved) {
+        input.set(rows, row * d);
+        row += rows.length / d;
+      }
+      const out = (await context.backend.lensTransport(f32Tensor(input, [blocks.length, 1, d]), blocks, family === "R")).data;
+      row = 0;
+      for (const { at, rows } of moved) {
+        x.set(out.subarray(row * d, row * d + rows.length), at * d);
+        row += rows.length / d;
+      }
+    }
+    if (n === 0) return { values: new Float32Array(0), ids: new Int32Array(0), width: 0, first };
+    return { ...(await top(x, n)), first };
+  };
+  const rRead = await batch("R", async (x, n) => {
+    const width = Math.min(k, context.vocabSize);
+    const top = await context.backend.vocabReadoutTopK(f32Tensor(x, [n, d]), width);
+    const values = new Float32Array(n * width);
+    for (let r = 0; r < n; r += 1) {
+      for (let j = 0; j < width; j += 1) values[r * width + j] = Math.exp(top.logits.data[r * width + j] - top.logSumExp.data[r]);
+    }
+    return { values, ids: top.ids.data, width };
+  });
+  const sRead = await batch("S", async (x, n) => {
+    const embeddings = await context.embeddings();
+    const top = await context.backend.footprintTopK(f32Tensor(x, [n, d]), Math.min(k, embeddings.kept.length), embeddings.resident);
+    return { values: top.z.data, ids: top.ids.data, width: top.ids.shape[1] };
+  });
+
+  // ---- one decode for every token either family ranked
+  const reads = [rRead, sRead].filter((read) => read !== null);
+  const texts = await context.tokenTexts(reads.flatMap((read) => Array.from(read.ids)));
+  const textOf = new Map<object, number>();
+  let offset = 0;
+  for (const read of reads) {
+    textOf.set(read, offset);
+    offset += read.ids.length;
+  }
+  const records = (family: LensFamilyName, read: typeof rRead, index: number, n: number): FamilyReadJSON[] => {
+    const half = halves[family][index];
+    return Array.from({ length: n }, (_, row) => {
+      if (half.absent !== null) {
+        return { family, weight: round6(half.weight), unit: half.unit, lens: half.label, centred: false, tokens: [], absent: half.absent };
+      }
+      const base = (read!.first[index] + row) * read!.width;
+      const textBase = textOf.get(read!)!;
+      return {
+        family,
+        weight: round6(half.weight),
+        unit: half.unit,
+        lens: half.label,
+        centred: half.centred,
+        tokens: Array.from({ length: read!.width }, (_, j) => ({
+          token_id: read!.ids[base + j],
+          token: texts[textBase + base + j],
+          value: round6(read!.values[base + j]),
+        })),
+        absent: null,
+      };
+    });
+  };
+  return requests.map((request, index) => {
+    const n = request.rows.length / d;
+    const r = records("R", rRead, index, n);
+    const s = records("S", sRead, index, n);
+    const depth = round6(layerDepth(request.layer, context.nLayers));
+    return Array.from({ length: n }, (_, row) => ({ layer: request.layer, site: request.site, depth, of: request.of, r: r[row], s: s[row] }));
+  });
 }
