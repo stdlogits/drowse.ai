@@ -1,7 +1,8 @@
 // The block-sites surface on melatonin against a scripted model: the block spec read off the
 // model and its config, replays (chunking, one session, the anatomy taps and pattern capture,
 // each segment's frame as the prepared program's mask, gate scores from the last chunk, one replay
-// at a time, the activity seam), the weight and vocabulary reads, and teacher-forced scoring.
+// at a time, unit activity on drowse-core's replay reducers), the weight and vocabulary reads
+// (head grams through drowse-core's gram kernel), and teacher-forced scoring.
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
@@ -156,10 +157,36 @@ class BlockModel {
   }
 }
 
-/** `runCustomWgsl` for the product kernel: `rows [n, k] · params [k, m]` in each row's place. */
+/** `runCustomWgsl` for the product kernel (`rows [n, k] · params [k, m]` in each row's place) and
+ *  drowse-core's head-gram kernel (`G_h = M_hᵀ M_h` into the state, `M_h = γ ⊙ W_O` rows). */
 const context = {
   calls: 0,
-  async runCustomWgsl(_source, data, { shape: [rows, width], params, uniforms: [k, m, stride], workgroups }) {
+  grams: 0,
+  async runCustomWgsl(_source, data, { shape: [rows, width], params, uniforms, workgroups, state, entryPoint }) {
+    if (state !== undefined) {
+      const [heads, hd, d, flags] = uniforms;
+      assert.equal(typeof entryPoint, "string");
+      assert.ok(Array.isArray(workgroups) && workgroups.length === 3);
+      assert.deepEqual([rows, width], [heads * hd, d]);
+      assert.equal(flags & 2, 0, "an RMSNorm model's grams are not centred");
+      this.grams += 1;
+      const gamma = (flags & 1) === 1 ? params : null;
+      const out = new Float32Array(state.length);
+      for (let h = 0; h < heads; h += 1) {
+        for (let i = 0; i < hd; i += 1) {
+          for (let j = 0; j < hd; j += 1) {
+            let total = 0;
+            for (let c = 0; c < d; c += 1) {
+              const g = gamma === null ? 1 : gamma[c];
+              total += g * data[(h * hd + i) * d + c] * g * data[(h * hd + j) * d + c];
+            }
+            out[(h * hd + i) * hd + j] = total;
+          }
+        }
+      }
+      return { data: Float32Array.from(data), shape: [rows, width], state: out };
+    }
+    const [k, m, stride] = uniforms;
     assert.equal(workgroups, "per_row");
     assert.equal(stride, width);
     this.calls += 1;
@@ -218,8 +245,9 @@ try {
   assert.match((await blockSites.melatoninBlockSpec(model, { tie_word_embeddings: false })).refusal, /tied embeddings/u);
 
   const surface = (options = {}) => blockSites.melatoninBlockSitesBackend({
-    model, context, spec, unitRefusal: null, contextTokens: 16, prefillChunkSize: 2, ...options,
+    model, context, spec, unitRefusal: null, contextTokens: 16, prefillChunkSize: 2, core, ...options,
   });
+  const { activityPlan } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/replayActivity.ts");
   const sites = surface();
   const layout = anatomyTapLayout(D, spec);
 
@@ -281,58 +309,81 @@ try {
     assert.ok(model.sessions.at(-1).freed);
   }
 
-  // Unit activity runs only through drowse's replay reductions: refused without them; with them
-  // the replay runs their wire (reducers on in every forward, the anatomy and pattern reads
-  // appended), and finishing decodes the session's state slot.
-  {
-    const scales = await sites.uploadUnitScales({ dtype: "f32", shape: [L, 2 * F + H], data: new Float32Array(L * (2 * F + H)).fill(1) });
-    const activity = { spans: [{ firstRow: 0, rows: 3, firstPosition: 1 }], rowCount: 3, scales, traces: [], populationRow: null };
-    await assert.rejects(
-      sites.openReplay({ program: null, anatomyPosition: null, activity, patternLayers: null, tokenCount: 4 }),
-      (error) => error.code === "UnsupportedBlockError" && /replay reductions/u.test(error.message),
-    );
-    const decoded = [];
-    let freed = 0;
-    const reducerWire = {
-      json: JSON.stringify({ format: 1, actions: [{ op: "custom_wgsl", site: "blocks.0.mlp.act", source: "", positions: { kind: "all" } }] }),
-      buffers: [],
-      stateSlot: "drowse.activity",
-      mask: () => Uint8Array.of(1),
-      reads: () => [],
-      free() { freed += 1; },
-    };
-    const reducing = surface({
-      activity: async (input) => {
-        assert.equal(input.request.spans, activity.spans);
-        assert.equal(input.scales.length, L * (2 * F + H));
-        assert.equal((await input.grams()).length, L * H * HD * HD);
-        return {
-          unsteered: () => reducerWire,
-          steered: () => { throw new Error("unsteered replay"); },
-          decode(state) {
-            decoded.push(Array.from(state));
-            return { state: new Float32Array(L * (3 * (F + H))), traces: new Float32Array(0), population: null };
-          },
-        };
-      },
+  // Unit activity runs on drowse-core's replay reducers: the replay runs their wire (every
+  // reducer on in every forward, the anatomy reads appended after them), and finishing reads the
+  // session's state slot back as B1's peaks (value, row, rank |value|; a unit no row reached
+  // reads row −1, rank −1), traces and population, as the wire's own decoder reads it.
+  const scaleData = Float32Array.from({ length: L * (2 * F + H) }, (_, i) => 0.5 + Math.abs(value(i + 100)));
+  const traces = [{ kind: "neuron", layer: 1, index: 2 }, { kind: "head", layer: 0, index: 1 }];
+  const activityOf = (scales) => ({ spans: [{ firstRow: 0, rows: 3, firstPosition: 1 }], rowCount: 3, scales, traces, populationRow: 1 });
+  /** The reducers' wire for the test's plan, and a state slot holding a peak for every unit but
+   *  the last neuron and head of each layer. */
+  const reducerState = async () => {
+    const plan = activityPlan({
+      spec, layerCount: L, request: activityOf(null), scales: scaleData,
+      grams: new Float32Array(L * H * HD * HD), attnOutNormEps: [1e-6, 1e-6],
     });
-    const scaled = await reducing.uploadUnitScales({ dtype: "f32", shape: [L, 2 * F + H], data: new Float32Array(L * (2 * F + H)).fill(1) });
+    const wire = core.buildActivityWire(plan);
+    const state = new Float32Array(wire.stateLen);
+    const peaks = (base, width) => {
+      for (let unit = 0; unit < width; unit += 1) {
+        state[base + unit] = value(base + unit + 7) * 3;
+        state[base + width + unit] = unit === width - 1 ? 0 : 1 + (unit % 3);
+      }
+    };
+    for (let layer = 0; layer < L; layer += 1) peaks(layer * 2 * F, F);
+    for (let layer = 0; layer < L; layer += 1) peaks(L * 2 * F + layer * 2 * H, H);
+    const tracesAt = L * 2 * (F + H);
+    for (let i = 0; i < traces.length * 3 + L * (F + H); i += 1) state[tracesAt + i] = value(i + 300);
+    return { wire, state };
+  };
+  {
+    const scales = await sites.uploadUnitScales({ dtype: "f32", shape: [L, 2 * F + H], data: scaleData });
+    const { wire, state } = await reducerState();
     model.forwards.length = 0;
-    const replay = await reducing.openReplay({ program: null, anatomyPosition: 1, activity: { ...activity, scales: scaled }, patternLayers: null, tokenCount: 4 });
+    const replay = await sites.openReplay({ program: null, anatomyPosition: 1, activity: activityOf(scales), patternLayers: null, tokenCount: 4 });
     const session = model.sessions.at(-1);
     session.getState = async (slot) => {
       assert.equal(slot, "drowse.activity");
-      return Float32Array.of(7, 8);
+      return state;
     };
-    await replay.forward({ tokenIds: Int32Array.of(0, 1, 2, 3), frame: new Uint8Array(0) });
+    await replay.forward({ tokenIds: Int32Array.of(0, 1), frame: new Uint8Array(0) });
+    await replay.forward({ tokenIds: Int32Array.of(2, 3), frame: new Uint8Array(0) });
     const result = await replay.finish();
     const hooks = model.prepared.at(-1);
-    assert.equal(hooks.wire.actions[0].op, "custom_wgsl");
-    assert.ok(hooks.wire.actions.slice(1).every((action) => action.op === "read"));
-    assert.ok(model.forwards.every((entry) => entry.mask.every((on) => on === 1)));
-    assert.deepEqual(decoded, [[7, 8]]);
+    const reducers = JSON.parse(wire.json).actions;
+    assert.deepEqual(hooks.wire.actions.slice(0, reducers.length), reducers);
+    assert.ok(reducers.every((action) => action.op === "custom_wgsl"));
+    assert.ok(hooks.wire.actions.slice(reducers.length).every((action) => action.op === "read"));
+    assert.ok(model.forwards.every((entry) => entry.mask.length === hooks.wire.actions.length && entry.mask.every((on) => on === 1)));
+    assert.ok(context.grams === L, "one gram kernel per layer");
+
+    const layout = { value: 0, row: F, rank: 2 * F, headValue: 3 * F, headRow: 3 * F + H, headRank: 3 * F + 2 * H };
     assert.deepEqual(result.activity.state.shape, [L, 3 * (F + H)]);
-    assert.ok(hooks.freed && freed === 1 && session.freed);
+    const got = result.activity.state.data;
+    const decoded = wire.decode(state, 32);
+    for (const peak of decoded.top) {
+      const base = peak.layer * 3 * (F + H) + (peak.kind === "neuron" ? 0 : 3 * F);
+      const width = peak.kind === "neuron" ? F : H;
+      assert.equal(got[base + peak.index], Math.fround(peak.peak), peak.unit);
+      assert.equal(got[base + width + peak.index], peak.raw_index, peak.unit);
+      assert.equal(got[base + 2 * width + peak.index], Math.abs(Math.fround(peak.peak)), peak.unit);
+    }
+    assert.equal(decoded.top.length, L * (F - 1) + L * (H - 1));
+    for (let layer = 0; layer < L; layer += 1) {
+      const base = layer * 3 * (F + H);
+      assert.deepEqual([got[base + layout.row + F - 1], got[base + layout.rank + F - 1]], [-1, -1]);
+      assert.deepEqual([got[base + layout.headRow + H - 1], got[base + layout.headRank + H - 1]], [-1, -1]);
+    }
+    assert.deepEqual(result.activity.traces.shape, [2, 3]);
+    decoded.traces.forEach((trace, t) => near(result.activity.traces.data.subarray(t * 3, (t + 1) * 3), Array.from(trace), 0));
+    assert.deepEqual(result.activity.population.shape, [L, F + H]);
+    decoded.population.layers.forEach(({ layer, neurons, heads }) => {
+      near(result.activity.population.data.subarray(layer * (F + H), layer * (F + H) + F), Array.from(neurons), 0);
+      near(result.activity.population.data.subarray(layer * (F + H) + F, (layer + 1) * (F + H)), Array.from(heads), 0);
+    });
+    assert.ok(hooks.freed && session.freed);
+    wire.free();
   }
 
   // A steered replay: each segment's frame is the prepared program's mask (the reads appended
@@ -378,6 +429,36 @@ try {
     const [key] = Object.keys(scored.gateScores);
     assert.equal(scored.gateScores[key], gate.value([Math.fround(readValue("mlp.act", 1, 2, 0, true))]));
     wire.free();
+
+    // Steered with unit activity: the program's activity wire (the reducers ahead of its writes)
+    // takes the steering wire's place; a silent frame keeps the reducers and gate reads on and
+    // every write off.
+    const scales = await sites.uploadUnitScales({ dtype: "f32", shape: [L, 2 * F + H], data: scaleData });
+    const { wire: unsteered, state } = await reducerState();
+    model.forwards.length = 0;
+    const active = await sites.openReplay({ program: replayProgram, anatomyPosition: null, activity: activityOf(scales), patternLayers: null, tokenCount: 4 });
+    model.sessions.at(-1).getState = async () => state;
+    const opened = await active.forward({ tokenIds: Int32Array.of(0, 1, 2), frame: Uint8Array.from(prefill) });
+    await active.forward({ tokenIds: Int32Array.of(3), frame: silent });
+    const steeredResult = await active.finish();
+    const plan = activityPlan({ spec, layerCount: L, request: activityOf(null), scales: scaleData, grams: new Float32Array(L * H * HD * HD), attnOutNormEps: [1e-6, 1e-6] });
+    const activityWire = program.toActivityWire(plan, { dModel: D, layers: [0, 1].map(() => ({ headDim: HD, attnProj: true, mlpProj: true })), residualProbes: {} }, {});
+    const steeredHooks = model.prepared.at(-1);
+    assert.deepEqual(steeredHooks.wire.actions, JSON.parse(activityWire.json).actions);
+    assert.ok(steeredHooks.wire.actions.slice(0, activityWire.replayActions).every((action) => action.op === "custom_wgsl"));
+    const silentMask = model.forwards.at(-1).mask;
+    assert.deepEqual(model.forwards[0].mask, Array.from(activityWire.mask(Uint8Array.from(prefill)), Number));
+    assert.deepEqual(silentMask, Array.from(activityWire.mask(silent), Number));
+    assert.ok(silentMask.slice(0, activityWire.replayActions).every((on) => on === 1) && silentMask.includes(0));
+    assert.ok(Object.keys(opened.gateScores).length === 1);
+    assert.deepEqual(steeredResult.activity.state.data, (await (async () => {
+      const replayAgain = await sites.openReplay({ program: null, anatomyPosition: null, activity: activityOf(scales), patternLayers: null, tokenCount: 4 });
+      model.sessions.at(-1).getState = async () => state;
+      await replayAgain.forward({ tokenIds: Int32Array.of(0, 1, 2, 3), frame: new Uint8Array(0) });
+      return (await replayAgain.finish()).activity.state.data;
+    })()));
+    activityWire.free();
+    unsteered.free();
     program.free();
   }
 

@@ -12,6 +12,7 @@
 // drowse's torch loop has.
 
 import type {
+  ActivityPlan,
   GateSource,
   LayerVectors,
   MelatoninSites,
@@ -30,6 +31,9 @@ export interface SteeringProgramPort {
   reads(): ReadOp[];
   melatoninDownNeeded(): Record<number, number[]>;
   toMelatoninWire(sites: MelatoninSites, sparseDown?: SparseDown | null): SteeringWirePort;
+  /** The program's writes and gate reads after drowse-core's replay reducers (a node replay's
+   *  unit activity). */
+  toActivityWire(plan: ActivityPlan, sites: MelatoninSites, sparseDown?: SparseDown | null): SteeringWirePort & { readonly stateSlot: string };
 }
 
 /** The slice of a `MelatoninWire` a generation drives. */

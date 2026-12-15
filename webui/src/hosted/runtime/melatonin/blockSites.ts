@@ -8,9 +8,11 @@
 //   absolute position and the post-RoPE keys and query the attention rows read. A segment outside
 //   the steering positions runs every write off and every read on. Gates score from the last
 //   chunk's reads, as generation scores them.
-// - Unit activity (the per-unit peaks, traces and population over a node) needs on-device
-//   reductions, drowse's replay reducers; they plug in through `ReplayActivityReducerFactory`.
-//   Without one, an activity replay refuses.
+// - Unit activity (the per-unit peaks, traces and population over a node) runs on drowse-core's
+//   replay reducers (`replayActivity.ts`): their wire replaces the steering wire (reducers first,
+//   so they read each site before the program writes it), and the session's state slot is read
+//   back once at the end.
+// - Head write grams run drowse-core's gram kernel (`packHeadGram`) once per layer on the GPU.
 // - Static reads are host fp32/f64 over melatonin's weight reads (`neuronWeights`,
 //   `headWeights`, `normWeights`, `embedRows`, `unembedRows`), with the large products on the
 //   GPU through a tiled custom-WGSL product (`ctx.runCustomWgsl`).
@@ -50,12 +52,12 @@ import { isLocalAttentionLayer, type BlockSpec } from "../units/blockSpec";
 import type { ReplayProgram } from "../units/replayProgram";
 import type { CompiledMelatoninSteering } from "./melatoninGeneration";
 import { melatoninFailure } from "./errors";
-import type { MelatoninSites, SparseDown } from "@stdlogits/drowse/core";
+import type { ActivityPlan } from "@stdlogits/drowse/core";
+import { activityPlan, activityResult, type ReplayKernels } from "./replayActivity";
 import {
   PreparedSteering,
   type ExtraReadAction,
   type SteeringModelPort,
-  type SteeringProgramPort,
   type SteeringWirePort,
 } from "./steering";
 
@@ -82,42 +84,6 @@ export function melatoninReplayProgram(compiled: CompiledMelatoninSteering | nul
     compiled,
   };
 }
-
-// ------------------------------------------------------------------ activity seam ---
-
-/** drowse-core's activity wire (`Program.toActivityWire`, `buildActivityWire`): the replay
- *  reducers' actions first, so they read each site before the program writes it, then the
- *  program's writes and gate reads; its reductions accumulate in one session state slot.
- *  `mask(frame)` keeps the reducers and gate reads on whatever the frame. */
-export interface ActivityWirePort extends SteeringWirePort {
-  readonly stateSlot: string;
-}
-
-/** One replay's unit activity (native `_activity`) on drowse's replay reducers. */
-export interface ReplayActivityReducer {
-  /** The steered replay's wire over `program`, on melatonin's sites. */
-  steered(program: SteeringProgramPort, sites: MelatoninSites, down: SparseDown): ActivityWirePort;
-  /** The unsteered replay's wire. */
-  unsteered(): ActivityWirePort;
-  /** The B1 result (`activityStateLayout`, the traces, the population) from the state slot. */
-  decode(state: Float32Array): { state: Float32Array; traces: Float32Array; population: Float32Array | null };
-}
-
-export interface ReplayActivityInput {
-  readonly spec: BlockSpec;
-  readonly layerCount: number;
-  readonly hiddenSize: number;
-  readonly request: BlockSitesActivityRequest;
-  /** `[L, 2·dFF + H]` (`unitScalesLayout`). */
-  readonly scales: Float32Array;
-  /** Every head's write gram `[L, H, hd, hd]` (`γ_ao` applied on a sandwich block). */
-  grams(): Promise<Float32Array>;
-}
-
-export type ReplayActivityReducerFactory = (input: ReplayActivityInput) => ReplayActivityReducer | Promise<ReplayActivityReducer>;
-
-const ACTIVITY_REFUSAL =
-  "unit activity needs drowse's on-device replay reductions, which this build of the melatonin engine does not carry yet";
 
 // ------------------------------------------------------------------ block spec ---
 
@@ -286,8 +252,8 @@ export interface MelatoninBlockSitesOptions {
   readonly unitRefusal: string | null;
   readonly contextTokens: number;
   readonly prefillChunkSize: number;
-  /** drowse's replay reducers; absent, unit activity refuses. */
-  readonly activity?: ReplayActivityReducerFactory | null;
+  /** drowse-core's head-gram kernel and activity wires. */
+  readonly core: ReplayKernels;
 }
 
 /** Rows per placeholder forward of a full-vocabulary product (`[rows, V]` logits each). */
@@ -382,20 +348,41 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
     return o;
   };
   const gramCache = new Map<number, Promise<Float32Array>>();
-  /** Every head's write gram at `layer`, `[H, hd, hd]`. */
+  /** LayerNorm models centre each head's write over `d` (drowse-core's gram kernel `centred`). */
+  let centred: Promise<boolean> | null = null;
+  /** Every head's write gram at `layer`, `[H, hd, hd]`: drowse-core's gram kernel over `W_O`'s
+   *  rows `[H·hd, d]`, `γ_ao` applied on a sandwich block. */
   const layerGrams = (layer: number): Promise<Float32Array> => {
     let entry = gramCache.get(layer);
     if (!entry) {
       entry = (async () => {
         const s = requireUnits();
+        checkLayer(layer);
         const hd = s.headDim;
-        const writes = await headWrites(layer);
-        const out = new Float32Array(s.nHeads * hd * hd);
-        for (let h = 0; h < s.nHeads; h += 1) {
-          const w = writes.subarray(h * hd * d, (h + 1) * hd * d);
-          out.set(await product(w, hd, d, transpose(w, hd, d), hd), h * hd * hd);
+        const size = s.nHeads * hd * hd;
+        centred ??= normNames.has("blocks.0.ln1")
+          ? model.normWeights("blocks.0.ln1").then((norm) => norm.kind === "layer_norm")
+          : Promise.resolve(false);
+        const o = (await model.headWeights(layer, allIds(s.nHeads))).o;
+        const gamma = s.sandwich ? (await attnOutGain(layer))?.weight ?? null : null;
+        const kernel = options.core.packHeadGram(s.nHeads, hd, d, { gamma, centred: await centred });
+        try {
+          const [x, y, z] = kernel.workgroups;
+          const result = await options.context.runCustomWgsl(kernel.source, o, {
+            shape: [s.nHeads * hd, d],
+            entryPoint: kernel.entryPoint,
+            params: kernel.params,
+            uniforms: kernel.uniforms,
+            state: new Float32Array(kernel.stateLen),
+            workgroups: [x, y, z],
+          });
+          if (result.state === null || result.state.length < size) throw new Error(`the head gram kernel returned no grams at layer ${layer}`);
+          return result.state.slice(0, size);
+        } catch (error) {
+          throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+        } finally {
+          kernel.free();
         }
-        return out;
       })();
       entry.catch(() => gramCache.delete(layer));
       gramCache.set(layer, entry);
@@ -512,7 +499,6 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
     if (replayOpen) {
       throw Object.assign(new Error("The browser model is already replaying a node"), { code: "REPLAY_BUSY", status: 409, recoverable: true });
     }
-    if (request.activity !== null && !options.activity) throw new UnsupportedBlockError(ACTIVITY_REFUSAL);
     replayOpen = true;
     const tokenCount = request.tokenCount ?? capabilities.contextTokens;
     const controls = request.program?.controls.length ?? 0;
@@ -549,9 +535,9 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
         { op: "read", site: rotated(layer, "q"), tag: `pattern.${layer}.q`, positions: at(p!) },
       );
     }
-    let reducer: ReplayActivityReducer | null = null;
+    let plan: ActivityPlan | null = null;
     /** The unsteered replay's activity wire (a steered replay's belongs to its steering). */
-    let activityWire: ActivityWirePort | null = null;
+    let activityWire: SteeringWirePort | null = null;
     let stateSlot: string | null = null;
     let steering: PreparedSteering | null = null;
     let hooks: PreparedHookProgram | null = null;
@@ -573,38 +559,40 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
     let unsteeredMask: Uint8Array | null = null;
     try {
       if (request.activity !== null) {
-        reducer = await options.activity!({
+        plan = activityPlan({
           spec: s,
           layerCount: L,
-          hiddenSize: d,
           request: request.activity,
           scales: stored<Float32Array>(request.activity.scales, "unit_scales"),
-          grams: async () => stored<Float32Array>(await backend.residentHeadGrams(), "head_grams"),
+          grams: stored<Float32Array>(await backend.residentHeadGrams(), "head_grams"),
+          attnOutNormEps: await Promise.all(Array.from({ length: L }, async (_, layer) =>
+            s.sandwich ? (await attnOutGain(layer))?.eps ?? null : null)),
         });
       }
       const compiled = (request.program as MelatoninReplayProgram | null)?.compiled ?? null;
       if (compiled?.program) {
-        const active = reducer;
+        const activity = plan;
         steering = await PreparedSteering.prepare(model as unknown as SteeringModelPort, compiled.program, compiled.gates, {
           extraReads: actions,
-          ...(active === null ? {} : {
-            wire: (program: SteeringProgramPort, sites: MelatoninSites, down: SparseDown) => {
-              const wire = active.steered(program, sites, down);
+          ...(activity === null ? {} : {
+            wire: (program, sites, down) => {
+              const wire = program.toActivityWire(activity, sites, down);
               stateSlot = wire.stateSlot;
               return wire;
             },
           }),
         });
         hooks = steering.hooks as unknown as PreparedHookProgram;
-      } else if (reducer !== null) {
-        activityWire = reducer.unsteered();
-        stateSlot = activityWire.stateSlot;
-        const body = JSON.parse(activityWire.json) as { actions: unknown[] };
+      } else if (plan !== null) {
+        const wire = options.core.buildActivityWire(plan);
+        activityWire = wire;
+        stateSlot = wire.stateSlot;
+        const body = JSON.parse(wire.json) as { actions: unknown[] };
         const wireActions = body.actions.length;
         body.actions.push(...actions);
-        hooks = model.prepareHooksFromWire(JSON.stringify(body), activityWire.buffers);
+        hooks = model.prepareHooksFromWire(JSON.stringify(body), wire.buffers);
         unsteeredMask = new Uint8Array(wireActions + actions.length).fill(1);
-        unsteeredMask.set(activityWire.mask(new Uint8Array(0)));
+        unsteeredMask.set(wire.mask(new Uint8Array(0)));
       } else if (actions.length > 0) {
         hooks = model.prepareHooksFromWire(JSON.stringify({ format: 1, actions }), []);
       }
@@ -687,7 +675,9 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
         open = false;
         try {
           if (fed !== tokenCount) throw new Error(`REPLAY_INCOMPLETE: ${fed} of ${tokenCount} positions were fed`);
-          const activity = reducer === null ? null : reducer.decode(await session!.getState(stateSlot!));
+          const activity = request.activity === null
+            ? null
+            : activityResult(await session!.getState(stateSlot!), s, L, request.activity);
           let patterns: BlockSitesResident<"pattern_capture"> | null = null;
           if (patternLayers.length > 0 && p !== null) {
             patterns = resident("pattern_capture", [patternLayers.length, KV, p + 1, hd], {

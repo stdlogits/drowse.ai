@@ -14,8 +14,7 @@
 // The units members (anatomy, activity, attention patterns, unit reads) run on the block-sites
 // surface over the loaded model (`melatoninBlockSitesBackend`), through a units service whose
 // program source also gives the compiler its unit atoms; a model without unit sites keeps the
-// core pack's unit source for steering. Unit activity needs drowse's replay reducers
-// (`replayActivity`).
+// core pack's unit source for steering. Unit activity runs on drowse-core's replay reducers.
 //
 // Not served yet, and refused in their own words: live lens and SAE readouts and measurement
 // envelopes.
@@ -54,11 +53,11 @@ import {
   melatoninBlockSitesBackend,
   melatoninBlockSpec,
   melatoninReplayProgram,
-  type ReplayActivityReducerFactory,
 } from "./blockSites";
 import { BrowserUnitsService, type UnitsNodeReplayPort } from "../units/unitsService";
 import { sTokenResolver } from "../units/packSource";
 import { scoreSequences, type SequenceScoringRequest } from "./sequenceScoring";
+import { loadDrowseCore } from "../drowseCore";
 import type { ProbeRequest } from "@stdlogits/drowse/webui/lib/types";
 
 /** The slice of a `MelatoninRuntime` the backend drives (a test hands in a scripted one). */
@@ -93,8 +92,6 @@ export interface MelatoninBackendOptions {
   authoringRequest?(context: MelatoninAuthoringContext): Promise<unknown>;
   /** After a fitting request: reinstall what it changed (the new compiler, when it did). */
   refreshAfterAuthoring?(context: MelatoninAuthoringContext): Promise<BrowserFeasibilityCorePackCompiler | void>;
-  /** drowse's on-device replay reductions for unit activity; without them activity refuses. */
-  replayActivity?: ReplayActivityReducerFactory | null;
   onUnload?(): void;
   now?: () => number;
   createId?: (kind: "generation" | "node") => string;
@@ -140,7 +137,7 @@ export class MelatoninBackend implements BrowserModelBackend {
       };
       const instruments = this.options.instrumentsFor?.(request, compiler, resolver);
       const blockSites = runtime.model !== undefined && runtime.context !== undefined
-        ? await melatoninBlockSites(runtime as MelatoninBackendRuntime & Pick<MelatoninRuntime, "model" | "context">, this.options.replayActivity ?? null)
+        ? await melatoninBlockSites(runtime as MelatoninBackendRuntime & Pick<MelatoninRuntime, "model" | "context">)
         : null;
       throwIfAborted(request.signal);
       this.blockSitesBackend = blockSites;
@@ -450,7 +447,6 @@ function watchDevice(runtime: MelatoninBackendRuntime, request: BrowserModelLoad
  *  and melatonin's sites, or the refusal of a model without unit sites. */
 async function melatoninBlockSites(
   runtime: MelatoninBackendRuntime & Pick<MelatoninRuntime, "model" | "context">,
-  activity: ReplayActivityReducerFactory | null,
 ): Promise<BrowserBlockSitesBackend> {
   const { spec, refusal } = await melatoninBlockSpec(runtime.model, runtime.modelConfig ?? {});
   return melatoninBlockSitesBackend({
@@ -460,7 +456,7 @@ async function melatoninBlockSites(
     unitRefusal: refusal,
     contextTokens: runtime.maxSequence,
     prefillChunkSize: runtime.prefillChunkSize,
-    activity,
+    core: await loadDrowseCore(),
   });
 }
 
