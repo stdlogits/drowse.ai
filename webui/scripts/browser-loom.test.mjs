@@ -1154,8 +1154,19 @@ try {
     const bare = new BrowserInstrumentRuntime({
       ...replayCompiler,
       instrumentDescriptor: () => ({ jlens: null, sae: null }),
+      instrumentRegistry: () => ({ offersPack: () => true }),
       sessionModelId: () => "qwen35-2b-base",
     });
+    // A model whose catalog entry ships no R-lens pack says so instead of asking for one.
+    const unpublished = new BrowserInstrumentRuntime({
+      ...replayCompiler,
+      instrumentDescriptor: () => ({ jlens: null, sae: null }),
+      instrumentRegistry: () => ({ offersPack: () => false }),
+      sessionModelId: () => "gpt2-base",
+    });
+    await assert.rejects(Promise.resolve().then(() => unpublished.request({
+      service: "instruments", method: "tokenReadout", args: ["lens", branchA.id, 0, {}],
+    }, () => null)), (error) => error.code === "LensNotFittedError" && error.status === 404 && error.message === "gpt2-base ships no R-lens pack");
     for (const [family, options, code, text] of [
       ["lens", { topK: 1, layers: "all" }, "LensNotFittedError", "no R-family lens is selected for qwen35-2b-base"],
       ["lens", {}, "LensNotFittedError", "install the model's R lens pack"],

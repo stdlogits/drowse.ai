@@ -70,9 +70,9 @@ export interface SlensModelPort {
 }
 
 /** Native `LensNotFittedError` for an S use with no S lens (404), or one without an `out` site. */
-export function requireSLens(packs: Pick<UnitsPackSource, "lens">, modelId: string): NonNullable<ReturnType<UnitsPackSource["lens"]>> {
+export function requireSLens(packs: Pick<UnitsPackSource, "lens" | "offersPack">, modelId: string): NonNullable<ReturnType<UnitsPackSource["lens"]>> {
   const lens = packs.lens("S");
-  if (lens === null) throw new LensNotFittedError(noLensText("S", modelId));
+  if (lens === null) throw new LensNotFittedError(noLensText("S", modelId, packs.offersPack?.("slens") ?? true));
   if (!lens.sites.includes("out")) {
     throw new LensNotFittedError(
       `this S lens has no 'out' site (it holds: ${lens.sites.join(", ") || "none"}); fit or fetch a S lens that carries out`,

@@ -849,6 +849,42 @@ try {
     );
   });
 
+  test("a unit read on a model that ships no lens or units packs says so as written", async () => {
+    const { compilerUnitsPackSource, unpublishedPacksError } = await server.ssrLoadModule("/src/hosted/runtime/units/packSource.ts");
+    const registry = (offered, installed = {}) => ({
+      modelName: "GPT-2 Base (124M)",
+      offersPack: (kind) => offered.includes(kind),
+      lensIdentity: (family) => (family === "S" && installed.slens ? "slens-identity" : null),
+      unitsPack: () => (installed.units ? { dModel: 2, nullRank: 1 } : null),
+      embeddingStatistics: async () => { throw new Error("the registry's embedding statistics were read"); },
+      unitsLayer: async () => { throw new Error("the registry's units layer was read"); },
+    });
+    const none = unpublishedPacksError(registry([]));
+    assert.equal(none.message, "GPT-2 Base (124M) ships no lens or units packs, so a unit's writes and reads aren't available on it. Its units' activity and steering still work.");
+    assert.deepEqual({ code: none.code, status: none.status, recoverable: none.recoverable }, { code: "UNIT_READS_UNPUBLISHED", status: 422, recoverable: false });
+    assert.equal(userErrors.userFacingError(none, "This could not be read. Try again."), none.message);
+    assert.match(unpublishedPacksError(registry(["jlens", "units"])).message, /ships no S-lens pack, so/u);
+    assert.match(unpublishedPacksError(registry(["jlens", "slens"])).message, /ships no units pack, so/u);
+    assert.equal(unpublishedPacksError(registry(["jlens", "slens", "units"])), null);
+
+    const source = (packs) => compilerUnitsPackSource(() => ({ instrumentRegistry: () => packs }), "gpt2-base", new AbortController().signal);
+    const bare = source(registry([]));
+    for (const read of [() => bare.embeddingStatistics(), () => bare.headKeptIds(), () => bare.layerArtifacts(0, "reads"), () => bare.nullProjection(new Float32Array(2))]) {
+      await assert.rejects(read(), { code: "UNIT_READS_UNPUBLISHED", message: none.message });
+    }
+    // Offered but not installed: the install refusal, as before.
+    const offered = source(registry(["jlens", "slens", "units"]));
+    await assert.rejects(offered.headKeptIds(), { code: "UNITS_PACK_UNAVAILABLE", status: 409 });
+    await assert.rejects(offered.embeddingStatistics(), /the registry's embedding statistics were read/u);
+    assert.deepEqual([bare.offersPack("jlens"), offered.offersPack("slens")], [false, true]);
+
+    // A lens-absent reason names the pack to install only where the catalog offers one.
+    const { noLensText } = await server.ssrLoadModule("/src/hosted/runtime/units/referenceContext.ts");
+    assert.equal(noLensText("R", "gpt2-base", false), "gpt2-base ships no R-lens pack");
+    assert.equal(noLensText("S", "gpt2-base", false), "gpt2-base ships no S-lens pack");
+    assert.equal(noLensText("S", "gemma3-1b-instruct"), "no S-lens is installed for gemma3-1b-instruct (install the model's S lens pack)");
+  });
+
   test("generic worker failures preserve actionable stale-sampler recovery", () => {
     for (const code of [undefined, "WORKER_OPERATION_FAILED", "WORKER_REQUEST_FAILED"]) {
       assert.equal(userErrors.userFacingError({

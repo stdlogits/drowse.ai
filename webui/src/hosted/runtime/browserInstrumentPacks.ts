@@ -14,7 +14,7 @@ import type {
   BrowserFittingLayerCentroids,
 } from "../fitting/coordinator";
 import { verifiedSaeDescriptionSource, type SaeDescriptionSource } from "@stdlogits/drowse/webui/lib/saeDescriptions";
-import type { CatalogFile } from "@stdlogits/drowse/webui/lib/runtime/contracts";
+import type { CatalogFile, CatalogInstrumentPack } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import { packFileResidency, packInstallFiles } from "./optionalPackCompatibility";
 
 const LOCAL_SAE_V1_KEYS = [
@@ -553,6 +553,16 @@ export class BrowserInstrumentRegistry {
       slens: this.slens !== null,
       units: this.units !== null,
     };
+  }
+
+  /** Whether this model's catalog entry offers a `kind` pack, installed or not. */
+  offersPack(kind: CatalogInstrumentPack["kind"]): boolean {
+    return this.loadRequest.variant.packs.some((pack) => pack.kind === kind);
+  }
+
+  /** The model's name as the catalog shows it. */
+  get modelName(): string {
+    return this.loadRequest.model.displayName;
   }
 
   // ---------------------------------------------------------------- lens layers ---
