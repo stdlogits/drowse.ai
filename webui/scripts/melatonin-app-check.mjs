@@ -21,12 +21,21 @@
 // to the report. browser-runtime/melatonin_app_compile_reference.py then loads that archive in
 // native drowse (its --core beside the model's core pack files) under the archive's
 // model_fingerprint, and reports native's capture identity for it beside the recorded one.
+//
+// --probe SELECTOR:NAME (repeatable) attaches those probes in place of the default one;
+// --envelopes keeps every submit's measurement envelopes (each token's and the reply's
+// aggregate); --native ID=FILE compares them with melatonin_app_compile_reference.py --measure's
+// for the same model, prompt, probes and expressions: per token while the ids agree, each probe's
+// geometry reading field by field (labels exactly, numbers to 1e-3 relative above 1 and absolute
+// below), its rounded score, the reading's field order, and the aggregate (repeatable: several
+// references for one model compare each). --manifold ID=FILE installs a fitted archive (the --fit
+// output) as the local manifold local/NAME for that model, so a probe can attach to it.
 
 import { generateKeyPairSync, sign } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
-import { dirname, extname, resolve, sep } from "node:path";
+import { basename, dirname, extname, resolve, sep } from "node:path";
 import { createServer as createViteServer } from "vite";
 import { catalogRuntimeLockModels } from "./hosted-runtime-identity.mjs";
 import { launchReleaseToolContext, releaseToolGpuArgs } from "./release-tool-storage-quota.mjs";
@@ -107,6 +116,12 @@ const server = createHttpServer(async (request, response) => {
       response.end("<!doctype html><meta charset=utf-8><link rel=icon href=data:,><title>app check</title>");
       return;
     }
+    // A local manifold archive --manifold installs, by its index in the options.
+    const local = /^\/local\/(\d+)$/u.exec(url.pathname);
+    if (local) {
+      const entry = options.manifolds[Number(local[1])];
+      return entry === undefined ? void response.writeHead(404).end() : await serveFile(request, response, entry.file);
+    }
     const match = /^\/m\/(\d+)\/(model|core|jlens)\/(.+)$/u.exec(url.pathname);
     if (match) {
       const root = selected[Number(match[1])]?.directories[match[2]];
@@ -184,7 +199,7 @@ try {
         maxTokens: options.maxTokens,
         prompt: options.prompt,
         expressions: options.expressions,
-        probe: options.probe,
+        probes: options.probes,
       });
       report.models.push(result);
       for (const item of result.cases) {
@@ -207,10 +222,17 @@ try {
         prompt: options.prompt,
         expressions: options.expressions,
         onlyExpressions: options.only,
-        probe: options.probe,
+        probes: options.probes,
+        envelopes: options.envelopes,
+        manifolds: options.manifolds.flatMap((entry, at) => entry.id === model.id ? [{ name: entry.name, url: `${origin}/local/${at}` }] : []),
       });
     } catch (error) {
       result = { model: model.id, error: String(error?.message ?? error).slice(0, 600) };
+    }
+    for (const native of options.native.filter((entry) => entry.id === model.id && !result.error)) {
+      const parity = compareEnvelopes(result, JSON.parse(await readFile(native.file, "utf8")));
+      result.envelopeParity = [...(result.envelopeParity ?? []), ...parity.map((item) => ({ ...item, native: basename(native.file) }))];
+      if (parity.some((item) => !item.pass)) failed = true;
     }
     report.models.push(result);
     print(result);
@@ -236,6 +258,85 @@ if (failed) {
 }
 console.log("melatonin app check: ok");
 
+/** The app's measurement envelopes against native's (see the header), per submit native ran. */
+function compareEnvelopes(result, native) {
+  const submits = [["unsteered", result.unsteered, native.unsteered]];
+  for (const item of result.steered ?? []) {
+    const reference = native.cases?.find((entry) => entry.expr === item.steering);
+    if (reference !== undefined) submits.push([item.steering, item, reference]);
+  }
+  return submits.map(([label, app, reference]) => {
+    const tally = { label, tokens: 0, firstDivergence: null, readings: 0, maxRel: 0, worst: null, shapeMismatches: 0, scoresMaxRel: 0, missing: 0 };
+    const appRows = app?.envelopes ?? [];
+    const nativeRows = reference?.envelopes ?? [];
+    for (let index = 0; index < Math.min(appRows.length, nativeRows.length); index += 1) {
+      if (appRows[index].token_id !== nativeRows[index].token_id) {
+        tally.firstDivergence = index;
+        break;
+      }
+      tally.tokens += 1;
+      compareEnvelope(appRows[index].measurements, nativeRows[index].measurements, tally, `token ${index}`);
+    }
+    tally.aggregate = { readings: 0, maxRel: 0, worst: null, shapeMismatches: 0, scoresMaxRel: 0, missing: 0 };
+    compareEnvelope(app?.aggregate ?? null, reference?.aggregate ?? null, tally.aggregate, "aggregate");
+    const ok = (part) => part.missing === 0 && part.shapeMismatches === 0 && part.maxRel <= 1e-3 && part.scoresMaxRel <= 1e-3;
+    tally.pass = tally.tokens > 0 && ok(tally) && ok(tally.aggregate) &&
+      (tally.firstDivergence === null || tally.firstDivergence === Math.min(appRows.length, nativeRows.length));
+    return tally;
+  });
+}
+
+function compareEnvelope(app, native, tally, where) {
+  const nativeReadings = native?.instruments?.geometry?.readings ?? {};
+  const appReadings = app?.instruments?.geometry?.readings ?? {};
+  for (const [name, reading] of Object.entries(nativeReadings)) {
+    const mine = appReadings[name];
+    if (mine === undefined) {
+      tally.missing += 1;
+      continue;
+    }
+    tally.readings += 1;
+    if (JSON.stringify(Object.keys(mine)) !== JSON.stringify(Object.keys(reading))) tally.shapeMismatches += 1;
+    compareValue(mine, reading, tally, `${where} ${name}`);
+    const score = native.scores?.[name];
+    if (score !== undefined) {
+      const rel = relative(app.scores?.[name], score);
+      if (!(rel <= tally.scoresMaxRel)) tally.scoresMaxRel = rel;
+    }
+  }
+}
+
+function compareValue(mine, reference, tally, path) {
+  if (Array.isArray(reference)) {
+    if (!Array.isArray(mine) || mine.length !== reference.length) {
+      tally.shapeMismatches += 1;
+      return;
+    }
+    reference.forEach((value, index) => compareValue(mine[index], value, tally, `${path}[${index}]`));
+  } else if (reference !== null && typeof reference === "object") {
+    if (mine === null || typeof mine !== "object") {
+      tally.shapeMismatches += 1;
+      return;
+    }
+    for (const [key, value] of Object.entries(reference)) compareValue(mine[key], value, tally, `${path}.${key}`);
+  } else if (typeof reference === "number") {
+    const rel = relative(mine, reference);
+    if (!(rel <= tally.maxRel)) {
+      tally.maxRel = rel;
+      tally.worst = `${path}: ${mine} vs ${reference}`;
+    }
+  } else if (mine !== reference) {
+    tally.shapeMismatches += 1;
+  }
+}
+
+function relative(mine, reference) {
+  if (typeof mine !== "number") return Number.POSITIVE_INFINITY;
+  // Relative error above 1, absolute below: geometry's fractions, probabilities and whitened
+  // coordinates are unit-scale, and a near-zero one has no relative scale of its own.
+  return Math.abs(mine - reference) / Math.max(Math.abs(reference), 1);
+}
+
 function print(result) {
   if (result.error) {
     console.log(`${result.model}: ERROR ${result.error}`);
@@ -256,6 +357,14 @@ function print(result) {
     const fork = result.fork;
     console.log(
       `  fork at ${fork.at} onto ${fork.alt}: ${fork.ok ? `prefix ${fork.prefixKept ? "kept" : "LOST"}, alternative ${fork.altAt ? "placed" : "MISSING"}: ${JSON.stringify(fork.text)}` : `${fork.code}: ${fork.message}`}`,
+    );
+  }
+  for (const item of result.envelopeParity ?? []) {
+    const part = (tally) => `${tally.readings} readings err ≤ ${tally.maxRel.toExponential(1)}, scores err ≤ ${tally.scoresMaxRel.toExponential(1)}` +
+      `${tally.shapeMismatches ? `, ${tally.shapeMismatches} shape ≠` : ""}${tally.missing ? `, ${tally.missing} MISSING` : ""}`;
+    console.log(
+      `  envelopes ${item.label} (${item.native}): ${item.pass ? "ok" : "FAILED"} tokens = ${item.tokens}${item.firstDivergence === null ? "" : ` (ids part at ${item.firstDivergence})`}, ` +
+      `${part(item)}; aggregate ${part(item.aggregate)}${item.worst ? `; worst ${item.worst}` : ""}`,
     );
   }
   if (result.spanned) {
@@ -295,7 +404,8 @@ async function nativeManifoldDetail(folder) {
     is_discover: manifest.fit_mode !== "authored",
     domain: manifest.domain ?? {},
     domain_label: "",
-    intrinsic_dim: 0,
+    // An authored manifold's dimension is its nodes' coordinates' (a discovered one has none yet).
+    intrinsic_dim: manifest.fit_mode === "authored" ? manifest.nodes[0]?.coords?.length ?? 0 : 0,
     min_nodes: null,
     node_count: manifest.nodes.length,
     node_labels: manifest.nodes.map((node) => node.label),
@@ -345,7 +455,8 @@ async function serveFile(request, response, path) {
 
 function parseArguments(argv) {
   const parsed = {
-    spec: null, catalog: null, models: [], expressions: [], out: null, channel: "chromium", compile: false, only: false, probe: null,
+    spec: null, catalog: null, models: [], expressions: [], out: null, channel: "chromium", compile: false, only: false, probes: [],
+    envelopes: false, native: [], manifolds: [],
     fit: null, fitOut: null,
     timeoutMs: 1_200_000, maxTokens: 24, prompt: "Write one sentence about the sea.",
   };
@@ -362,9 +473,18 @@ function parseArguments(argv) {
     } else if (flag === "--compile") {
       parsed.compile = true;
       index -= 1;
+    } else if (flag === "--envelopes") {
+      parsed.envelopes = true;
+      index -= 1;
     } else if (flag === "--probe") {
       const [selector, name] = value.split(":");
-      parsed.probe = { selector, name: name ?? selector };
+      parsed.probes.push({ selector, name: name ?? selector });
+    } else if (flag === "--native") {
+      const [id, file] = value.split("=");
+      parsed.native.push({ id, file: resolve(file) });
+    } else if (flag === "--manifold") {
+      const [id, file] = value.split("=");
+      parsed.manifolds.push({ id, file: resolve(file), name: basename(file, ".drowse") });
     }
     else if (flag === "--out") parsed.out = resolve(value);
     else if (flag === "--fit") parsed.fit = resolve(value);

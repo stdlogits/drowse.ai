@@ -32,6 +32,15 @@ pack is refused here until it is refit.
 
 Each expression is then composed (``session.steering``) and, unless ``--no-decode``, decoded
 greedily on the oracle, beside one unsteered decode. Nothing here writes outside --home.
+
+``--measure`` records what each decode measured, as the app check's ``--envelopes`` does: every
+token's ``scope: "token"`` measurement envelope (native's live geometry, through a live-scores
+token consumer) and the reply's ``scope: "aggregate"`` one, for the probes ``--probe`` attached
+(repeatable). ``--manifold`` loads a fitted archive beside the pack's (an app-fitted curved one,
+say); native takes one model fingerprint, so its fits and the pack's are read in separate runs.
+``--accept-recorded-captures`` loads fits whose recorded capture identity native
+cannot reproduce (a pack fitted before capture version 4) as current: measurement parity reads the
+fitted geometry, which the capture identity does not change, so only use it for that.
 """
 
 from __future__ import annotations
@@ -55,9 +64,14 @@ parser.add_argument("--out", type=pathlib.Path, required=True)
 parser.add_argument("--chat", action="store_true")
 parser.add_argument("--prompt", default="Write one sentence about the sea.")
 parser.add_argument("--max-tokens", type=int, default=24)
-parser.add_argument("--probe", default=None, help="SELECTOR:NAME attached before composing")
+parser.add_argument("--probe", action="append", default=[], help="SELECTOR:NAME attached before composing (repeatable)")
+parser.add_argument("--measure", action="store_true", help="record each decode's measurement envelopes")
+parser.add_argument("--manifold", action="append", type=pathlib.Path, default=[],
+                    help="a fitted .drowse archive (the app check's --fit output) loaded beside the pack's, as local/NAME")
+parser.add_argument("--accept-recorded-captures", action="store_true",
+                    help="treat every fit's recorded capture identity as current (measurement parity only)")
 parser.add_argument("--no-decode", action="store_true")
-parser.add_argument("expressions", nargs="+")
+parser.add_argument("expressions", nargs="*")
 args = parser.parse_args()
 
 args.home.mkdir(parents=True, exist_ok=True)
@@ -92,6 +106,13 @@ for archive in sorted((args.core / "manifolds" / str(args.context)).glob("*.drow
             if name.endswith(".safetensors") and stem.startswith("_z"):
                 encoded = stem[2:]
                 model_ids.add(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode())
+for archive in args.manifold:
+    with zipfile.ZipFile(archive) as bundle:
+        for name in bundle.namelist():
+            if name.startswith("manifolds/"):
+                target = args.home / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(bundle.read(name))
 if len(model_ids) != 1:
     raise SystemExit(f"the pack's fits name {sorted(model_ids)}, not one model")
 model_id = model_ids.pop()
@@ -213,9 +234,14 @@ for pair in sorted((args.home / "manifolds").glob("*/*/_z*.json")):
         "current": native.matches(recorded.get("capture_version"), recorded.get("capture_sha256")),
     }
 report |= {"model_id": model_id, "fingerprint": args.fingerprint, "build_s": round(time.time() - started, 1), "cases": []}
-if args.probe:
-    selector, name = args.probe.split(":")
-    report["probe"] = session._roster.attach(selector, as_name=name)
+if args.accept_recorded_captures:
+    from drowse.fit.pipeline import CaptureIdentity  # noqa: E402
+
+    CaptureIdentity.matches = lambda _self, _version, _digest: True
+report["probes"] = {}
+for item in args.probe:
+    selector, name = item.split(":")
+    report["probes"][name] = session._roster.attach(selector, as_name=name)
 
 
 def decode():
@@ -227,6 +253,16 @@ def decode():
     if args.chat:
         kwargs["thinking"] = False
     steps = []
+    events = []
+    if args.measure:
+        from drowse.generation.token_callback import TokenConsumer, TokenConsumerOptions
+
+        kwargs["on_token"] = TokenConsumer(
+            lambda event: events.append({
+                "raw_index": event.raw_index, "token_id": event.token_id, "measurements": event.measurements,
+            }),
+            TokenConsumerOptions(live_scores=True),
+        )
 
     def top(_module, _args, _kwargs, out):
         logprobs = torch.log_softmax(out.logits[0, -1].detach().float(), dim=-1)
@@ -238,12 +274,13 @@ def decode():
         result = session.generate(args.prompt, **kwargs)
     finally:
         handle.remove()
-    return [int(t) for t in result.first.tokens], result.first.text, steps
+    measured = {"envelopes": events, "aggregate": result.first.measurements} if args.measure else {}
+    return [int(t) for t in result.first.tokens], result.first.text, steps, measured
 
 
 if not args.no_decode:
-    tokens, text, steps = decode()
-    report["unsteered"] = {"tokens": tokens, "text": text, "steps": steps}
+    tokens, text, steps, measured = decode()
+    report["unsteered"] = {"tokens": tokens, "text": text, "steps": steps, **measured}
 for expression in args.expressions:
     case = {"expr": expression}
     try:
@@ -251,9 +288,10 @@ for expression in args.expressions:
             program = session._steering.plan.program
             case["program_json"] = None if program is None else program.to_json()
             if not args.no_decode:
-                case["tokens"], case["text"], case["steps"] = decode()
+                case["tokens"], case["text"], case["steps"], measured = decode()
+                case |= measured
     except Exception as error:  # noqa: BLE001 - recorded per case
         case["error"] = f"{type(error).__name__}: {error}"[:600]
     report["cases"].append(case)
-    print(json.dumps({key: value for key, value in case.items() if key not in ("program_json", "steps")})[:400], flush=True)
-args.out.write_text(json.dumps(report, indent=1))
+    print(json.dumps({key: value for key, value in case.items() if key not in ("program_json", "steps", "envelopes", "aggregate")})[:400], flush=True)
+args.out.write_text(json.dumps(report, indent=1, default=str))

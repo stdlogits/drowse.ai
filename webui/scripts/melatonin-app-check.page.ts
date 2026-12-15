@@ -31,9 +31,14 @@ export interface AppCheckSettings {
   readonly prompt: string;
   /** Extra expressions to try besides the ones picked from the core pack. */
   readonly expressions: readonly string[];
-  /** Run only `expressions` (with `probe` attached), not the ones picked from the core pack. */
+  /** Run only `expressions` (with `probes` attached), not the ones picked from the core pack. */
   readonly onlyExpressions?: boolean;
-  readonly probe?: { selector: string; name: string } | null;
+  /** The probes attached before the submits (default: one on the picked two-pole manifold). */
+  readonly probes?: readonly { selector: string; name: string }[];
+  /** Keep every submit's measurement envelopes (each token's and the reply's aggregate). */
+  readonly envelopes?: boolean;
+  /** Fitted archives installed as local manifolds (`local/NAME`) before the load. */
+  readonly manifolds?: readonly { name: string; url: string }[];
 }
 
 interface Outcome {
@@ -83,6 +88,29 @@ function fitRepository(detail: ManifoldInfo): BrowserManifoldArtifactPort & { in
   return repository;
 }
 
+/** A local manifold repository holding fitted archives as installed local manifolds. */
+async function archiveRepository(entries: readonly { name: string; url: string }[]): Promise<BrowserManifoldArtifactPort> {
+  const archives = new Map<string, Blob>();
+  for (const entry of entries) {
+    const response = await fetch(entry.url);
+    if (!response.ok) throw new Error(`${entry.url}: HTTP ${response.status}`);
+    archives.set(`manifolds/local/${entry.name}`, await response.blob());
+  }
+  return {
+    async request(request) {
+      if (request.service === "manifolds" && request.method === "drowseArchiveList") {
+        return { packs: [...archives.keys()].map((id) => ({ id, installedAt: 1 })) };
+      }
+      if (request.service === "manifolds" && request.method === "drowseArchiveExport") {
+        return archives.get(String(request.args[0])) ?? null;
+      }
+      throw Object.assign(new Error(`app check repository: ${request.service}.${request.method}`), {
+        code: "ARTIFACT_REPOSITORY_INVALID", status: 409, recoverable: true,
+      });
+    },
+  };
+}
+
 async function fetchArtifact(base: string, kind: string, manifest: CatalogFile): Promise<BrowserModelArtifact> {
   const response = await fetch(`${base}/${kind}/${manifest.path}`);
   if (!response.ok) throw new Error(`${kind}/${manifest.path}: HTTP ${response.status}`);
@@ -121,7 +149,10 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
   report.fetchMs = Math.round(performance.now() - fetchStart);
 
   const melatonin = await import("../src/hosted/runtime/melatonin/melatoninBackend");
-  const backend = createMelatoninBrowserModelBackend(melatonin, emptyRepository);
+  const backend = createMelatoninBrowserModelBackend(
+    melatonin,
+    settings.manifolds?.length ? await archiveRepository(settings.manifolds) : emptyRepository,
+  );
   const progress: string[] = [];
   const deviceLost: unknown[] = [];
   const request: BrowserModelLoadRequest = {
@@ -180,10 +211,13 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
     oneNode: oneNode?.node_labels ?? null, curved: curved === undefined ? null : `${curved.name} (${curved.fit_mode}, ${curved.node_count} nodes)`,
   };
 
-  const probe = await attempt("probes", "attach", [{
-    selector: settings.probe?.selector ?? twoPole.name, name: settings.probe?.name ?? "app-check",
-  }]);
-  const geometry = probe.ok ? await attempt("probes", "geometry", ["app-check"]) : null;
+  const attachments = settings.probes?.length ? settings.probes : [{ selector: twoPole.name, name: "app-check" }];
+  let probe: Outcome = { ok: true };
+  for (const item of attachments) {
+    const outcome = await attempt("probes", "attach", [{ selector: item.selector, name: item.name }]);
+    if (!outcome.ok && probe.ok) probe = outcome;
+  }
+  const geometry = probe.ok ? await attempt("probes", "geometry", [attachments[0].name]) : null;
   report.probe = {
     attach: probe.ok ? "ok" : probe,
     geometry: geometry === null ? null : geometry.ok
@@ -241,6 +275,13 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
         usage: (done as { result?: { usage?: unknown } } | undefined)?.result?.usage ?? null,
         probeScore: probeScore(tokens.at(-1) as unknown as Record<string, unknown> | undefined),
         nodeId: (await ask("tree", "get") as { nodes: { id: string }[] }).nodes.at(-1)?.id ?? null,
+        ...(settings.envelopes ? {
+          envelopes: tokens.map((event) => {
+            const value = event as unknown as { raw_index?: number | null; token_id: number | null; measurements?: unknown };
+            return { raw_index: value.raw_index ?? null, token_id: value.token_id, measurements: value.measurements ?? null };
+          }),
+          aggregate: (done as { result?: { measurements?: unknown } } | undefined)?.result?.measurements ?? null,
+        } : {}),
         ...(error === undefined ? {} : { error: JSON.stringify(error).slice(0, 300) }),
       };
     } catch (error) {
@@ -461,7 +502,7 @@ function probeScore(done: Record<string, unknown> | undefined): unknown {
 
 /** The core-pack compiler alone (no model, no device): each expression composed for melatonin as
  *  the backend composes it, with `probe` attached first, as drowse-core Program JSON. */
-export async function compile(settings: AppCheckSettings & { probe: { selector: string; name: string } | null }) {
+export async function compile(settings: AppCheckSettings) {
   const variant: ModelVariant = settings.model.variants[0];
   const core = variant.packs.find((pack) => pack.kind === "core" && pack.required)!;
   const artifacts: BrowserModelArtifact[] = [];
@@ -481,7 +522,7 @@ export async function compile(settings: AppCheckSettings & { probe: { selector: 
     legacyRuntimeIdentitySha256: settings.legacyRuntimeIdentitySha256,
     onDeviceLost: () => undefined,
   });
-  if (settings.probe !== null) compiler.attachProbe({ selector: settings.probe.selector, name: settings.probe.name });
+  for (const probe of settings.probes ?? []) compiler.attachProbe({ selector: probe.selector, name: probe.name });
   const cases = [];
   for (const expression of settings.expressions) {
     try {
