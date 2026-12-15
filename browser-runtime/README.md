@@ -399,7 +399,11 @@ per variant, `runtimeIdentity` `{model, engine}`, `runtimeIdentitySha256` and
    --release` passes once no model is pending.
 3. Refit the packs on the new identities, or keep the published packs through the legacy alias
    (their sidecars bind `legacyRuntimeIdentitySha256`; the catalog lists them under the model
-   identity). Publish refitted packs with `publish:hosted:pack`.
+   identity). Publish refitted packs with `publish:hosted:pack`. Packs fitted from native torch
+   captures carry over: gemma3-1b's whitener rebuilt from melatonin captures matches the
+   published one to 1.9e-6. Packs fitted from MLC browser captures (gpt2-base, pythia-70m-base,
+   qwen35-2b-base) do not: gpt2's differs by 5–24% in its means while melatonin's captures match
+   torch to 1.1e-6, so refit those with `build:hosted:whitener` on melatonin.
 4. Build, sign and publish the catalog at the lock's path (`build:hosted:catalog` with a sequence
    of at least 13, `sign-catalog.mjs` with the offline key, `publish:hosted:catalog`), then set
    `distribution-lock.json`'s minimum sequence and status. Commit, merge to `main`, run
