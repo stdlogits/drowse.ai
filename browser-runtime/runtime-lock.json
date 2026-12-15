@@ -4,8 +4,8 @@
   "status": "verified",
   "engine": {
     "engine": "melatonin",
-    "melatoninVersion": "0.4.3",
-    "melatoninWasmSha256": "cf32fb42bee5670eef54ab79c94252ceedbc82195e945933f26d77c0987646e4",
+    "melatoninVersion": "0.5.0",
+    "melatoninWasmSha256": "20f0dbbe0d285694b48695762eb9552262b660c1799486fb8afcc046f31aabb7",
     "drowseCoreVersion": "6.1.4",
     "drowseCoreWasmSha256": "56e20f75cba984ae10b1c946447eeaa3ca25cd55f39f586cb463ca24612fc752"
   },
