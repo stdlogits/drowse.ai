@@ -45,6 +45,7 @@ class BlockModel {
     this.forwards = [];
     this.prepared = [];
     this.sessions = [];
+    this.writeDotLayers = [];
   }
 
   sites() {
@@ -74,6 +75,15 @@ class BlockModel {
   async neuronWeights(layer, ids) {
     const rows = (kind) => Float32Array.from({ length: ids.length * D }, (_, i) => weight(kind, layer, ids[Math.floor(i / D)], i % D));
     return { dModel: D, gate: rows(1), up: rows(2), down: rows(3) };
+  }
+
+  async neuronWriteDots(layer, vectors, ids) {
+    this.writeDotLayers.push(layer);
+    const m = vectors.length / D;
+    return Float32Array.from({ length: m * ids.length }, (_, at) => {
+      const [r, n] = [Math.floor(at / ids.length), ids[at % ids.length]];
+      return Array.from({ length: D }, (_, i) => vectors[r * D + i] * weight(3, layer, n, i)).reduce((a, b) => a + b, 0);
+    });
   }
 
   async headWeights(layer, ids) {
@@ -467,8 +477,8 @@ try {
   }
 
   // Weight reads: a neuron's write (γ_mo ⊙ W_down[:, n]) and unit-norm reads (γ_mi ⊙ gate, up), a
-  // head's write (γ_ao ⊙ W_O columns, [d, hd]) and its gram, the write scores through the GPU
-  // product.
+  // head's write (γ_ao ⊙ W_O columns, [d, hd]) and its gram, the write scores and the neurons'
+  // contributions through melatonin's write dots.
   {
     const unit = [{ kind: "neuron", layer: 1, index: 2 }];
     const weights = await model.neuronWeights(1, [2]);
@@ -490,9 +500,31 @@ try {
     near((await sites.headWriteGrams([{ layer: 0, head: 1 }])).data, gram);
     const x = { dtype: "f32", shape: [1, 1, D], data: Float32Array.of(1, -1, 0.5, 2) };
     const all = await model.neuronWeights(1, [0, 1, 2]);
+    const products = context.calls;
     near((await sites.layerWriteScores(x, Int32Array.of(1))).data,
       [0, 1, 2].map((n) => Array.from({ length: D }, (_, i) => x.data[i] * mo[i] * all.down[n * D + i]).reduce((a, b) => a + b, 0)));
-    assert.ok(context.calls > 0);
+    // c_n = act_n · ((g ⊙ γ_mo) · W_down[:, n]) · r_mo at two layers at once.
+    const g = Float32Array.of(0.3, -0.7, 1.1, 0.2, -0.4, 0.9, 0.1, 1.3);
+    const act = Float32Array.of(0.5, -2, 1.5, 1, 0.25, -0.75);
+    const mlpO = Float32Array.of(1, 0.5, -0.25, 2, -1, 0.75, 0.5, 0.25);
+    const contributions = await sites.neuronContributions(
+      { dtype: "f32", shape: [2, D], data: g }, { dtype: "f32", shape: [2, F], data: act },
+      { dtype: "f32", shape: [2, D], data: mlpO }, Int32Array.of(0, 1));
+    assert.deepEqual(contributions.shape, [2, F]);
+    const expected = [];
+    for (const [l, layer] of [0, 1].entries()) {
+      const gm = (await model.normWeights(`blocks.${layer}.mlp.post_norm`)).weight;
+      const down = (await model.neuronWeights(layer, [0, 1, 2])).down;
+      const r = 1 / Math.sqrt(mlpO.subarray(l * D, (l + 1) * D).reduce((sum, v) => sum + v * v, 0) / D + 1e-6);
+      for (let n = 0; n < F; n += 1) {
+        const dot = Array.from({ length: D }, (_, i) => g[l * D + i] * gm[i] * down[n * D + i]).reduce((a, b) => a + b, 0);
+        expected.push(act[l * F + n] * dot * r);
+      }
+    }
+    near(contributions.data, expected);
+    // One write-dot read per layer, and no weight rows through the GPU product.
+    assert.deepEqual(model.writeDotLayers.slice(-3), [1, 0, 1]);
+    assert.equal(context.calls, products);
   }
 
   // Vocabulary reads: every token's logit of a residual row is lm_head over the final norm's

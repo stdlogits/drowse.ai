@@ -15,7 +15,9 @@
 // - Head write grams run drowse-core's gram kernel (`packHeadGram`) once per layer on the GPU.
 // - Static reads are host fp32/f64 over melatonin's weight reads (`neuronWeights`,
 //   `headWeights`, `normWeights`, `embedRows`, `unembedRows`), with the large products on the
-//   GPU through a tiled custom-WGSL product (`ctx.runCustomWgsl`).
+//   GPU through a tiled custom-WGSL product (`ctx.runCustomWgsl`). Products with the neurons'
+//   write vectors (contributions, write scores) run on melatonin's `neuronWriteDots`, which
+//   reads `down_proj` where it lives, so no weight comes back to the host.
 // - Full-vocabulary logits run a forward over placeholder tokens whose final norm output is
 //   patched (alpha 1, exact) with the rows: `lm_head` itself, so `W_U · x` for every token.
 //   This needs tied embeddings for the `E`-side products (every model with unit sites has them).
@@ -64,7 +66,7 @@ import {
 /** The slice of a loaded `MelatoninModel` the surface reads. */
 export type BlockSitesModelPort = Pick<
   MelatoninModel,
-  | "info" | "sites" | "normSites" | "normWeights" | "neuronWeights" | "headWeights" | "embedRows"
+  | "info" | "sites" | "normSites" | "normWeights" | "neuronWeights" | "neuronWriteDots" | "headWeights" | "embedRows"
   | "unembedRows" | "forward" | "newSession" | "prepareHooksFromWire" | "lensRead"
 >;
 
@@ -259,7 +261,7 @@ export interface MelatoninBlockSitesOptions {
 
 /** Rows per placeholder forward of a full-vocabulary product (`[rows, V]` logits each). */
 const VOCAB_FORWARD_ROWS = 64;
-/** Neurons per weight read (bounds `[n, d]` host copies of gate, up and down). */
+/** Neurons per weight read (bounds the `[n, d]` host copies of gate and up). */
 const NEURON_CHUNK = 2048;
 const SCALE_EPS = 1e-30;
 
@@ -338,6 +340,14 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       yield { first, weights: await model.neuronWeights(layer, ids) };
     }
   }
+  /** `vectors [m, d] · W_down` over every neuron at `layer` → `[m, dFF]`, on the GPU. */
+  const writeDots = async (layer: number, vectors: Float32Array): Promise<Float32Array> => {
+    try {
+      return await model.neuronWriteDots(layer, vectors, allIds(requireUnits().dFF));
+    } catch (error) {
+      throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+    }
+  };
   /** `γ_ao ⊙ W_O` of every head at `layer` as `[H·hd, d]` rows (row `h·hd + j` is column
    *  `h·hd + j` of `W_O`). */
   const headWrites = async (layer: number): Promise<Float32Array> => {
@@ -852,14 +862,10 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
       for (let l = 0; l < c; l += 1) {
         checkLayer(layers[l]);
         const g = s.sandwich ? (await mlpOutGain(layers[l]))?.weight ?? null : null;
-        // factor [d, m]: γ_mo ⊙ x_r as column r.
-        const factor = new Float32Array(d * m);
-        for (let r = 0; r < m; r += 1) for (let i = 0; i < d; i += 1) factor[i * m + r] = x.data[(l * m + r) * d + i] * (g === null ? 1 : g[i]);
-        for await (const { first, weights } of neuronChunks(layers[l])) {
-          const count = weights.down.length / d;
-          const scores = await product(weights.down, count, d, factor, m);
-          for (let n = 0; n < count; n += 1) for (let r = 0; r < m; r += 1) out[(l * m + r) * F + first + n] = scores[n * m + r];
-        }
+        // vectors [m, d]: γ_mo ⊙ x_r as row r.
+        const vectors = new Float32Array(m * d);
+        for (let r = 0; r < m; r += 1) for (let i = 0; i < d; i += 1) vectors[r * d + i] = x.data[(l * m + r) * d + i] * (g === null ? 1 : g[i]);
+        out.set(await writeDots(layers[l], vectors), l * m * F);
       }
       return f32Tensor(out, [c, m, F]);
     },
@@ -901,11 +907,8 @@ export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions):
         const gm = s.sandwich ? (await mlpOutGain(layers[l]))?.weight ?? null : null;
         const r = s.sandwich ? rmsScale(mlpO.data, l * d, d, s.rmsEps) : 1;
         const factor = Float32Array.from({ length: d }, (_, i) => g.data[l * d + i] * (gm === null ? 1 : gm[i]));
-        for await (const { first, weights } of neuronChunks(layers[l])) {
-          const count = weights.down.length / d;
-          const dots = await product(weights.down, count, d, factor, 1);
-          for (let n = 0; n < count; n += 1) out[l * F + first + n] = act.data[l * F + first + n] * dots[n] * r;
-        }
+        const dots = await writeDots(layers[l], factor);
+        for (let n = 0; n < F; n += 1) out[l * F + n] = act.data[l * F + n] * dots[n] * r;
       }
       return f32Tensor(out, [c, F]);
     },
