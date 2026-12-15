@@ -86,21 +86,21 @@ export interface UnitsPackSource {
 }
 
 /** A loom node's producing forward, as the loom renders it (`TokenReplayer.forward`). */
-export interface UnitsNodeReplay {
+export interface UnitsNodeReplay<P = StructuredHookProgramBuffers> {
   readonly forward: AnatomyForward;
   /** The program the node ran under (null: unsteered, or `steered: false`). */
-  readonly program: StructuredHookProgramBuffers | null;
+  readonly program: P | null;
   readonly steering: string | null;
   readonly canThink: boolean;
 }
 
-export interface UnitsNodeReplayPort {
+export interface UnitsNodeReplayPort<P = StructuredHookProgramBuffers> {
   /** The forward producing `rawIndex` of `nodeId` (its last row when null: the whole node). */
   nodeForward(
     nodeId: string,
     rawIndex: number | null,
     options: { steered: boolean; raw: boolean; label: string; produced: boolean },
-  ): Promise<UnitsNodeReplay>;
+  ): Promise<UnitsNodeReplay<P>>;
 }
 
 export interface BrowserUnitsServiceOptions {
