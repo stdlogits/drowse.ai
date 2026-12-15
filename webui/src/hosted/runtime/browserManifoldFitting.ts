@@ -1,5 +1,3 @@
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
 import baselinePrompts from "@stdlogits/drowse/data/baseline_prompts.json";
 import type { RuntimeProgressEvent, RuntimeServiceRequest } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import type { ExtractRequest, FitManifoldRequest, GenerateManifoldRequest } from "@stdlogits/drowse/webui/lib/types";
@@ -45,10 +43,14 @@ import {
   browserArtifactProducer,
   type BrowserArtifactProducer,
 } from "./buildProvenance";
+import type { ElicitationPrompt } from "@stdlogits/drowse/core";
 import {
   prepareActivationCaptureRows,
+  recordedCaptureMatches,
   ActivationCaptureSource,
   type CaptureRuntimePort,
+  type PreparedActivationCapture,
+  type RecordedCapture,
 } from "./activationCapture";
 import type { CaptureMessage as DrowseCaptureMessage, CaptureRow as DrowseCaptureRow } from "./generationPlan";
 import { choiceSequences } from "./choiceScoring";
@@ -60,7 +62,6 @@ import {
 import { MELATONIN_MAX_INTRINSIC_DIM } from "./capabilities";
 import { modelPackBindings } from "./packBindings";
 
-const CAPTURE_VERSION = 3;
 const LENGTH_DIRECTIVE = "Answer in one short paragraph.";
 const RESPONSE_MAX_TOKENS = 256;
 const DEFAULT_NAMESPACE = "local";
@@ -368,22 +369,20 @@ export class BrowserManifoldFitting {
       }
       return [layer, whitener] as const;
     }));
+    // Captures and fits bind the model identity (an engine release leaves them valid, as it
+    // leaves the catalog's packs valid): it is the fit's `model_fingerprint` and so what
+    // drowse-core's capture identity binds the rows to. The field names are the spool's and
+    // archive's.
+    const runtimeIdentitySha256 = context.loadRequest.variant.modelIdentitySha256;
+    const contextBindingSha256 = requireContextBinding(context.loadRequest);
     const rendered = await prepareActivationCaptureRows(
       context.runtime,
       rowsAndOffsets.rows,
       rowsAndOffsets.groupOffsets,
+      { modelFingerprint: runtimeIdentitySha256, prompts: rowsAndOffsets.prompts },
       context.signal,
     );
-    // Captures and fits bind the model identity (an engine release leaves them valid, as it
-    // leaves the catalog's packs valid); the field names are the spool's and archive's.
-    const runtimeIdentitySha256 = context.loadRequest.variant.modelIdentitySha256;
-    const contextBindingSha256 = requireContextBinding(context.loadRequest);
-    const captureSha256 = digest({
-      captureRenderSha256: rendered.captureRenderSha256,
-      captureVersion: CAPTURE_VERSION,
-      contextBindingSha256,
-      runtimeIdentitySha256,
-    });
+    const { captureSha256 } = rendered.identity;
     const hiddenSize = context.loadRequest.variant.runtimeIdentity.model.hiddenSize;
     const descriptor = {
       runtimeIdentitySha256,
@@ -412,10 +411,7 @@ export class BrowserManifoldFitting {
       runtimeIdentitySha256,
       contextBindingSha256,
       modelSourceFingerprint: browserModelSourceFingerprint(context.loadRequest),
-      captureSha256,
-      captureVersion: CAPTURE_VERSION,
-      captureRenderSha256: rendered.captureRenderSha256,
-      baselinePromptsSha256: rowsAndOffsets.baselinePromptsSha256,
+      ...rendered.identity,
       fitPolicyVersion: FIT_POLICY_VERSION,
     };
     const maxComponents = Math.min(BROWSER_FIT_LIMITS.maxRank, hiddenSize);
@@ -589,8 +585,7 @@ export class BrowserManifoldFitting {
         );
       }
       const cached = await this.profileForInstalled(
-        request.namespace,
-        canonical,
+        existing,
         storedName,
         registryName,
         context,
@@ -629,7 +624,7 @@ export class BrowserManifoldFitting {
         nodes,
       }, context);
     }
-    await this.fit({
+    const fitted = requireManifold(await this.fit({
       ...context,
       request: {
         service: "manifolds",
@@ -642,10 +637,9 @@ export class BrowserManifoldFitting {
           hyperparams: { max_dim: 1, var_threshold: 0.7 },
         }],
       },
-    });
+    }));
     const profile = await this.profileForInstalled(
-      request.namespace,
-      canonical,
+      fitted,
       storedName,
       registryName,
       context,
@@ -748,13 +742,13 @@ export class BrowserManifoldFitting {
   }
 
   private async profileForInstalled<P>(
-    namespace: string,
-    name: string,
+    detail: ManifoldInfo,
     storedName: string,
     registryName: string,
     context: BrowserManifoldFittingContext<P>,
     sae: BrowserSaeFitIdentity | null,
   ): Promise<VectorInfo | null> {
+    const { namespace, name } = detail;
     const archive = await this.artifacts.request({
       service: "manifolds",
       method: "drowseArchiveExport",
@@ -783,20 +777,21 @@ export class BrowserManifoldFitting {
       fitted.sidecarPath,
       context.signal,
     );
-    const sidecar = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(sidecarBytes)) as {
+    const sidecar = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(sidecarBytes)) as RecordedCapture & {
       fitted_layers?: unknown;
       sae_fingerprint?: unknown;
       sae_revision?: unknown;
-      capture_version?: unknown;
       fit_policy_version?: unknown;
     };
-    // A fit of another capture or fit policy is stale: a miss that refits in place.
+    // A fit of another capture or fit policy is stale: a miss that refits in place. The capture
+    // is checked as native's registry checks it on load: the manifold's rows rendered on the
+    // loaded model now against the recorded identity (a version-3 fit in its own form).
     if (
-      sidecar.capture_version !== CAPTURE_VERSION ||
       sidecar.fit_policy_version !== FIT_POLICY_VERSION ||
       sae !== null && (
         sidecar.sae_fingerprint !== sae.fingerprint || sidecar.sae_revision !== sae.revision
-      )
+      ) ||
+      !await recordedCaptureMatches(sidecar, await this.currentCapture(detail, context))
     ) return null;
     if (
       !Array.isArray(sidecar.fitted_layers) || sidecar.fitted_layers.length === 0 ||
@@ -812,6 +807,29 @@ export class BrowserManifoldFitting {
         name: storedName,
       },
     };
+  }
+
+  /** The capture a fit of `detail` makes on the loaded model now: its rows as `fit` renders them
+   *  and their identity. */
+  private async currentCapture<P>(
+    detail: ManifoldInfo,
+    context: BrowserManifoldFittingContext<P>,
+  ): Promise<PreparedActivationCapture> {
+    if (!detail.nodes || detail.nodes.length === 0) {
+      throw fittingError("BROWSER_FIT_RESULT_INVALID", "The fitted manifold has no capture corpus", 500);
+    }
+    const { rows, groupOffsets, prompts } = await this.captureRows(
+      { nodes: detail.nodes },
+      detail.template_ref,
+      context.onProgress,
+    );
+    return prepareActivationCaptureRows(
+      context.runtime,
+      rows,
+      groupOffsets,
+      { modelFingerprint: context.loadRequest.variant.modelIdentitySha256, prompts },
+      context.signal,
+    );
   }
 
   private async resolveManifold(
@@ -893,13 +911,13 @@ export class BrowserManifoldFitting {
   }
 
   private async captureRows(
-    manifold: BrowserFittableManifold,
+    manifold: { nodes: ReadonlyArray<{ label: string; statements: readonly string[]; role: string | null }> },
     templateRef: string | null,
     onProgress: (event: RuntimeProgressEvent) => void,
   ): Promise<{
     rows: DrowseCaptureRow[];
     groupOffsets: Uint32Array;
-    baselinePromptsSha256: string;
+    prompts: ElicitationPrompt[];
     template: TemplateDetail | null;
   }> {
     const template = templateRef === null
@@ -932,7 +950,11 @@ export class BrowserManifoldFitting {
     return {
       rows,
       groupOffsets,
-      baselinePromptsSha256: digest(prompts),
+      // The prompts as native's capture identity names them: the baseline strings, or each
+      // template context's turns as `{role, content}` (`TemplateContext.messages()`).
+      prompts: prompts.map((prompt) => typeof prompt === "string"
+        ? prompt
+        : (prompt as { role: string; content: string }[]).map(({ role, content }) => ({ role, content }))),
       template,
     };
   }
@@ -1772,10 +1794,6 @@ function applyRestrictedChoiceProbabilities(choices: ChoiceScore[]): void {
   };
   assign("sum_logprob", "prob_sum");
   assign("mean_logprob", "prob_mean");
-}
-
-function digest(value: unknown): string {
-  return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(value))));
 }
 
 function fittingError(code: string, message: string, status = 409): Error & {

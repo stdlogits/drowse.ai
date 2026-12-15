@@ -8,8 +8,10 @@ import type {
   PreparedCaptureRow as DrowsePreparedCaptureRow,
   ResidualCapture as DrowseResidualCapture,
 } from "./generationPlan";
+import type { ElicitationPrompt } from "@stdlogits/drowse/core";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
+import { loadDrowseCore } from "./drowseCore";
 
 const DEFAULT_CAPTURE_BATCH_ROWS = 16;
 
@@ -141,16 +143,59 @@ function validatePlan(plan: ActivationCapturePlan): ActivationCapturePlan {
   };
 }
 
+/** A fit's capture identity, drowse-core's (`crates/drowse-core/src/capture.rs`), which native
+ *  drowse computes through `drowse._core` from the same inputs, so a fit either runtime records is
+ *  current in the other when both record the same `model_fingerprint`:
+ *
+ *  - `captureRenderSha256`, the rows: the node partition, then each row's token ids and the
+ *    position its state pools at (the last content token), nodes in the fit's order and each
+ *    node's rows in corpus order, as native's `prepare_capture_rows` lays them out;
+ *  - `captureSha256`, that render bound to the model fingerprint the sidecar records (the model
+ *    identity here; native's loaded-weights fingerprint there) and nothing else, so it also keys
+ *    the activation spool;
+ *  - `baselinePromptsSha256`, the prompts the node responses answer (Python's sorted-key JSON).
+ *
+ *  The context binding is not part of it: a sidecar records it beside, as
+ *  `context_binding_sha256`. */
+export interface FitCaptureIdentity {
+  captureVersion: number;
+  captureRenderSha256: string;
+  captureSha256: string;
+  baselinePromptsSha256: string;
+}
+
+/** What a capture identity binds besides the rows: the fingerprint the fit's sidecar records as
+ *  `model_fingerprint`, and the elicitation prompts (the shared baseline set's strings, or a
+ *  template's contexts as `{role, content}` turns, as native's `context.messages()`). */
+export interface FitCaptureBinding {
+  modelFingerprint: string;
+  prompts: readonly ElicitationPrompt[];
+}
+
+/** A fit's rows rendered once: the prepared rows, their node partition and their identity. */
+export interface PreparedActivationCapture {
+  preparedRows: DrowsePreparedCaptureRow[];
+  groupOffsets: Uint32Array;
+  identity: FitCaptureIdentity;
+}
+
+/** The capture version the browser wrote before the identity moved into drowse-core: its own
+ *  digests (JSON of the render, then of that digest with the context binding and the model
+ *  identity), which no other runtime computed. Nothing writes it; `recordedCaptureMatches` still
+ *  verifies it, as native still verifies the version 3 it wrote. */
+const LEGACY_CAPTURE_VERSION = 3;
+
+/** Render a fit's rows and compute their capture identity. `groupOffsets` partitions the rows into
+ *  nodes (`[0, …, rows.length]`, strictly increasing). */
 export async function prepareActivationCaptureRows(
   runtime: CaptureRuntimePort,
   rows: DrowseCaptureRow[],
   groupOffsets: Uint32Array,
+  binding: FitCaptureBinding,
   signal?: AbortSignal,
-): Promise<{
-  preparedRows: DrowsePreparedCaptureRow[];
-  captureRenderSha256: string;
-}> {
+): Promise<PreparedActivationCapture> {
   signal?.throwIfAborted();
+  const core = await loadDrowseCore();
   const preparedRows = await runtime.prepareCaptureRows(rows);
   signal?.throwIfAborted();
   if (
@@ -162,19 +207,61 @@ export async function prepareActivationCaptureRows(
   ) {
     throw new TypeError("The Drowse capture render does not match its node partition");
   }
-  const encoded = new TextEncoder().encode(JSON.stringify({
-    schemaVersion: 1,
-    groupOffsets: [...groupOffsets],
-    rows: preparedRows.map((row) => ({
-      inputIds: row.inputIds,
-      position: row.position,
-    })),
-  }));
+  const copied = preparedRows.map((row) => ({ inputIds: [...row.inputIds], position: row.position }));
+  const nodeSizes = [...groupOffsets.subarray(1)].map((end, node) => end - groupOffsets[node]);
+  const captureRenderSha256 = core.captureRenderSha256(nodeSizes, copied);
   return {
-    preparedRows: preparedRows.map((row) => ({
-      inputIds: [...row.inputIds],
-      position: row.position,
-    })),
-    captureRenderSha256: bytesToHex(sha256(encoded)),
+    preparedRows: copied,
+    groupOffsets: groupOffsets.slice(),
+    identity: {
+      captureVersion: core.captureVersion(),
+      captureRenderSha256,
+      captureSha256: core.captureSha256(captureRenderSha256, binding.modelFingerprint),
+      baselinePromptsSha256: core.baselinePromptsSha256([...binding.prompts]),
+    },
   };
+}
+
+/** The capture a fitted sidecar records, as far as `recordedCaptureMatches` reads it. */
+export interface RecordedCapture {
+  capture_version?: unknown;
+  capture_sha256?: unknown;
+  model_fingerprint?: unknown;
+  context_binding_sha256?: unknown;
+}
+
+/** Whether a fitted sidecar's recorded capture is `capture`'s, as native drowse's
+ *  `CaptureIdentity.matches` decides: a current sidecar by its capture digest, bound to the
+ *  fingerprint it records; a version-3 one, the browser's form before the identity moved into
+ *  drowse-core, by that form recomputed from the same rows with the model and context binding it
+ *  records; any other version is stale. The caller has already matched the recorded model and
+ *  context binding to the loaded variant's. */
+export async function recordedCaptureMatches(
+  recorded: RecordedCapture,
+  capture: PreparedActivationCapture,
+): Promise<boolean> {
+  const fingerprint = recorded.model_fingerprint;
+  if (typeof fingerprint !== "string" || fingerprint.length === 0) return false;
+  if (recorded.capture_version === capture.identity.captureVersion) {
+    const core = await loadDrowseCore();
+    return recorded.capture_sha256 ===
+      core.captureSha256(capture.identity.captureRenderSha256, fingerprint);
+  }
+  if (recorded.capture_version === LEGACY_CAPTURE_VERSION) {
+    return recorded.capture_sha256 === jsonSha256({
+      captureRenderSha256: jsonSha256({
+        schemaVersion: 1,
+        groupOffsets: [...capture.groupOffsets],
+        rows: capture.preparedRows.map((row) => ({ inputIds: row.inputIds, position: row.position })),
+      }),
+      captureVersion: LEGACY_CAPTURE_VERSION,
+      contextBindingSha256: recorded.context_binding_sha256,
+      runtimeIdentitySha256: fingerprint,
+    });
+  }
+  return false;
+}
+
+function jsonSha256(value: unknown): string {
+  return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(value))));
 }

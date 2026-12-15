@@ -212,7 +212,7 @@ try {
     contextBindingSha256: "2".repeat(64),
     modelSourceFingerprint: null,
     captureSha256: "3".repeat(64),
-    captureVersion: 3,
+    captureVersion: 4,
     captureRenderSha256: "4".repeat(64),
     baselinePromptsSha256: "5".repeat(64),
     fitPolicyVersion: 2,

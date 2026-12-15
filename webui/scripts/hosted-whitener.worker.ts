@@ -23,6 +23,7 @@ import type { CaptureRow } from "../src/hosted/runtime/generationPlan";
 import {
   prepareActivationCaptureRows,
   ActivationCaptureSource,
+  type FitCaptureIdentity,
 } from "../src/hosted/runtime/activationCapture";
 import { loadBuilderRuntime, type BuilderModel } from "./melatonin-builder-runtime";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -134,12 +135,14 @@ self.postMessage({ type: "ready" });
 
 interface FittedConcept {
   manifold: BuildRequest["manifolds"][number];
-  captureRenderSha256: string;
+  /** drowse-core's capture identity, bound to the model identity: one capture for every
+   *  context (the context binding is recorded beside it, not in it). */
+  capture: FitCaptureIdentity;
   geometry: GeometryResult;
 }
 
 /** One core concept's capture and fit. The fit is the context's (its spool binds the first
- *  context); the geometry is the same in every context. */
+ *  context); the geometry and the capture identity are the same in every context. */
 async function fitCoreManifold(
   runtime: MelatoninRuntime,
   request: BuildRequest,
@@ -168,11 +171,14 @@ async function fitCoreManifold(
     }
     groupOffsets[nodeIndex + 1] = rows.length;
   }
-  const rendered = await prepareActivationCaptureRows(runtime, rows, groupOffsets);
+  const rendered = await prepareActivationCaptureRows(runtime, rows, groupOffsets, {
+    modelFingerprint: request.modelIdentitySha256,
+    prompts: request.baselinePrompts,
+  });
   const descriptor = {
     runtimeIdentitySha256: request.modelIdentitySha256,
     contextBindingSha256: context.bindingSha256,
-    captureSha256: captureSha256(request, rendered.captureRenderSha256, context.bindingSha256),
+    captureSha256: rendered.identity.captureSha256,
     layers: model.layerMap.map((layer) => ({
       layer,
       rows: rows.length,
@@ -220,7 +226,7 @@ async function fitCoreManifold(
     },
     fitSigma: false,
   }, source, progress).finally(() => fittingWorker.dispose());
-  return { manifold, captureRenderSha256: rendered.captureRenderSha256, geometry: fitted.geometry };
+  return { manifold, capture: rendered.identity, geometry: fitted.geometry };
 }
 
 /** A fitted core concept's archive in one context, returned to the builder; its digest. */
@@ -245,10 +251,7 @@ async function authorCoreManifold(
       runtimeIdentitySha256: request.modelIdentitySha256,
       contextBindingSha256: context.bindingSha256,
       modelSourceFingerprint: null,
-      captureSha256: captureSha256(request, concept.captureRenderSha256, context.bindingSha256),
-      captureVersion: 3,
-      captureRenderSha256: concept.captureRenderSha256,
-      baselinePromptsSha256: digest(request.baselinePrompts),
+      ...concept.capture,
       fitPolicyVersion: FIT_POLICY_VERSION,
     },
     geometry: concept.geometry,
@@ -262,15 +265,6 @@ async function authorCoreManifold(
   );
   if (!response.ok) throw new Error("failed to return the fitted core manifold");
   return archiveSha256;
-}
-
-function captureSha256(request: BuildRequest, captureRenderSha256: string, contextBindingSha256: string): string {
-  return digest({
-    captureRenderSha256,
-    captureVersion: 3,
-    contextBindingSha256,
-    runtimeIdentitySha256: request.modelIdentitySha256,
-  });
 }
 
 async function captureNeutralRows(
@@ -298,8 +292,4 @@ async function captureNeutralRows(
     self.postMessage({ type: "progress", completed: row + 1, total: rows });
   }
   return { rows, matrices };
-}
-
-function digest(value: unknown): string {
-  return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(value))));
 }

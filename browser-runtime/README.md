@@ -258,7 +258,11 @@ fail while the copies drift). Beside them sits the hosted starter `welcoming.det
 responses are aligned to the canonical baseline prompts, carry machine-readable
 authorship and license provenance, and contain no fitted model tensors. Each build
 fits them on melatonin itself, so every archive is bound to the model identity and
-context and to the whitener the same build writes.
+context and to the whitener the same build writes. Each fit records drowse-core's capture
+identity (capture version 4, bound to the model identity), so native drowse accepts the
+archive as current for a load that claims that fingerprint
+(`melatonin_app_compile_reference.py` does, over the q4 oracle); a pack built before version 4
+records the browser's own digests, which native cannot reproduce, until a build refits it.
 
 The SAE builder is offline developer release tooling and is never shipped as a
 hosted user feature. It renders a release

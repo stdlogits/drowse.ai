@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
+import { drowsePath } from "./drowse-package.mjs";
+
+const baselinePromptsJson = JSON.parse(
+  await readFile(drowsePath("drowse/data/baseline_prompts.json"), "utf8"),
+);
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const server = await createServer({
@@ -202,8 +209,28 @@ try {
     max_dim: 3,
     persistence_frac: 0.25,
   });
-  assert.match(packInputs[0].identity.captureSha256, /^[a-f0-9]{64}$/);
-  assert.match(packInputs[0].identity.captureRenderSha256, /^[a-f0-9]{64}$/);
+  // The capture identity is drowse-core's: the rows in node order bound to the model identity
+  // the sidecar records as model_fingerprint, the context binding beside it.
+  const fitRender = core.captureRenderSha256(
+    [2, 2],
+    [0, 1, 2, 3].map((index) => ({ inputIds: [1, 10 + index, 2], position: 2 })),
+  );
+  assert.deepEqual(
+    {
+      captureVersion: packInputs[0].identity.captureVersion,
+      captureRenderSha256: packInputs[0].identity.captureRenderSha256,
+      captureSha256: packInputs[0].identity.captureSha256,
+      baselinePromptsSha256: packInputs[0].identity.baselinePromptsSha256,
+    },
+    {
+      captureVersion: 4,
+      captureRenderSha256: fitRender,
+      captureSha256: core.captureSha256(fitRender, "a".repeat(64)),
+      baselinePromptsSha256: core.baselinePromptsSha256(baselinePromptsJson),
+    },
+  );
+  assert.equal(plans[0].descriptor.captureSha256, packInputs[0].identity.captureSha256);
+  assert.equal(packInputs[0].identity.runtimeIdentitySha256, "a".repeat(64));
   assert.equal(packInputs[0].identity.contextBindingSha256, "b".repeat(64));
   assert.equal(packInputs[0].identity.modelSourceFingerprint, "d".repeat(64));
   assert.deepEqual(packInputs[0].closure, {
@@ -310,6 +337,7 @@ try {
   );
   await monopolarExtractionCheck(BrowserManifoldFitting, coordinator, browserFittedPack);
   await saeExtractionCheck(BrowserManifoldFitting, coordinator, browserFittedPack);
+  await extractionCaptureCacheCheck(BrowserManifoldFitting, coordinator, browserFittedPack);
 
   console.log("Browser manifold fitting, generation, and extraction checks passed");
 } finally {
@@ -1196,6 +1224,95 @@ async function saeExtractionCheck(BrowserManifoldFitting, coordinator, browserFi
     }),
     (error) => error.code === "INVALID_EXTRACT_REQUEST" && /mutually exclusive/.test(error.message),
   );
+}
+
+/** An extraction reuses its cached fit only while the fit's recorded capture is the one a fit
+ *  would make now: version 4 by drowse-core's digest, version 3 (the browser's own form before
+ *  drowse-core held the identity) by that form, as native drowse still verifies the version 3 it
+ *  wrote; any other version, or other rows, refits. */
+async function extractionCaptureCacheCheck(BrowserManifoldFitting, coordinator, browserFittedPack) {
+  const harness = authoringHarness();
+  let fittedArchive = null;
+  const packInputs = [];
+  const fitting = new BrowserManifoldFitting(harness.artifacts, "browser-test", {
+    async validateFittedPack() {},
+    async loadWhiteners() {
+      return new Map([[0, { ...whitener(), mean: new Float64Array([1, 1]) }]]);
+    },
+    createCoordinator() {
+      return coordinator([[3, 4]]);
+    },
+    async buildDiscoverPack(input) {
+      harness.published.push(structuredClone(input));
+      harness.current = detailFromMerged(input);
+      return new Blob(["capture-cache-source"]);
+    },
+    async buildFittedPack(input) {
+      packInputs.push(input);
+      fittedArchive = await browserFittedPack(input);
+      return fittedArchive;
+    },
+  });
+  harness.onInstall = (archive) => {
+    if (archive === fittedArchive) harness.exported = archive;
+  };
+  const extract = () => fitting.request({
+    request: {
+      service: "profiles",
+      method: "extract",
+      args: [{ concept: "calm", namespace: "local", kind: "abstract" }, "default"],
+    },
+    loadRequest: loadRequest(),
+    runtime: harness.runtime,
+    onProgress() {},
+    signal: new AbortController().signal,
+  });
+  await extract();
+  assert.equal(packInputs.length, 1);
+  assert.equal(packInputs[0].identity.captureVersion, 4);
+  await extract();
+  assert.equal(packInputs.length, 1, "a current version-4 fit is reused");
+
+  // The same fit as the browser recorded it before version 4.
+  const statements = harness.current.nodes[0].statements.length;
+  const json = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const legacyCapture = (rows) => json({
+    captureRenderSha256: json({
+      schemaVersion: 1,
+      groupOffsets: [0, statements],
+      rows: rows.map((inputIds) => ({ inputIds, position: 1 })),
+    }),
+    captureVersion: 3,
+    contextBindingSha256: "b".repeat(64),
+    runtimeIdentitySha256: "a".repeat(64),
+  });
+  const rows = Array.from({ length: statements }, (_row, index) => [1, index + 2]);
+  const install = async (identity) => {
+    harness.exported = await browserFittedPack({
+      ...packInputs[0],
+      identity: { ...packInputs[0].identity, ...identity },
+    });
+  };
+  await install({ captureVersion: 3, captureSha256: legacyCapture(rows), captureRenderSha256: null });
+  await extract();
+  assert.equal(packInputs.length, 1, "a version-3 fit of the same rows stays current");
+  await install({ captureVersion: 3, captureSha256: legacyCapture(rows.map(([bos, id]) => [bos, id + 1])) });
+  await extract();
+  assert.equal(packInputs.length, 2, "a version-3 fit of other rows refits");
+  assert.equal(packInputs[1].identity.captureVersion, 4);
+  await install({ captureVersion: 2 });
+  await extract();
+  assert.equal(packInputs.length, 3, "an unknown capture version refits");
+  await extract();
+  assert.equal(packInputs.length, 3);
+  // The loaded model now renders the corpus to other ids (a tokenizer or template the model
+  // identity does not name): the recorded capture no longer matches.
+  const prepare = harness.runtime.prepareCaptureRows;
+  harness.runtime.prepareCaptureRows = async (captureRows) =>
+    (await prepare(captureRows)).map((row) => ({ ...row, inputIds: [7, ...row.inputIds.slice(1)] }));
+  await extract();
+  assert.equal(packInputs.length, 4, "a fit of rows the model no longer renders refits");
+  harness.runtime.prepareCaptureRows = prepare;
 }
 
 function authoringHarness() {

@@ -97,8 +97,15 @@ capture, streamed through the core's covariance accumulator. One builder,
 `browserFittedPack`, writes the pack from the core's `Manifold` and its
 provenance, as drowse writes its tensors and sidecar. The core's errors carry
 drowse's Python error class as `name` and `kind`, and the fitting worker reports
-them as `DROWSE_CORE_<KIND>`. The core is the reference: where the browser
-disagrees with it, the browser changes.
+them as `DROWSE_CORE_<KIND>`. A fit's capture identity is the core's too
+(`src/hosted/runtime/activationCapture.ts`, capture version 4): the render of its rows
+(each row's ids and pool position, in the fit's node partition) bound to the model identity
+the sidecar records as `model_fingerprint`, with the context binding recorded beside it, so a
+browser fit is current for native drowse when a load records the same fingerprint, and the
+reverse. An extraction reuses a cached fit only when its recorded capture is the one a fit
+would make now, as native's registry checks it on load; a version-3 fit, the browser's own
+form before, is checked in that form and stays current. The core is the reference: where the
+browser disagrees with it, the browser changes.
 
 A Python check that imports drowse uses the installed drowse (CI installs the
 pinned package; a dev machine has its drowse checkout), never the package's
