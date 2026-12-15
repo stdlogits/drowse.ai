@@ -3371,10 +3371,10 @@ function operationState(
 /** The model installs the accepted catalog still describes. A later catalog that rebuilds a
  *  variant's core or weights leaves the old install stale: it is not listed, so the shell
  *  downloads the variant again (stored objects are reused) rather than adding packs bound to the
- *  new model onto it. Catalog acceptance keeps installs to the catalog's closures
- *  (reclaimContentOutsideCatalog), so an install holding more than the catalog lists is narrowed
- *  there; until that has run, without a catalog, or for a variant the catalog no longer lists, the
- *  install stands, as a pack's does. */
+ *  new model onto it. Catalog acceptance narrows an install holding more than the catalog lists
+ *  to the catalog's closure and removes retired q0f32 installs (reclaimContentOutsideCatalog);
+ *  without a catalog, or for any other variant the catalog no longer lists, the install stands,
+ *  as a pack's does. */
 function modelInstallIds(
   installs: import("./contentStore").InstalledContentRecord[],
   catalog: VerifiedCatalog | null,

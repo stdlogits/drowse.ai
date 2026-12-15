@@ -1081,9 +1081,10 @@ try {
     assert.equal(status().selectedModelVariantId, null);
   });
 
-  test("catalog acceptance keeps installs to what the catalog lists and collects the rest", async () => {
+  test("catalog acceptance narrows listed installs, removes retired q0f32 ones and spares the unlisted rest", async () => {
     // The switch to melatonin: a q4 install holds its TVM library and MLC-only files beside the
-    // weights the new catalog still lists, a retired q0f32 variant and units pack are not listed.
+    // weights the new catalog still lists; a q0f32 variant is retired; an unlisted pack and an
+    // unlisted q4 variant stand, since a catalog that omits them must not cost a download.
     const optionalPack = {
       id: "smollm2-rlens-current",
       kind: "jlens",
@@ -1124,7 +1125,8 @@ try {
         { id: variant.id, kind: "model", objectHashes: [...current, library], installedAt: 1 },
         { id: "retired-q0f32", kind: "model", objectHashes: [retiredWeights, current[0]], installedAt: 2 },
         { id: optionalPack.id, kind: "pack", objectHashes: [optionalPack.files[0].sha256, strayLayer], installedAt: 3 },
-        { id: "retired-units", kind: "pack", objectHashes: ["a".repeat(64)], installedAt: 4 },
+        { id: "unlisted-units", kind: "pack", objectHashes: ["a".repeat(64)], installedAt: 4 },
+        { id: "unlisted-q4f32_1", kind: "model", objectHashes: ["9".repeat(64)], installedAt: 5 },
       ],
       collectGarbage(options) {
         collections.push(options);
@@ -1148,11 +1150,13 @@ try {
       [
         { id: variant.id, objectHashes: [...current].sort() },
         { id: optionalPack.id, objectHashes: [optionalPack.files[0].sha256] },
+        { id: "unlisted-units", objectHashes: ["a".repeat(64)] },
+        { id: "unlisted-q4f32_1", objectHashes: ["9".repeat(64)] },
       ],
     );
     // The narrowed install is the catalog's again: no download, it loads as it is.
-    assert.deepEqual(status().installedModelVariantIds, [variant.id]);
-    assert.deepEqual(status().installedPackIds, [optionalPack.id]);
+    assert.deepEqual(status().installedModelVariantIds, [variant.id, "unlisted-q4f32_1"].sort());
+    assert.deepEqual(status().installedPackIds, [optionalPack.id, "unlisted-units"].sort());
     assert.equal(status().selectedModelVariantId, null);
     assert.equal(collections.length, 1);
     const owners = new Map(collections[0].validPartialOwners.map((owner) => [`${owner.kind}:${owner.id}`, owner.objectHashes]));

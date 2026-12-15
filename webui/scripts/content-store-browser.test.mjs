@@ -363,10 +363,11 @@ try {
   console.log("content-store install merges keep concurrently fetched pack layers");
 
   // Catalog acceptance after the switch to melatonin: the q4 install keeps the weights, manifest,
-  // tokenizer and core pack the new catalog lists and drops its TVM library and MLC-only files;
-  // the retired q0f32 install and an unlisted pack go; an object a kept install shares stays; a
-  // partial download the catalog no longer owns goes and one it owns stays. It runs only while no
-  // tab holds the GPU runtime or the destructive lock.
+  // tokenizer and core pack the new catalog lists and drops its TVM library and MLC-only files; a
+  // listed pack drops a file its pack no longer lists; the retired q0f32 install goes; an unlisted
+  // pack and an unlisted q4 variant stand; an object a kept install shares stays; a partial
+  // download the catalog no longer owns goes and one it owns stays. It runs only while no tab
+  // holds the GPU runtime or the destructive lock.
   const reclaimContext = await browser.newContext();
   const reclaimPage = await reclaimContext.newPage();
   await reclaimPage.goto(origin, { waitUntil: "domcontentloaded" });
@@ -397,21 +398,23 @@ try {
     for (const name of [
       "params_shard_0.bin", "params_shard_1.bin", "tensor-cache.json", "mlc-chat-config.json",
       "tokenizer.json", "model.wasm", "vocab.json", "drowse-build.json", "core.drowse",
-      "q0f32-params_shard_0.bin", "q0f32-core.drowse", "rlens-a", "rlens-b", "units-a",
+      "q0f32-params_shard_0.bin", "q0f32-core.drowse", "rlens-a", "rlens-b", "rlens-retired",
+      "units-a", "other-q4-weights",
     ]) h[name] = await put(name);
     h["rlens-partial"] = await put("rlens-partial", { verified: false, owner: { id: "q4-rlens", kind: "pack" } });
-    h["q0f32-partial"] = await put("q0f32-partial", { verified: false, owner: { id: "q0f32", kind: "model" } });
+    h["q0f32-partial"] = await put("q0f32-partial", { verified: false, owner: { id: "gemma3-270m-instruct-q0f32", kind: "model" } });
     const q4Current = ["params_shard_0.bin", "params_shard_1.bin", "tensor-cache.json",
       "mlc-chat-config.json", "tokenizer.json", "core.drowse"].map((name) => h[name]);
     await store.registerInstall({ id: "q4", kind: "model", installedAt: 1, objectHashes: [
       ...q4Current, h["model.wasm"], h["vocab.json"], h["drowse-build.json"],
     ] });
     // The retired variant shares the tokenizer with the q4 one.
-    await store.registerInstall({ id: "q0f32", kind: "model", installedAt: 2, objectHashes: [
+    await store.registerInstall({ id: "gemma3-270m-instruct-q0f32", kind: "model", installedAt: 2, objectHashes: [
       h["q0f32-params_shard_0.bin"], h["q0f32-core.drowse"], h["tokenizer.json"],
     ] });
-    await store.registerInstall({ id: "q4-rlens", kind: "pack", installedAt: 3, objectHashes: [h["rlens-a"], h["rlens-b"]] });
+    await store.registerInstall({ id: "q4-rlens", kind: "pack", installedAt: 3, objectHashes: [h["rlens-a"], h["rlens-b"], h["rlens-retired"]] });
     await store.registerInstall({ id: "q4-units", kind: "pack", installedAt: 4, objectHashes: [h["units-a"]] });
+    await store.registerInstall({ id: "other-q4f32_1", kind: "model", installedAt: 5, objectHashes: [h["other-q4-weights"], h["tokenizer.json"]] });
     const file = (name) => ({ path: name, sha256: h[name] });
     const catalog = { document: { sequence: 13, models: [{ variants: [{
       id: "q4",
@@ -453,14 +456,16 @@ try {
   assert.equal(reclaimed.duringDownload, false);
   assert.deepEqual(reclaimed.untouched, reclaimed.before);
   assert.equal(reclaimed.idle, true);
-  assert.deepEqual(reclaimed.result.narrowed, ["q4"]);
-  assert.deepEqual(reclaimed.result.removed.sort(), ["q0f32", "q4-units"]);
+  assert.deepEqual(reclaimed.result.narrowed, ["q4", "q4-rlens"]);
+  assert.deepEqual(reclaimed.result.removed, ["gemma3-270m-instruct-q0f32"]);
   assert.deepEqual(reclaimed.result.skipped, []);
   assert.deepEqual(reclaimed.after.installs, {
     q4: [...reclaimed.q4Current].sort(),
     "q4-rlens": [reclaimed.h["rlens-a"], reclaimed.h["rlens-b"]].sort(),
+    "q4-units": [reclaimed.h["units-a"]],
+    "other-q4f32_1": [reclaimed.h["other-q4-weights"], reclaimed.h["tokenizer.json"]].sort(),
   });
-  const gone = ["model.wasm", "vocab.json", "drowse-build.json", "q0f32-params_shard_0.bin", "q0f32-core.drowse", "units-a", "q0f32-partial"];
+  const gone = ["model.wasm", "vocab.json", "drowse-build.json", "q0f32-params_shard_0.bin", "q0f32-core.drowse", "rlens-retired", "q0f32-partial"];
   for (const [name, present] of Object.entries(reclaimed.after.present)) {
     assert.equal(present, !gone.includes(name), `${name} should ${gone.includes(name) ? "be reclaimed" : "stay"}`);
   }
