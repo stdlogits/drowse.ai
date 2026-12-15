@@ -185,6 +185,5 @@ export function lockModelFor(files, {
     layerMap: Array.from({ length: layers }, (_, index) => index),
     contextProfiles,
     prefillChunkSize,
-    legacyRuntimeIdentitySha256: null,
   };
 }

@@ -18,9 +18,10 @@ try {
     LEGACY_WEBLLM_INDEXED_DB_NAMES,
     LEGACY_PRODUCT_INDEXED_DB_NAMES,
     LEGACY_WEBLLM_OPFS_DIRECTORY,
-    WEBLLM_STORAGE_RETIRED_KEY,
+    RETIRED_CATALOG_INDEXED_DB_NAME,
+    RETIRED_RUNTIME_STORAGE_KEY,
     clearOwnedRuntimeStorage,
-    retireWebLlmStorageOnce,
+    retireOldRuntimeStorageOnce,
   } = await server.ssrLoadModule("/src/hosted/runtime/legacyRuntimeStorage.ts");
 
   function opfsDirectory(entries = []) {
@@ -96,11 +97,11 @@ try {
     };
   }
 
-  test("the one-time cleanup deletes only the retired WebLLM names and keeps the app's storage", async () => {
+  test("the one-time cleanup deletes only the retired WebLLM names and catalog database and keeps the app's storage", async () => {
     const profile = populatedProfile();
     const indexedDb = indexedDbStub();
     const marker = memoryStorage({ "drowse.saved-data": "chats" });
-    assert.equal(await retireWebLlmStorageOnce({
+    assert.equal(await retireOldRuntimeStorageOnce({
       cacheStorage: profile.cacheStorage, indexedDb, storage: profile.storage, marker,
     }), true);
     assert.deepEqual(profile.deletedCaches, [...LEGACY_WEBLLM_CACHE_STORAGE_NAMES]);
@@ -112,25 +113,29 @@ try {
       "drowse-hosted-sae-descriptions-v1",
       "unrelated-app-cache",
     ]);
-    // Only WebLLM's databases: no drowse-hosted-* (runtime, sessions, catalog, artifacts, ...).
-    assert.deepEqual(indexedDb.deleted, [...LEGACY_WEBLLM_INDEXED_DB_NAMES]);
+    // WebLLM's databases and the signed catalog's; no other drowse-hosted-* (runtime, sessions,
+    // artifacts, ...).
+    assert.equal(RETIRED_CATALOG_INDEXED_DB_NAME, "drowse-hosted-catalog");
+    assert.deepEqual(indexedDb.deleted, [...LEGACY_WEBLLM_INDEXED_DB_NAMES, RETIRED_CATALOG_INDEXED_DB_NAME]);
     assert.ok(indexedDb.deleted.every((name) => !LEGACY_PRODUCT_INDEXED_DB_NAMES.includes(name)));
-    assert.ok(indexedDb.deleted.every((name) => !name.startsWith("drowse-")));
+    assert.ok(indexedDb.deleted.every((name) =>
+      !name.startsWith("drowse-") || name === RETIRED_CATALOG_INDEXED_DB_NAME
+    ));
     // TVM's OPFS store goes whole; the verified model objects, artifacts and other roots stay.
     assert.deepEqual(profile.root.removed, [{ name: LEGACY_WEBLLM_OPFS_DIRECTORY, recursive: true }]);
     assert.deepEqual([...profile.root.children.keys()], ["drowse", "unrelated"]);
     assert.deepEqual([...profile.drowse.children.keys()], ["objects", "artifacts", "fitting"]);
     assert.equal(profile.objects.children.size, 2);
     assert.equal(profile.objects.removed.length + profile.drowse.removed.length + profile.artifacts.removed.length, 0);
-    assert.match(marker.values.get(WEBLLM_STORAGE_RETIRED_KEY), /^\d{4}-\d{2}-\d{2}T/u);
+    assert.match(marker.values.get(RETIRED_RUNTIME_STORAGE_KEY), /^\d{4}-\d{2}-\d{2}T/u);
     assert.equal(marker.values.get("drowse.saved-data"), "chats");
   });
 
   test("the one-time cleanup does not run again once its marker is set", async () => {
     const profile = populatedProfile();
     const indexedDb = indexedDbStub();
-    const marker = memoryStorage({ [WEBLLM_STORAGE_RETIRED_KEY]: "2026-12-15T00:00:00.000Z" });
-    assert.equal(await retireWebLlmStorageOnce({
+    const marker = memoryStorage({ [RETIRED_RUNTIME_STORAGE_KEY]: "2026-12-15T00:00:00.000Z" });
+    assert.equal(await retireOldRuntimeStorageOnce({
       cacheStorage: profile.cacheStorage, indexedDb, storage: profile.storage, marker,
     }), false);
     assert.deepEqual(profile.deletedCaches, []);
@@ -143,7 +148,7 @@ try {
     const indexedDb = indexedDbStub();
     const marker = memoryStorage();
     const root = opfsDirectory([["drowse", opfsDirectory()]]);
-    assert.equal(await retireWebLlmStorageOnce({
+    assert.equal(await retireOldRuntimeStorageOnce({
       cacheStorage: { async keys() { return ["drowse-hosted-precache-v2-x/"]; }, async delete(name) { deleted.push(name); return true; } },
       indexedDb,
       storage: { async getDirectory() { return root; } },
@@ -151,14 +156,14 @@ try {
     }), true);
     assert.deepEqual(deleted, []);
     assert.deepEqual(root.removed, []);
-    assert.ok(marker.values.has(WEBLLM_STORAGE_RETIRED_KEY));
+    assert.ok(marker.values.has(RETIRED_RUNTIME_STORAGE_KEY));
   });
 
   test("a blocked or failed deletion leaves the marker unset so the next load retries", async () => {
     const marker = memoryStorage();
     const profile = populatedProfile();
     await assert.rejects(
-      retireWebLlmStorageOnce({
+      retireOldRuntimeStorageOnce({
         cacheStorage: profile.cacheStorage,
         indexedDb: indexedDbStub((name) => name === "webllm/wasm" ? "blocked" : "success"),
         storage: profile.storage,
@@ -166,21 +171,21 @@ try {
       }),
       /blocking deletion of legacy database webllm\/wasm/u,
     );
-    assert.equal(marker.values.has(WEBLLM_STORAGE_RETIRED_KEY), false);
+    assert.equal(marker.values.has(RETIRED_RUNTIME_STORAGE_KEY), false);
     await assert.rejects(
-      retireWebLlmStorageOnce({
+      retireOldRuntimeStorageOnce({
         cacheStorage: { async keys() { throw new DOMException("denied", "SecurityError"); }, async delete() { return true; } },
         indexedDb: null, storage: null, marker,
       }),
       /denied/u,
     );
-    assert.equal(marker.values.has(WEBLLM_STORAGE_RETIRED_KEY), false);
+    assert.equal(marker.values.has(RETIRED_RUNTIME_STORAGE_KEY), false);
     const retry = indexedDbStub();
-    assert.equal(await retireWebLlmStorageOnce({
+    assert.equal(await retireOldRuntimeStorageOnce({
       cacheStorage: profile.cacheStorage, indexedDb: retry, storage: profile.storage, marker,
     }), true);
-    assert.deepEqual(retry.deleted, [...LEGACY_WEBLLM_INDEXED_DB_NAMES]);
-    assert.ok(marker.values.has(WEBLLM_STORAGE_RETIRED_KEY));
+    assert.deepEqual(retry.deleted, [...LEGACY_WEBLLM_INDEXED_DB_NAMES, RETIRED_CATALOG_INDEXED_DB_NAME]);
+    assert.ok(marker.values.has(RETIRED_RUNTIME_STORAGE_KEY));
   });
 
   test("unreadable marker storage still cleans up, and no storage APIs means nothing to do", async () => {
@@ -189,12 +194,12 @@ try {
       getItem() { throw new DOMException("denied", "SecurityError"); },
       setItem() { throw new DOMException("denied", "SecurityError"); },
     };
-    assert.equal(await retireWebLlmStorageOnce({
+    assert.equal(await retireOldRuntimeStorageOnce({
       cacheStorage: profile.cacheStorage, indexedDb: null, storage: profile.storage, marker: throwing,
     }), true);
     assert.deepEqual(profile.deletedCaches, [...LEGACY_WEBLLM_CACHE_STORAGE_NAMES]);
     const marker = memoryStorage();
-    assert.equal(await retireWebLlmStorageOnce({ cacheStorage: null, indexedDb: null, storage: null, marker }), false);
+    assert.equal(await retireOldRuntimeStorageOnce({ cacheStorage: null, indexedDb: null, storage: null, marker }), false);
     assert.equal(marker.values.size, 0);
   });
 
@@ -242,7 +247,11 @@ try {
       },
     };
     await clearOwnedRuntimeStorage({ cacheStorage: null, indexedDb });
-    assert.deepEqual(deleted, [...LEGACY_WEBLLM_INDEXED_DB_NAMES, ...LEGACY_PRODUCT_INDEXED_DB_NAMES]);
+    assert.deepEqual(deleted, [
+      ...LEGACY_WEBLLM_INDEXED_DB_NAMES,
+      RETIRED_CATALOG_INDEXED_DB_NAME,
+      ...LEGACY_PRODUCT_INDEXED_DB_NAMES,
+    ]);
   });
 
   test("clear-all removes legacy product databases that can restore cleared conversations", async () => {

@@ -23,8 +23,8 @@ every tensor is F16, the tokenizer files and, when the source has one,
 Beside the model files it writes ``lock-entry.json``: the files (path, role, bytes, sha256),
 the ``weightsSha256`` they imply, the model identity (contracts.ts ``ModelIdentity``) and its
 digest, and the conversion report.  ``webui/scripts/publish-hosted-model.mjs`` validates the
-directory and uploads it (without ``lock-entry.json``); ``prepare-hosted-candidate-lock.mjs``
-fills the lock entry from the uploaded revision.
+directory, uploads it (without ``lock-entry.json``) and writes the uploaded revision and weights
+digest into the lock entry.
 
 ``--logit-check`` loads the source checkpoint in transformers at fp32, then the same model
 with the converted F16 weights upcast to fp32, and reports the largest logit difference over

@@ -10,18 +10,17 @@
   import { initialRuntimeSnapshot } from "../lib/runtime/state";
   import { userFacingError } from "@stdlogits/drowse/webui/lib/runtime/userFacingError";
   import { formatEtaRange } from "../lib/runtime/eta";
-  import { hostedNetworkIsOffline } from "../hosted/runtime/networkState";
   import { optionalPackHardwareBlock } from "../hosted/runtime/optionalPackCompatibility";
   import {
     instrumentPackDependencies,
     type OptionalInstrumentPackKind,
   } from "../lib/runtime/instrumentPackSafety";
   import type {
+    CatalogDocument,
     CatalogInstrumentPack,
     DownloadProgress,
     ModelVariant,
     RuntimeSnapshot,
-    VerifiedCatalog,
   } from "@stdlogits/drowse/webui/lib/runtime/contracts";
   import {
     closeDrawer,
@@ -46,7 +45,7 @@
   let confirmClear = $state(false);
   let confirmDelete = $state<string | null>(null);
   let confirmPackDelete = $state<string | null>(null);
-  let verifiedCatalog = $state<VerifiedCatalog | null>(null);
+  let catalog = $state<CatalogDocument | null>(null);
   let catalogLoading = $state(false);
   let catalogError = $state<string | null>(null);
   let packProgress = $state<DownloadProgress | null>(null);
@@ -62,8 +61,8 @@
     snapshot.modelVariantId ?? snapshot.selectedModelVariantId,
   );
   const selectedVariant = $derived.by<ModelVariant | null>(() => {
-    if (!verifiedCatalog || !selectedVariantId) return null;
-    return verifiedCatalog.document.models
+    if (!catalog || !selectedVariantId) return null;
+    return catalog.models
       .flatMap((model) => model.variants)
       .find((variant) => variant.id === selectedVariantId) ?? null;
   });
@@ -74,19 +73,19 @@
     modelTools.find((pack) => pack.kind === "jlens") ?? null,
   );
   const selectedModelName = $derived.by(() => {
-    if (!verifiedCatalog || !selectedVariantId) return selectedVariantId;
-    const model = verifiedCatalog.document.models.find((candidate) =>
+    if (!catalog || !selectedVariantId) return selectedVariantId;
+    const model = catalog.models.find((candidate) =>
       candidate.variants.some((variant) => variant.id === selectedVariantId)
     );
     return model?.displayName ?? selectedVariantId;
   });
   const catalogPacks = $derived(
-    verifiedCatalog?.document.models.flatMap((model) =>
+    catalog?.models.flatMap((model) =>
       model.variants.flatMap((variant) => variant.packs)
     ) ?? [],
   );
   const requiredJlensIds = $derived.by(() => new Set(
-    verifiedCatalog?.document.models.flatMap((model) =>
+    catalog?.models.flatMap((model) =>
       model.variants.flatMap((variant) => {
         const pack = variant.packs.find((candidate) => candidate.kind === "jlens");
         return pack ? [pack.id] : [];
@@ -217,10 +216,7 @@
     catalogLoading = true;
     catalogError = null;
     try {
-      verifiedCatalog = await controller.catalog({
-        offline: hostedNetworkIsOffline(),
-        preferCached: true,
-      });
+      catalog = await controller.catalog();
     } catch (cause) {
       catalogError = describe(cause);
     } finally {
@@ -420,18 +416,12 @@
         <div>
           <h3>Included files and additions</h3>
         </div>
-        <button class="quiet" aria-busy={catalogLoading} type="button" disabled={busy !== null || catalogLoading} onclick={() => void loadCatalog()}>
-          <MorphText text={catalogLoading ? "Checking…" : "Check again"} />
-        </button>
       </div>
       {#if persistenceWarning}<p class="warning" role="status">{persistenceWarning}</p>{/if}
       {#if notice}<p class="notice" role="status">{notice}</p>{/if}
-      {#if verifiedCatalog && !verifiedCatalog.allowDownloads}
-        <p class="warning" role="status">You are offline. Downloaded tools still work.</p>
-      {/if}
       {#if catalogError}
         <p class="error" role="alert">Unable to check model tools: {catalogError}</p>
-      {:else if catalogLoading && !verifiedCatalog}
+      {:else if catalogLoading && !catalog}
         <p class="empty">Checking model tools…</p>
       {:else if selectedVariantId === null}
         <p class="empty">Choose a model to see its tools.</p>
@@ -475,10 +465,8 @@
               {:else}
                 <button
                   type="button"
-                  disabled={busy !== null || unavailableReason !== null || !verifiedCatalog?.allowDownloads}
-                  {...{ "aria-description": (!verifiedCatalog?.allowDownloads
-                    ? "Reconnect to download this tool"
-                    : unavailableReason ?? `Install ${pack.displayName}`) }}
+                  disabled={busy !== null || unavailableReason !== null}
+                  {...{ "aria-description": unavailableReason ?? `Install ${pack.displayName}` }}
                   onclick={() => void installPack(pack)}
                 >Download</button>
               {/if}

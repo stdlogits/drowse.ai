@@ -46,7 +46,7 @@ try {
         url: `https://example.invalid/${sha256}`,
         revision: "a".repeat(40),
         etag: null,
-        partialOwners: [{ id, kind: "model", catalogSequence: 1 }],
+        partialOwners: [{ id, kind: "model" }],
       });
       const writer = await store.openWrite(sha256, 0);
       await writer.write(bytes[index]);
@@ -84,7 +84,6 @@ try {
       partialOwners: [{
         id: "superseded-model",
         kind: "model",
-        catalogSequence: 1,
       }],
     });
     const staleWriter = await store.openWrite(staleDigest, 0);
@@ -103,7 +102,6 @@ try {
       partialOwners: [{
         id: "superseded-active-model",
         kind: "model",
-        catalogSequence: 1,
       }],
     });
     let releaseObjectLock;
@@ -205,7 +203,7 @@ try {
     const descriptor = {
       sha256, expectedBytes: data.length, url: "https://example.invalid/cleanup",
       revision: "b".repeat(40), etag: null,
-      partialOwners: [{ id: "cleanup-model", kind: "model", catalogSequence: 1 }],
+      partialOwners: [{ id: "cleanup-model", kind: "model" }],
     };
     const results = [];
     for (const operation of ["seek", "truncate", "close"]) {
@@ -324,7 +322,7 @@ try {
       await store.beginPartial({
         sha256, expectedBytes: bytes.byteLength, url: `https://example.invalid/${sha256}`,
         revision: "a".repeat(40), etag: null,
-        partialOwners: [{ id: "fixture-pack", kind: "pack", catalogSequence: 1 }],
+        partialOwners: [{ id: "fixture-pack", kind: "pack" }],
       });
       const writer = await store.openWrite(sha256, 0);
       await writer.write(bytes);
@@ -386,7 +384,7 @@ try {
       await store.beginPartial({
         sha256, expectedBytes: bytes.byteLength, url: `https://example.invalid/${name}`,
         revision: "a".repeat(40), etag: null,
-        partialOwners: [{ ...owner, catalogSequence: 12 }],
+        partialOwners: [owner],
       });
       const writer = await store.openWrite(sha256, 0);
       await writer.write(verified ? bytes : bytes.slice(0, 1));
@@ -416,14 +414,14 @@ try {
     await store.registerInstall({ id: "q4-units", kind: "pack", installedAt: 4, objectHashes: [h["units-a"]] });
     await store.registerInstall({ id: "other-q4f32_1", kind: "model", installedAt: 5, objectHashes: [h["other-q4-weights"], h["tokenizer.json"]] });
     const file = (name) => ({ path: name, sha256: h[name] });
-    const catalog = { document: { sequence: 13, models: [{ variants: [{
+    const catalog = { models: [{ variants: [{
       id: "q4",
       files: ["params_shard_0.bin", "params_shard_1.bin", "tensor-cache.json", "mlc-chat-config.json", "tokenizer.json"].map(file),
       packs: [
         { id: "q4-core", kind: "core", required: true, files: [file("core.drowse")] },
         { id: "q4-rlens", kind: "jlens", required: false, files: ["rlens-a", "rlens-b", "rlens-partial"].map(file) },
       ],
-    }] }] } };
+    }] }] };
     const snapshot = async () => ({
       installs: Object.fromEntries((await store.listInstalls()).map((install) => [install.id, [...install.objectHashes].sort()])),
       present: Object.fromEntries(await Promise.all(Object.entries(h).map(async ([name, sha256]) =>

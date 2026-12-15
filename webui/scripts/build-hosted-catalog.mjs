@@ -1,15 +1,23 @@
 #!/usr/bin/env node
+// Builds the catalog the app ships, browser-runtime/catalog.json, from a release spec and the
+// runtime lock:
+//
+//   node build-hosted-catalog.mjs RELEASE_SPEC.json
+//
+// The spec names each model's snapshot of its converted repository at the locked revision and its
+// packs' directories; every file is read and digested, every pack validated, and the document is
+// checked with the app's own parser (`parseCatalog`) before it replaces the committed file.
 
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { createReadStream } from "node:fs";
 import {
   lstat,
-  mkdir,
   opendir,
   readFile,
   rename,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { dirname, relative, resolve, sep } from "node:path";
@@ -19,6 +27,7 @@ import { createServer } from "vite";
 import { RELEASE_POLICY_KINDS } from "./hosted-instrument-release-policy.mjs";
 import { loadModelFileLayout, readModelDirectory } from "./hosted-model-directory.mjs";
 import {
+  catalogRuntimeLock,
   contextBindingSha256,
   digestCanonical,
   lockedModelIdentity,
@@ -26,6 +35,11 @@ import {
 import { pendingRuntimeModel } from "./runtime-lock-document.mjs";
 
 const runtimeLockUrl = new URL("../../browser-runtime/runtime-lock.json", import.meta.url);
+/** Where the catalog the app imports at build time lives. */
+export const CATALOG_PATH = fileURLToPath(new URL("../../browser-runtime/catalog.json", import.meta.url));
+/** The notice Gemma's terms ask to travel with the weights (the converted repository's NOTICE.txt). */
+export const GEMMA_NOTICE =
+  "Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms";
 const webuiRoot = fileURLToPath(new URL("..", import.meta.url));
 const COMMIT = /^[0-9a-f]{40}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -35,10 +49,10 @@ const coreValidatorUrl = new URL("./validate-hosted-core-pack.mjs", import.meta.
 const instrumentValidatorUrl = new URL("./validate-hosted-instrument-pack.mjs", import.meta.url);
 
 export function parseArguments(args) {
-  if (args.length !== 2 || args.some((value) => value.startsWith("--"))) {
-    throw new Error("usage: node build-hosted-catalog.mjs RELEASE_SPEC OUTPUT");
+  if (args.length !== 1 || args[0].startsWith("--")) {
+    throw new Error("usage: node build-hosted-catalog.mjs RELEASE_SPEC");
   }
-  return { specPath: resolve(args[0]), outputPath: resolve(args[1]) };
+  return { specPath: resolve(args[0]) };
 }
 
 export async function prepareCatalog(
@@ -47,17 +61,8 @@ export async function prepareCatalog(
   specDirectory,
   semanticValidator = validatePackSemantics,
 ) {
-  exactKeys(spec, [
-    "schemaVersion", "sequence", "issuedAt", "expiresAt", "models",
-  ], "release spec");
-  if (spec.schemaVersion !== 1 || !positiveInteger(spec.sequence)) {
-    throw new Error("release spec metadata is invalid");
-  }
-  const issuedAt = date(spec.issuedAt, "issuedAt");
-  const expiresAt = date(spec.expiresAt, "expiresAt");
-  if (Date.parse(expiresAt) <= Date.parse(issuedAt)) {
-    throw new Error("release spec expiry must follow its issue time");
-  }
+  exactKeys(spec, ["schemaVersion", "models"], "release spec");
+  if (spec.schemaVersion !== 1) throw new Error("release spec schemaVersion must be 1");
   if (!Array.isArray(spec.models) || spec.models.length === 0) {
     throw new Error("release spec must contain models");
   }
@@ -69,15 +74,7 @@ export async function prepareCatalog(
   if (new Set(models.map((model) => model.id)).size !== models.length) {
     throw new Error("release spec repeats a model id");
   }
-  const document = {
-    schemaVersion: 1,
-    sequence: spec.sequence,
-    issuedAt,
-    expiresAt,
-    engine: { ...runtimeLock.engine },
-    models,
-  };
-  return document;
+  return { models };
 }
 
 async function prepareModel(entry, runtimeLock, specDirectory, semanticValidator, layout) {
@@ -99,9 +96,8 @@ async function prepareModel(entry, runtimeLock, specDirectory, semanticValidator
   const modelDirectory = resolvePortable(specDirectory, entry.modelDirectory, `${lock.id} modelDirectory`);
   const read = await readModelDirectory(modelDirectory, lock, layout);
   const modelIdentity = lockedModelIdentity(runtimeLock, lock.id);
-  const runtimeIdentity = { model: modelIdentity, engine: { ...runtimeLock.engine } };
   const modelIdentitySha256 = digestCanonical(modelIdentity);
-  const runtimeIdentitySha256 = digestCanonical(runtimeIdentity);
+  const license = await modelLicense(entry.license, lock, modelDirectory);
   const contextProfiles = prepareContextProfiles(entry.contextProfiles, lock, modelIdentitySha256);
   const requirements = prepareRequirements(entry.requirements, lock.id);
   // The binding is derived, not declared: melatonin binds each weight tensor whole, so admission
@@ -164,7 +160,7 @@ async function prepareModel(entry, runtimeLock, specDirectory, semanticValidator
     displayName: nonempty(entry.displayName, `${lock.id} displayName`),
     description: text(entry.description, `${lock.id} description`),
     sourceUrl: `https://huggingface.co/${lock.sourceRepository}`,
-    license: nonempty(entry.license, `${lock.id} license`),
+    license,
     languages: stringList(entry.languages, `${lock.id} languages`),
     variants: [{
       id: nonempty(entry.variantId, `${lock.id} variantId`),
@@ -174,12 +170,32 @@ async function prepareModel(entry, runtimeLock, specDirectory, semanticValidator
       downloadBytes: sumBytes(files),
       requiredCorePackBytes: requiredCore[0].bytes,
       requirements,
-      runtimeIdentity,
-      runtimeIdentitySha256,
+      modelIdentity,
       modelIdentitySha256,
       files,
       packs,
     }],
+  };
+}
+
+/** The model's license as the app shows it: the spec's name, a link to the license text in the
+ *  converted repository at the locked revision, and, for Gemma, the notice its terms ask to travel
+ *  with the weights. The directory is that repository's snapshot, so the linked file and the
+ *  notice are read from it. */
+export async function modelLicense(name, lock, modelDirectory) {
+  const gemma = nonempty(name, `${lock.id} license`) === "Gemma";
+  const path = gemma ? "GEMMA-TERMS.html" : "LICENSE.model";
+  await requireFile(resolve(modelDirectory, path), `${lock.id} ${path}`);
+  if (gemma) {
+    const notice = await readFile(resolve(modelDirectory, "NOTICE.txt"), "utf8");
+    if (!notice.split(/\r?\n/u).some((line) => line.trim() === GEMMA_NOTICE)) {
+      throw new Error(`${lock.id} NOTICE.txt does not carry the Gemma notice`);
+    }
+  }
+  return {
+    name,
+    url: `https://huggingface.co/${lock.convertedRepository}/blob/${lock.convertedRevision}/${path}`,
+    notice: gemma ? GEMMA_NOTICE : null,
   };
 }
 
@@ -380,7 +396,9 @@ export function prepareRequirements(value, modelId) {
   return { features: [...value.features], limits: { ...value.limits } };
 }
 
-async function validateDocument(document) {
+/** Parses `document` against `runtimeLock` with the app's own parser (`parseCatalog` in
+ *  src/lib/runtime/catalog.ts), as the app does when it loads; throws what the app would. */
+export async function parseWithAppParser(document, runtimeLock) {
   const server = await createServer({
     root: webuiRoot,
     configFile: false,
@@ -389,8 +407,8 @@ async function validateDocument(document) {
     server: { middlewareMode: true, watch: null },
   });
   try {
-    const { validateCatalogDocument } = await server.ssrLoadModule("/src/lib/runtime/catalog.ts");
-    validateCatalogDocument(document);
+    const { parseCatalog } = await server.ssrLoadModule("/src/lib/runtime/catalog.ts");
+    return parseCatalog(document, catalogRuntimeLock(runtimeLock));
   } finally {
     await server.close();
   }
@@ -398,25 +416,22 @@ async function validateDocument(document) {
 
 async function main() {
   const options = parseArguments(process.argv.slice(2));
-  await requireMissing(options.outputPath, "catalog output");
   const [runtimeLock, spec] = await Promise.all([
     readFile(runtimeLockUrl, "utf8").then(JSON.parse),
     readFile(options.specPath, "utf8").then(JSON.parse),
   ]);
   const document = await prepareCatalog(spec, runtimeLock, dirname(options.specPath));
-  await validateDocument(document);
-  const stage = `${options.outputPath}.partial-${randomUUID()}`;
-  await mkdir(dirname(options.outputPath), { recursive: true });
+  await parseWithAppParser(document, runtimeLock);
+  const stage = `${CATALOG_PATH}.partial-${randomUUID()}`;
   try {
     await writeFile(stage, `${JSON.stringify(document, null, 2)}\n`, { flag: "wx" });
-    await rename(stage, options.outputPath);
+    await rename(stage, CATALOG_PATH);
   } catch (error) {
     await rm(stage, { force: true });
     throw error;
   }
   console.log(JSON.stringify({
-    output: options.outputPath,
-    sequence: document.sequence,
+    output: CATALOG_PATH,
     models: document.models.length,
     files: document.models.flatMap((model) => model.variants.flatMap((variant) => [
       ...variant.files,
@@ -497,12 +512,6 @@ function nonempty(value, label) {
   return result;
 }
 
-function date(value, label) {
-  const result = nonempty(value, label);
-  if (!Number.isFinite(Date.parse(result))) throw new Error(`${label} is invalid`);
-  return result;
-}
-
 async function sha256(path) {
   const digest = createHash("sha256");
   for await (const chunk of createReadStream(path)) digest.update(chunk);
@@ -514,14 +523,16 @@ async function requireDirectory(path, label) {
   if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`${label} is not a regular directory`);
 }
 
-async function requireMissing(path, label) {
+/** A file of a model directory, which may be a Hugging Face cache snapshot of links to blobs. */
+async function requireFile(path, label) {
+  let info;
   try {
-    await lstat(path);
+    info = await stat(path);
   } catch (error) {
-    if (error?.code === "ENOENT") return;
+    if (error?.code === "ENOENT") throw new Error(`${label} is missing from the model directory`);
     throw error;
   }
-  throw new Error(`${label} already exists`);
+  if (!info.isFile()) throw new Error(`${label} is not a regular file`);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

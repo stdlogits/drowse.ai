@@ -207,7 +207,10 @@ async function openFixtureWorkbench(page: Page, extraQuery = ""): Promise<void> 
     "href",
     "https://huggingface.co/Qwen/Qwen3-1.7B",
   );
-  await expect(page.getByText("Apache-2.0", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Apache-2.0 license" })).toHaveAttribute(
+    "href",
+    /^https:\/\/huggingface\.co\/a9lim\/drowse-web-fixture\/blob\/[0-9a-f]{40}\/LICENSE\.model$/,
+  );
 
   const toolPicker = page.locator(".tool-picker");
   await expect(toolPicker.getByText("Response controls", { exact: true })).toBeVisible();

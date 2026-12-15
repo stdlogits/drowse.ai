@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // The browser app's model path on real published files, in headless Chromium (WebGPU):
 //
-//   node scripts/melatonin-app-check.mjs --spec RELEASE_SPEC.json --catalog CATALOG.json [--model ID]...
+//   node scripts/melatonin-app-check.mjs --spec RELEASE_SPEC.json [--catalog CATALOG.json] [--model ID]...
 //
-// CATALOG is build-hosted-catalog.mjs's output for RELEASE_SPEC (a local v4 catalog over the
-// converted repos' snapshots). The check signs it with a throwaway Ed25519 key and admits it
-// through catalog.ts's verifyCatalog against this checkout's runtime lock, as the worker would.
+// The catalog is the one the app ships (browser-runtime/catalog.json, build-hosted-catalog.mjs's
+// output for RELEASE_SPEC over the converted repos' snapshots), or CATALOG in its place. It is
+// parsed with catalog.ts's parseCatalog against this checkout's runtime lock, as the app does.
 // Then, per model, the page loads the variant through the app's backend
 // (createMelatoninBrowserModelBackend: melatonin, the core pack compiler, the instrument runtime)
 // with the verified files, the required core pack and the R-lens pack, and drives the requests
@@ -33,13 +33,13 @@
 // references for one model compare each). --manifold ID=FILE installs a fitted archive (the --fit
 // output) as the local manifold local/NAME for that model, so a probe can attach to it.
 
-import { generateKeyPairSync, sign } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { basename, dirname, extname, resolve, sep } from "node:path";
 import { createServer as createViteServer } from "vite";
-import { catalogRuntimeLockModels } from "./hosted-runtime-identity.mjs";
+import { CATALOG_PATH } from "./build-hosted-catalog.mjs";
+import { catalogRuntimeLock } from "./hosted-runtime-identity.mjs";
 import { launchReleaseToolContext, releaseToolGpuArgs } from "./release-tool-storage-quota.mjs";
 
 const webuiRoot = resolve(import.meta.dirname, "..");
@@ -47,7 +47,7 @@ const lock = JSON.parse(await readFile(resolve(webuiRoot, "../browser-runtime/ru
 const options = parseArguments(process.argv.slice(2));
 const spec = JSON.parse(await readFile(options.spec, "utf8"));
 const specDirectory = dirname(options.spec);
-const exactBytes = await readFile(options.catalog);
+const catalogDocument = JSON.parse(await readFile(options.catalog, "utf8"));
 const fitDetail = options.fit === null ? null : await nativeManifoldDetail(options.fit);
 
 // The provenance the app's backend stamps fitted artifacts with, as a preview build injects it.
@@ -70,33 +70,15 @@ const vite = await createViteServer({
   optimizeDeps: { exclude: ["@stdlogits/drowse", "@stdlogits/melatonin"] },
 });
 
-// Admission: the catalog as the worker admits it, under a throwaway key in place of the release keys.
+// The catalog as the app reads it, against this checkout's runtime lock.
 const catalogModule = await vite.ssrLoadModule("/src/lib/runtime/catalog.ts");
-const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-const signature = {
-  schemaVersion: 1,
-  algorithm: "Ed25519",
-  keyId: "app-check-fixture",
-  signature: sign(null, exactBytes, privateKey).toString("base64"),
-};
-const verifier = new catalogModule.WebCryptoEd25519Verifier(new Map([[
-  "app-check-fixture",
-  new Uint8Array(publicKey.export({ type: "spki", format: "der" }).subarray(-32)),
-]]));
-const lockModels = catalogRuntimeLockModels(lock);
-const verified = await catalogModule.verifyCatalog(new Uint8Array(exactBytes), signature, verifier, {
-  now: Date.now(),
-  online: true,
-  minimumSequence: 13,
-  lastAcceptedSequence: null,
-  expectedEngine: lock.engine,
-  runtimeLockModels: lockModels,
-});
-console.log(`catalog admitted: sequence ${verified.document.sequence}, ${verified.document.models.length} models, downloads ${verified.allowDownloads ? "allowed" : "refused"}`);
+const runtimeLock = catalogRuntimeLock(lock);
+const catalog = catalogModule.parseCatalog(catalogDocument, runtimeLock);
+console.log(`catalog parsed: ${options.catalog}, ${catalog.models.length} models`);
 
-const selected = (options.models.length ? options.models : verified.document.models.map((model) => model.id))
+const selected = (options.models.length ? options.models : catalog.models.map((model) => model.id))
   .map((id) => {
-    const model = verified.document.models.find((entry) => entry.id === id);
+    const model = catalog.models.find((entry) => entry.id === id);
     const entry = spec.models.find((candidate) => candidate.id === id);
     if (!model || !entry) throw new Error(`${id} is not in both the catalog and the release spec`);
     const directory = (kind) => {
@@ -105,7 +87,7 @@ const selected = (options.models.length ? options.models : verified.document.mod
     };
     return {
       model,
-      contract: catalogModule.lockedModelContract(lockModels, model.variants[0]),
+      prefillChunkSize: catalogModule.lockedPrefillChunkSize(runtimeLock, model.variants[0]),
       directories: { model: resolve(specDirectory, entry.modelDirectory), core: directory("core"), jlens: directory("jlens") },
     };
   });
@@ -143,7 +125,7 @@ await new Promise((done, fail) => {
 });
 const origin = `http://127.0.0.1:${server.address().port}`;
 const browser = await launchReleaseToolContext({ headless: true, channel: options.channel, args: releaseToolGpuArgs() });
-const report = { browser: browser.version(), catalogSequence: verified.document.sequence, models: [] };
+const report = { browser: browser.version(), catalog: options.catalog, models: [] };
 let failed = false;
 try {
   const page = browser.page;
@@ -152,7 +134,7 @@ try {
     if (message.type() === "error") process.stderr.write(`browser error: ${message.text()}\n`);
   });
   page.on("pageerror", (error) => process.stderr.write(`pageerror: ${error.message}\n`));
-  for (const [index, { model, contract }] of selected.entries()) {
+  for (const [index, { model, prefillChunkSize }] of selected.entries()) {
     // A fresh document per model: the previous model's heap and device go with it.
     await page.goto(origin, { waitUntil: "load" });
     let result;
@@ -165,8 +147,7 @@ try {
         }, {
           model,
           base: `${origin}/m/${index}`,
-          prefillChunkSize: contract.prefillChunkSize,
-          legacyRuntimeIdentitySha256: contract.legacyRuntimeIdentitySha256,
+          prefillChunkSize,
           maxTokens: options.maxTokens,
           prompt: options.prompt,
           expressions: [],
@@ -196,8 +177,7 @@ try {
       }, {
         model,
         base: `${origin}/m/${index}`,
-        prefillChunkSize: contract.prefillChunkSize,
-        legacyRuntimeIdentitySha256: contract.legacyRuntimeIdentitySha256,
+        prefillChunkSize,
         maxTokens: options.maxTokens,
         prompt: options.prompt,
         expressions: options.expressions,
@@ -218,8 +198,7 @@ try {
       }, {
         model,
         base: `${origin}/m/${index}`,
-        prefillChunkSize: contract.prefillChunkSize,
-        legacyRuntimeIdentitySha256: contract.legacyRuntimeIdentitySha256,
+        prefillChunkSize,
         maxTokens: options.maxTokens,
         prompt: options.prompt,
         expressions: options.expressions,
@@ -484,7 +463,7 @@ async function serveFile(request, response, path) {
 
 function parseArguments(argv) {
   const parsed = {
-    spec: null, catalog: null, models: [], expressions: [], out: null, channel: "chromium", compile: false, only: false, probes: [],
+    spec: null, catalog: CATALOG_PATH, models: [], expressions: [], out: null, channel: "chromium", compile: false, only: false, probes: [],
     envelopes: false, native: [], manifolds: [],
     fit: null, fitOut: null,
     timeoutMs: 1_200_000, maxTokens: 24, prompt: "Write one sentence about the sea.",
@@ -526,8 +505,8 @@ function parseArguments(argv) {
     index += 1;
   }
   if ((parsed.fit === null) !== (parsed.fitOut === null)) throw new Error("--fit and --fit-out go together");
-  if (!parsed.spec || !parsed.catalog) {
-    throw new Error("usage: melatonin-app-check.mjs --spec RELEASE_SPEC.json --catalog CATALOG.json [--model ID]... [--expression EXPR]... [--out FILE]");
+  if (!parsed.spec) {
+    throw new Error("usage: melatonin-app-check.mjs --spec RELEASE_SPEC.json [--catalog CATALOG.json] [--model ID]... [--expression EXPR]... [--out FILE]");
   }
   return parsed;
 }

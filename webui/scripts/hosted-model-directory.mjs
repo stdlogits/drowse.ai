@@ -1,8 +1,8 @@
 // A converted model's files as melatonin reads them, by the layout drowse defines for each weight
 // format (`MODEL_FILE_LAYOUT` in `@stdlogits/drowse/webui/lib/runtime/modelFiles`): what the
-// publisher uploads, what the candidate-lock tool fills a lock entry from, and what the catalog
-// builder lists. The layout is loaded from drowse itself (through Vite, since it is TypeScript),
-// so the tools and the app read one definition.
+// publisher uploads and records in the lock, and what the catalog builder lists. The layout is
+// loaded from drowse itself (through Vite, since it is TypeScript), so the tools and the app read
+// one definition.
 
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -44,7 +44,8 @@ export async function loadModelFileLayout() {
  *   hidden size, depth) too;
  * - the weights are closed: an f16 model's safetensors are all F16, a q4f32_1 model's
  *   `tensor-cache.json` names exactly its shards;
- * - `weightsSha256` is the lock's, unless the lock's is null (pending) or `fill` is set.
+ * - `weightsSha256` is the lock's, unless the lock's is null (pending) or `fill` is set (the
+ *   publisher recording new weights).
  *
  * Returns `{files, weightsSha256, largestWeightBindingBytes}`: `files` as `{path, role, bytes,
  * sha256}`, sorted by path; `largestWeightBindingBytes` the largest tensor melatonin binds.

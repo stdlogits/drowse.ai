@@ -2,17 +2,13 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
-import { catalogRuntimeLockModels } from "./hosted-runtime-identity.mjs";
+import { catalogRuntimeLock } from "./hosted-runtime-identity.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const runtimeLock = JSON.parse(
   await readFile(new URL("../../browser-runtime/runtime-lock.json", import.meta.url), "utf8"),
 );
-const distributionLock = JSON.parse(
-  await readFile(new URL("../../browser-runtime/distribution-lock.json", import.meta.url), "utf8"),
-);
 runtimeLock.status = "verified";
-distributionLock.status = "verified";
 const server = await createServer({
   root,
   configFile: false,
@@ -22,8 +18,8 @@ const server = await createServer({
     name: "verified-release-fixtures",
     enforce: "pre",
     transform(source, id) {
-      if (id.endsWith("/runtimeLock.ts") || id.endsWith("/distributionConfig.ts")) {
-        return source.replace(/\b(?:runtimeLock|distributionLock)\.status\b/gu, '"verified"');
+      if (id.endsWith("/runtimeLock.ts")) {
+        return source.replace(/\bruntimeLock\.status\b/gu, '"verified"');
       }
     },
   }],
@@ -87,7 +83,7 @@ function model(id, language = "en") {
     displayName: id,
     description: "policy fixture",
     sourceUrl: "https://huggingface.co/fixture/model",
-    license: "Apache-2.0",
+    license: { name: "Apache-2.0", url: "https://huggingface.co/a9lim/drowse-web-fixture/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/LICENSE.model", notice: null },
     languages: [language],
     variants: [{
       id: `variant-${id}`,
@@ -289,9 +285,6 @@ try {
   const runtimeLockModule = await server.ssrLoadModule(
     "/src/hosted/runtime/runtimeLock.ts",
   );
-  const distributionModule = await server.ssrLoadModule(
-    "/src/hosted/runtime/distributionConfig.ts",
-  );
   const uiCapabilityModule = await server.ssrLoadModule(
     "@stdlogits/drowse/webui/lib/runtime/ui-capabilities.ts",
   );
@@ -377,11 +370,11 @@ try {
   console.log("ok - local decode speed ranks before browser language");
 
   assert.deepEqual(runtimeLockModule.BROWSER_RUNTIME_LOCK.engine, runtimeLock.engine);
-  // The app's lock models (distributionConfig) are the tools' (hosted-runtime-identity.mjs): the
-  // offered ones, with the whole identity and the legacy alias.
+  // The lock the app checks its catalog against is the tools' (hosted-runtime-identity.mjs): the
+  // engine and the published models.
   assert.deepEqual(
-    JSON.parse(JSON.stringify(distributionModule.HOSTED_DISTRIBUTION_CONFIG.runtimeLockModels)),
-    catalogRuntimeLockModels(runtimeLock),
+    JSON.parse(JSON.stringify(runtimeLockModule.CATALOG_RUNTIME_LOCK)),
+    catalogRuntimeLock(runtimeLock),
   );
 
   const restoreCryptoWithoutRandomUuid = replaceGlobal("crypto", {
@@ -455,9 +448,9 @@ try {
     ));
     assert.equal(
       result.operations.download.reasons.some(
-        ({ code }) => code === "SIGNED_DISTRIBUTION_UNAVAILABLE",
+        ({ code }) => code === "BROWSER_RUNTIME_UNPUBLISHED",
       ),
-      distributionLock.status !== "verified" || runtimeLock.status !== "verified",
+      runtimeLock.status !== "verified",
     );
     assert.ok(
       result.issues.some(

@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, sign } from "node:crypto";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "vite";
 import {
+  CATALOG_PATH,
+  GEMMA_NOTICE,
+  modelLicense,
   parseArguments,
+  parseWithAppParser,
   prepareCatalog,
   prepareRequirements,
   validatePackDirectory,
@@ -13,10 +16,9 @@ import {
 } from "./build-hosted-catalog.mjs";
 import { FIXTURE_ENGINE } from "./catalog-fixture.mjs";
 import {
-  catalogRuntimeLockModels,
+  catalogRuntimeLock,
   contextBindingSha256,
   digestCanonical,
-  legacyContextBindingSha256,
   lockedModelIdentity,
 } from "./hosted-runtime-identity.mjs";
 import { validateRuntimeLock } from "./runtime-lock-document.mjs";
@@ -42,12 +44,12 @@ const check = async (label, body) => {
 };
 
 await check("argument parsing and semantic validator commands", async () => {
-  assert.deepEqual(parseArguments(["release.json", "catalog.json"]), {
-    specPath: join(process.cwd(), "release.json"),
-    outputPath: join(process.cwd(), "catalog.json"),
-  });
-  assert.throws(() => parseArguments(["release.json"]), /usage/);
-  assert.throws(() => parseArguments(["release.json", "catalog.json", "--force"]), /usage/);
+  // The release spec is the only argument; the catalog always lands where the app imports it.
+  assert.deepEqual(parseArguments(["release.json"]), { specPath: join(process.cwd(), "release.json") });
+  assert.equal(CATALOG_PATH, join(import.meta.dirname, "..", "..", "browser-runtime", "catalog.json"));
+  assert.throws(() => parseArguments([]), /usage/);
+  assert.throws(() => parseArguments(["release.json", "catalog.json"]), /usage/);
+  assert.throws(() => parseArguments(["--force"]), /usage/);
   const commands = [];
   const runner = async (...args) => commands.push(args);
   await validatePackSemantics("fixture", "core", "/tmp/core", runner);
@@ -117,6 +119,7 @@ try {
   await mkdir(join(qwenDirectory, "packs"), { recursive: true });
   for (const [path, bytes] of Object.entries(qwenFiles)) await writeFile(join(qwenDirectory, path), bytes);
   await writeFile(join(qwenDirectory, "README.md"), "# fixture\n");
+  await writeFile(join(qwenDirectory, "LICENSE.model"), "Apache License 2.0\n");
   await writeFile(join(qwenDirectory, "lock-entry.json"), "{}");
   await writeFile(join(qwenDirectory, "packs", "core.drowse"), "old core");
   const qwen = lockModelFor(qwenFiles, {
@@ -135,7 +138,8 @@ try {
   const gpt2Directory = join(root, "models", "gpt2");
   await mkdir(gpt2Directory, { recursive: true });
   await mkdir(join(root, "blobs"), { recursive: true });
-  for (const [path, bytes] of Object.entries({ ...earlierMlc, ...gpt2Files })) {
+  const gpt2License = { "LICENSE.model": "MIT License\n" };
+  for (const [path, bytes] of Object.entries({ ...earlierMlc, ...gpt2Files, ...gpt2License })) {
     const blob = join(root, "blobs", sha256Hex(bytes));
     await writeFile(blob, bytes);
     await symlink(blob, join(gpt2Directory, path));
@@ -205,9 +209,6 @@ try {
   const declaredLimits = { maxComputeWorkgroupStorageSize: 16_384, maxComputeInvocationsPerWorkgroup: 256 };
   const spec = {
     schemaVersion: 1,
-    sequence: 13,
-    issuedAt: "2026-12-01T00:00:00.000Z",
-    expiresAt: "2027-01-01T00:00:00.000Z",
     models: [{
       id: qwen.id,
       variantId: `${qwen.id}-q4f32`,
@@ -247,16 +248,20 @@ try {
   const catalog = await build();
   const [qwenVariant, gpt2Variant] = catalog.models.map((model) => model.variants[0]);
 
-  await check("the catalog names the engine, not a runtime ABI", () => {
-    assert.deepEqual(Object.keys(catalog), ["schemaVersion", "sequence", "issuedAt", "expiresAt", "engine", "models"]);
-    assert.deepEqual(catalog.engine, FIXTURE_ENGINE);
-    assert.equal(catalog.sequence, 13);
+  await check("the catalog is its models, each variant naming its model identity", async () => {
+    assert.deepEqual(Object.keys(catalog), ["models"]);
     for (const variant of [qwenVariant, gpt2Variant]) {
       assert.deepEqual(Object.keys(variant).sort(), [
-        "contextProfiles", "downloadBytes", "files", "id", "modelIdentitySha256", "packs",
-        "requiredCorePackBytes", "requirements", "runtimeIdentity", "runtimeIdentitySha256",
-        "thinkingProfile", "tier",
+        "contextProfiles", "downloadBytes", "files", "id", "modelIdentity", "modelIdentitySha256",
+        "packs", "requiredCorePackBytes", "requirements", "thinkingProfile", "tier",
       ]);
+    }
+    // The signed catalog's sequence and validity window are gone from the spec too.
+    for (const field of ["sequence", "issuedAt", "expiresAt"]) {
+      await assert.rejects(
+        () => prepareCatalog({ ...spec, [field]: 1 }, runtimeLock, root, async () => {}),
+        /release spec has unknown or missing fields/,
+      );
     }
     assert.equal(catalog.models[0].sourceUrl, "https://huggingface.co/Qwen/Qwen3-Fixture");
     assert.equal("modelType" in catalog.models[0], false);
@@ -265,29 +270,68 @@ try {
     assert.equal(gpt2Variant.thinkingProfile, null);
   });
 
-  await check("variants carry the lock's model identity on its engine, by both digests", () => {
-    for (const [variant, lock, files] of [[qwenVariant, qwen, qwenFiles], [gpt2Variant, gpt2, gpt2Files]]) {
+  // The catalog as the app holds it: each variant's runtime identity is its model on the lock's engine.
+  const parsed = browser.parseCatalog(catalog, catalogRuntimeLock(runtimeLock));
+  const [qwenParsed, gpt2Parsed] = parsed.models.map((model) => model.variants[0]);
+
+  await check("variants carry the lock's model identity; the app pairs it with its engine", () => {
+    for (const [variant, parsedVariant, lock, files] of [
+      [qwenVariant, qwenParsed, qwen, qwenFiles],
+      [gpt2Variant, gpt2Parsed, gpt2, gpt2Files],
+    ]) {
       const model = lockedModelIdentity(runtimeLock, lock.id);
-      assert.deepEqual(variant.runtimeIdentity, { model, engine: FIXTURE_ENGINE });
+      assert.deepEqual(variant.modelIdentity, model);
+      assert.deepEqual(parsedVariant.runtimeIdentity, { model, engine: FIXTURE_ENGINE });
       assert.equal(model.weightsSha256, expectedWeightsSha256(files));
       assert.equal(model.wireFormat, "melatonin-hook-program-v1");
       // The tools' digests agree with the browser's.
       assert.equal(variant.modelIdentitySha256, browser.modelIdentitySha256(model));
       assert.equal(variant.modelIdentitySha256, digestCanonical(model));
-      assert.equal(variant.runtimeIdentitySha256, browser.runtimeIdentitySha256(variant.runtimeIdentity));
-      assert.notEqual(variant.modelIdentitySha256, variant.runtimeIdentitySha256);
+      assert.equal(parsedVariant.runtimeIdentitySha256, browser.runtimeIdentitySha256(parsedVariant.runtimeIdentity));
+      assert.notEqual(variant.modelIdentitySha256, parsedVariant.runtimeIdentitySha256);
     }
     assert.notEqual(qwenVariant.modelIdentitySha256, gpt2Variant.modelIdentitySha256);
   });
 
+  await check("licenses link their text in the converted repository at the locked revision", async () => {
+    assert.deepEqual(catalog.models.map((model) => model.license), [
+      {
+        name: "Apache-2.0",
+        url: `https://huggingface.co/${qwen.convertedRepository}/blob/${qwen.convertedRevision}/LICENSE.model`,
+        notice: null,
+      },
+      {
+        name: "MIT",
+        url: `https://huggingface.co/${gpt2.convertedRepository}/blob/${gpt2.convertedRevision}/LICENSE.model`,
+        notice: null,
+      },
+    ]);
+    // Gemma links its terms and carries the notice its NOTICE.txt gives.
+    const gemmaDirectory = join(root, "models", "gemma");
+    await mkdir(gemmaDirectory, { recursive: true });
+    await writeFile(join(gemmaDirectory, "GEMMA-TERMS.html"), "<p>terms</p>\n");
+    await writeFile(join(gemmaDirectory, "NOTICE.txt"), `${GEMMA_NOTICE}\n`);
+    const gemmaLock = { id: "gemma-fixture", convertedRepository: "stdlogits/drowse-web-gemma", convertedRevision: "f".repeat(40) };
+    assert.deepEqual(await modelLicense("Gemma", gemmaLock, gemmaDirectory), {
+      name: "Gemma",
+      url: `https://huggingface.co/stdlogits/drowse-web-gemma/blob/${"f".repeat(40)}/GEMMA-TERMS.html`,
+      notice: GEMMA_NOTICE,
+    });
+    await writeFile(join(gemmaDirectory, "NOTICE.txt"), "Some other notice\n");
+    await assert.rejects(() => modelLicense("Gemma", gemmaLock, gemmaDirectory), /gemma-fixture NOTICE\.txt does not carry the Gemma notice/);
+    await rm(join(gemmaDirectory, "GEMMA-TERMS.html"));
+    await assert.rejects(() => modelLicense("Gemma", gemmaLock, gemmaDirectory), /gemma-fixture GEMMA-TERMS\.html is missing/);
+    await assert.rejects(() => modelLicense("Apache-2.0", gemmaLock, gemmaDirectory), /gemma-fixture LICENSE\.model is missing/);
+    await assert.rejects(() => modelLicense("", gemmaLock, gemmaDirectory), /gemma-fixture license/);
+  });
+
   await check("context bindings and packs bind the model identity, not the runtime identity", () => {
-    for (const variant of [qwenVariant, gpt2Variant]) {
+    for (const [variant, parsedVariant] of [[qwenVariant, qwenParsed], [gpt2Variant, gpt2Parsed]]) {
       for (const profile of variant.contextProfiles) {
+        assert.notEqual(profile.bindingSha256, contextBindingSha256(parsedVariant.runtimeIdentitySha256, profile.contextTokens));
         const expected = contextBindingSha256(variant.modelIdentitySha256, profile.contextTokens);
         assert.equal(profile.bindingSha256, expected);
         assert.equal(profile.bindingSha256, browser.contextBindingSha256(variant.modelIdentitySha256, profile.contextTokens));
-        assert.notEqual(profile.bindingSha256, contextBindingSha256(variant.runtimeIdentitySha256, profile.contextTokens));
-        assert.notEqual(profile.bindingSha256, legacyContextBindingSha256(variant.modelIdentitySha256, profile.contextTokens));
       }
       for (const entry of variant.packs) assert.equal(entry.modelIdentitySha256, variant.modelIdentitySha256);
     }
@@ -373,55 +417,27 @@ try {
     ]);
   });
 
-  await check("catalog.ts accepts the catalog, signed, against the lock's offered models", async () => {
-    assert.doesNotThrow(() => browser.validateCatalogDocument(catalog));
-    const exactBytes = Buffer.from(`${JSON.stringify(catalog, null, 2)}\n`);
-    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-    const signature = {
-      schemaVersion: 1,
-      algorithm: "Ed25519",
-      keyId: "fixture-key",
-      signature: sign(null, exactBytes, privateKey).toString("base64"),
-    };
-    const verifier = new browser.WebCryptoEd25519Verifier(new Map([[
-      "fixture-key",
-      new Uint8Array(publicKey.export({ type: "spki", format: "der" }).subarray(-32)),
-    ]]));
-    const lockModels = catalogRuntimeLockModels(runtimeLock);
-    assert.deepEqual(lockModels.map((model) => model.runtimeIdentity.model.sourceModel), [qwen.sourceRepository, gpt2.sourceRepository]);
-    const policy = {
-      now: Date.parse("2026-12-14T00:00:00.000Z"),
-      online: true,
-      minimumSequence: 13,
-      lastAcceptedSequence: null,
-      expectedEngine: runtimeLock.engine,
-      runtimeLockModels: lockModels,
-    };
-    const verified = await browser.verifyCatalog(new Uint8Array(exactBytes), signature, verifier, policy);
-    assert.equal(verified.document.models.length, 2);
-    assert.equal(verified.allowDownloads, true);
-    // The checks are live: another engine build, or a lock with other weights, refuses it.
-    await assert.rejects(
-      () => browser.verifyCatalog(new Uint8Array(exactBytes), signature, verifier, {
-        ...policy, expectedEngine: { ...runtimeLock.engine, melatoninVersion: "0.4.2" },
-      }),
-      /Catalog engine .* is incompatible/,
-    );
+  await check("the app's parser accepts the catalog against the lock's published models", async () => {
+    const lock = catalogRuntimeLock(runtimeLock);
+    // The pending model is not published, so it is not in the lock the app checks against.
+    assert.deepEqual(lock.models.map((model) => model.model.sourceModel), [qwen.sourceRepository, gpt2.sourceRepository]);
+    assert.deepEqual(await parseWithAppParser(catalog, runtimeLock), parsed);
+    // A lock with other weights does not publish the variant.
     const otherWeights = structuredClone(runtimeLock);
     otherWeights.models[0].weightsSha256 = "9".repeat(64);
     await assert.rejects(
-      () => browser.verifyCatalog(new Uint8Array(exactBytes), signature, verifier, {
-        ...policy, runtimeLockModels: catalogRuntimeLockModels(otherWeights),
-      }),
-      /qwen3-fixture-q4f32 is not present in the embedded browser runtime lock/,
+      () => parseWithAppParser(catalog, otherWeights),
+      /qwen3-fixture-q4f32 is not a published model of the runtime lock/,
     );
+    const parses = (document) => browser.parseCatalog(document, lock);
     const tampered = structuredClone(catalog);
     tampered.models[0].variants[0].packs[1].modelIdentitySha256 = tampered.models[1].variants[0].modelIdentitySha256;
-    assert.throws(() => browser.validateCatalogDocument(tampered), /pack qwen3-fixture-jlens has a different model identity/);
-    const legacy = structuredClone(catalog);
-    legacy.models[0].variants[0].contextProfiles[0].bindingSha256 =
-      legacyContextBindingSha256("e".repeat(64), 2048);
-    assert.throws(() => browser.validateCatalogDocument(legacy), /context 2048 binding digest is invalid/);
+    assert.throws(() => parses(tampered), /pack qwen3-fixture-jlens has a different model identity/);
+    // A context binds the model identity, never the runtime identity.
+    const engineBound = structuredClone(catalog);
+    engineBound.models[0].variants[0].contextProfiles[0].bindingSha256 =
+      contextBindingSha256(qwenParsed.runtimeIdentitySha256, 2048);
+    assert.throws(() => parses(engineBound), /context 2048 binding digest is invalid/);
   });
 
   await check("the instrument rules that remain", async () => {
@@ -433,11 +449,11 @@ try {
     // Units-capable chat models no longer must ship R, S and units packs: core and an R lens do.
     const lean = await build(withPacks(0, (list) => list.filter((entry) => ["core", "jlens"].includes(entry.kind))));
     assert.deepEqual(lean.models[0].variants[0].packs.map((entry) => entry.kind), ["core", "jlens"]);
-    assert.doesNotThrow(() => browser.validateCatalogDocument(lean));
+    assert.doesNotThrow(() => browser.parseCatalog(lean, catalogRuntimeLock(runtimeLock)));
     // Several R lenses at one context are allowed.
     const twoLenses = await build(withPacks(0, (list) => [...list, { ...list[1], id: `${qwen.id}-jlens-2` }]));
     assert.equal(twoLenses.models[0].variants[0].packs.filter((entry) => entry.kind === "jlens").length, 2);
-    assert.doesNotThrow(() => browser.validateCatalogDocument(twoLenses));
+    assert.doesNotThrow(() => browser.parseCatalog(twoLenses, catalogRuntimeLock(runtimeLock)));
     // At most one SAE, S lens and units pack per context.
     for (const [kind, label] of [["sae", "SAE"], ["slens", "S-lens"], ["units", "units"]]) {
       await assert.rejects(

@@ -137,7 +137,7 @@ export const htmlGuides = [
       },
       {
         heading: "Download models and optional instruments",
-        paragraphs: ["Models and instrument packs are downloaded from the configured distribution providers and checked against the signed catalog and artifact hashes. Downloads support recovery and progress reporting. Compatible lens and SAE packs add layer and feature inspection; availability depends on the chosen model and pack.", "An installed app shell is not the same as installed model weights. Offline use depends on having the required model and runtime files stored locally. New downloads, remote artifact searches, and missing external feature descriptions need a connection."],
+        paragraphs: ["Models and instrument packs are downloaded from Hugging Face and checked against the file hashes in the model catalog that ships with the app. Downloads support recovery and progress reporting. Compatible lens and SAE packs add layer and feature inspection; availability depends on the chosen model and pack.", "An installed app shell is not the same as installed model weights. Offline use depends on having the required model and runtime files stored locally. New downloads, remote artifact searches, and missing external feature descriptions need a connection."],
         links: [{ label: "Hosted distribution and storage design", href: siteSource("webui/hosted/README.md") }],
       },
       {
@@ -190,8 +190,8 @@ export const htmlGuides = [
       },
       {
         heading: "Downloads and external services",
-        paragraphs: ["The model catalog, model weights, and compatible instrument packs are downloaded from Hugging Face and its delivery infrastructure, then checked against the signed catalog and artifact hashes. Hugging Face receives each file request; it does not receive your prompts, chats, or activations. Searching for remote manifold packs sends your search query to Hugging Face.", "SAE feature descriptions use bundled data when available. Opening a feature that has no bundled description can send an optional lookup to Neuronpedia. The request contains only the model name, SAE source, and feature number, without cookies, a referrer, your prompt, or your transcript. External links use the destination site's policies."],
-        links: [{ label: "Configured model distribution", href: siteSource("browser-runtime/distribution-lock.json") }, { label: "Remote manifold search", href: siteSource("webui/src/hosted/artifacts/hfManifolds.ts") }, { label: "SAE description lookups", href: source("webui/src/lib/saeDescriptions.ts") }],
+        paragraphs: ["Model weights and compatible instrument packs are downloaded from Hugging Face and its delivery infrastructure, then checked against the file hashes in the model catalog that ships with the app. Hugging Face receives each file request; it does not receive your prompts, chats, or activations. Searching for remote manifold packs sends your search query to Hugging Face.", "SAE feature descriptions use bundled data when available. Opening a feature that has no bundled description can send an optional lookup to Neuronpedia. The request contains only the model name, SAE source, and feature number, without cookies, a referrer, your prompt, or your transcript. External links use the destination site's policies."],
+        links: [{ label: "Model catalog", href: siteSource("browser-runtime/catalog.json") }, { label: "Remote manifold search", href: siteSource("webui/src/hosted/artifacts/hfManifolds.ts") }, { label: "SAE description lookups", href: source("webui/src/lib/saeDescriptions.ts") }],
       },
       {
         heading: "Hosting and network error reports",

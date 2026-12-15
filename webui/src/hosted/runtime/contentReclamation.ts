@@ -1,4 +1,4 @@
-import type { VerifiedCatalog } from "@stdlogits/drowse/webui/lib/runtime/contracts";
+import type { CatalogDocument } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import type { ContentAddressedStore } from "./contentStore";
 import { validPartialOwnersForCatalog } from "./downloader";
 
@@ -18,7 +18,7 @@ export interface ContentReclamation {
 }
 
 /**
- * Keeps the content store to what the accepted catalog owns, through its own install records and
+ * Keeps the content store to what the catalog owns, through its own install records and
  * garbage collection. An install whose id the catalog lists keeps exactly the objects the catalog
  * lists for that id (a model install: the variant's files and its required core pack's; a pack
  * install: the pack's files), and is removed if that leaves none. An install whose id the catalog
@@ -30,13 +30,13 @@ export interface ContentReclamation {
  *
  * On the switch to melatonin this frees the q0f32 variants (their MLC weights and core packs) and
  * each q4 variant's TVM library and MLC-only configuration files, while the q4 weights,
- * tensor-cache.json and tokenizer, which the new catalog lists with the same digests, stay and
- * leave the install current. An object another install still references stays, through its
+ * tensor-cache.json and tokenizer, which the catalog lists with the same digests, stay and leave
+ * the install current. An object another install still references stays, through its
  * reference count.
  */
 export async function reclaimRetiredContent(
   store: Pick<ContentAddressedStore, "listInstalls" | "registerInstall" | "removeInstall" | "collectGarbage">,
-  catalog: VerifiedCatalog,
+  catalog: CatalogDocument,
 ): Promise<ContentReclamation> {
   const owners = validPartialOwnersForCatalog(catalog);
   const closures = new Map<string, Set<string>>();

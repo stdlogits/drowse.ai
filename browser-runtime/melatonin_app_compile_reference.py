@@ -14,8 +14,7 @@ the same inputs, so the two Program JSON documents can be compared:
   ``sqrt(rank * eigenvalue) * basis`` in fp32, the pack's ridge);
 * the model is the ``mlc_q4_torch`` fp32 oracle over the same q4 weights, its loaded-weights
   fingerprint set to ``--fingerprint``, the ``model_fingerprint`` the pack's fits record (the
-  variant's ``modelIdentitySha256`` for a fit the current browser fitter or pack builder made; the
-  lock's legacy runtime identity for one MLC made).
+  variant's ``modelIdentitySha256``).
 
 Why the fingerprint is overridden and nothing else: a fit's capture identity is drowse-core's
 (capture version 4), the render of its rows (each row's token ids and pool index, in the fit's

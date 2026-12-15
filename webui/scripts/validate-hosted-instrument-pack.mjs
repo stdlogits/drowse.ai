@@ -66,7 +66,7 @@ if (!modelId || !KINDS.includes(kind) || !input || values.length !== 3) {
     "  --with loads another pack beside it (a units pack is read through the R and S packs it binds)\n" +
     "  --core-statistics names the core pack, or build_hosted_packs.py's staged core/ (units bind its neutral pass and whitener)\n" +
     "  --weights-sha256 a pending lock model's converted files' digest (convert_f16_artifacts.py lock-entry.json)\n" +
-    "A pack binds the model identity, or (published before melatonin) the lock's legacy runtime identity.",
+    "A pack binds the model identity (modelIdentitySha256).",
   );
 }
 
@@ -197,13 +197,10 @@ try {
     vite.ssrLoadModule("/src/hosted/runtime/browserInstrumentPacks.ts"),
     vite.ssrLoadModule("/src/lib/runtime/catalog.ts"),
   ]);
-  // The catalog lists every pack under the model identity; a pack published before melatonin
-  // names the lock's legacy identity inside, which the loader accepts through the load request.
   const fingerprint = binding.modelIdentitySha256;
   const registry = await BrowserInstrumentRegistry.load({
     model: { id: modelId, modelType: lock.modelType === "base" ? "base" : "chat" },
     variant: binding.variant(),
-    legacyRuntimeIdentitySha256: binding.legacyRuntimeIdentitySha256,
     prefillChunkSize: lock.prefillChunkSize,
     requiredCorePack: { files: [] },
     contextTokens: lock.contextProfiles[0],

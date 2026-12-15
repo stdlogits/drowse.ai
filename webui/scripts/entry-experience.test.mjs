@@ -30,7 +30,7 @@ try {
   assert.equal(sizeOptions[0].id, "gemma", "sorting never mutates the controller snapshot");
   assert.deepEqual(modelsBySize([]), []);
   assert.deepEqual(modelsBySize([{ id: "a", firstRunBytes: 0 }, { id: "b", firstRunBytes: 0 }]).map(model => model.id), ["a", "b"]);
-  const lockedDownload = { available: false, reason: "The signed catalog could not be verified." };
+  const lockedDownload = { available: false, reason: "The browser runtime and its models have not been published yet." };
   const availableDownload = { available: true, reason: "Downloads are ready." };
   const unavailableModel = { fit: "blocked", setupIssue: "Insufficient graphics memory.", reason: "A compact completion model." };
   assert.equal(downloadUnavailableReason(unavailableModel, lockedDownload), lockedDownload.reason);

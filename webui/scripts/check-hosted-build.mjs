@@ -8,6 +8,7 @@ import { guidePages, htmlGuidePaths, sitePages } from "./site-content.mjs";
 import { themeInitScript } from "./site-publication.mjs";
 import { agentCatalogPaths, agentResources, releaseRobots } from "./agent-discovery.mjs";
 import { drowseVersion } from "./drowse-package.mjs";
+import { hostedConnectOrigins } from "./hugging-face-origins.mjs";
 
 const root = resolve("dist-hosted");
 const release = process.argv.includes("--release");
@@ -49,10 +50,6 @@ const [builtLicense, sourceLicense] = await Promise.all([
   readFile(resolve(root, "LICENSE"), "utf8"),
   readFile(resolve("..", "LICENSE"), "utf8"),
 ]);
-const distributionLock = JSON.parse(await readFile(
-  resolve("..", "browser-runtime", "distribution-lock.json"),
-  "utf8",
-));
 const runtimeLock = JSON.parse(await readFile(
   resolve("..", "browser-runtime", "runtime-lock.json"),
   "utf8",
@@ -210,17 +207,10 @@ for (const required of [
   assert.ok(headers.includes(required), `hosted headers are missing ${required}`);
 }
 
-const connectOrigins = [...new Set([
-  "https://www.neuronpedia.org",
-  new URL(distributionLock.catalogUrl).origin,
-  new URL(distributionLock.signatureUrl).origin,
-  ...distributionLock.allowedCatalogRedirectOrigins,
-  ...distributionLock.allowedArtifactRedirectOrigins,
-])].sort();
-const expectedConnectSrc = `connect-src 'self' ${connectOrigins.join(" ")};`;
+const expectedConnectSrc = `connect-src 'self' ${hostedConnectOrigins().join(" ")};`;
 assert.ok(
   headers.includes(expectedConnectSrc),
-  `hosted connect-src must match the distribution lock: ${expectedConnectSrc}`,
+  `hosted connect-src must name exactly the download and description origins: ${expectedConnectSrc}`,
 );
 assert.doesNotMatch(headers, /connect-src[^;]*https:\/\/\*/);
 assert.match(headers, /\/assets\/\*[\s\S]*Cache-Control: public, max-age=31536000, immutable/);

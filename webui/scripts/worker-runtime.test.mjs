@@ -3,11 +3,9 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import {
-  FIXTURE_SIGNATURE,
-  catalogBytes,
   catalogFixture,
-  catalogRuntimeLockModels,
-  fixtureModelContract,
+  fixturePrefillChunkSize,
+  fixtureRuntimeLock,
 } from "./catalog-fixture.mjs";
 import { drowsePath } from "./drowse-package.mjs";
 
@@ -109,13 +107,7 @@ try {
     "/src/hosted/runtime/optionalPackCompatibility.ts",
   );
   const document = catalogFixture();
-  const verifiedCatalog = {
-    document,
-    exactBytes: catalogBytes(),
-    signature: FIXTURE_SIGNATURE,
-    allowDownloads: true,
-    stale: false,
-  };
+  const bundledCatalog = document;
   const variant = document.models[0].variants[0];
   const optionalPackProvenance = {
     license: "AGPL-3.0-or-later",
@@ -342,19 +334,7 @@ try {
           installs.length = 0;
         },
       },
-      catalogRepository: {
-        async get(request) {
-          if (overrides.catalogGet) return overrides.catalogGet(request);
-          return overrides.catalog ?? verifiedCatalog;
-        },
-        async withDownloadAuthorization(catalog, operation) {
-          if (overrides.withDownloadAuthorization) {
-            return overrides.withDownloadAuthorization(catalog, operation);
-          }
-          return operation();
-        },
-        async clear() { await overrides.catalogClear?.(); },
-      },
+      catalog: overrides.catalog ?? bundledCatalog,
       capabilityChecker: {
         async check() {
           overrides.onCapabilityCheck?.();
@@ -381,7 +361,7 @@ try {
         async clear() {},
       },
       modelBackend: overrides.modelBackend,
-      runtimeLockModels: overrides.runtimeLockModels ?? catalogRuntimeLockModels(),
+      runtimeLock: fixtureRuntimeLock(overrides.catalog ?? bundledCatalog),
       sessionPersistence: overrides.sessionPersistence ?? {
         async claim() { return { status: "missing" }; },
         async save(input, ownerEpoch) {
@@ -421,7 +401,7 @@ try {
   }
 
   async function acceptCatalog(scope) {
-    scope.send(request("catalog", "catalog", {}));
+    scope.send(request("catalog", "catalog", undefined));
     assert.equal((await response(scope, "catalog")).ok, true);
     scope.messages.length = 0;
   }
@@ -437,26 +417,6 @@ try {
     scope.messages.length = 0;
   }
 
-  test("worker reports an unverified hosted distribution as unavailable", async () => {
-    const scope = harness({
-      async download() {},
-      async downloadPack() {},
-      cancel() { return false; },
-    }, {
-      catalogGet() {
-        throw new catalogModule.CatalogValidationError(
-          "HOSTED_DISTRIBUTION_NOT_VERIFIED",
-          "The hosted Drowse artifact distribution has not been published yet",
-        );
-      },
-    });
-    scope.send(request("catalog-unverified", "catalog", {}));
-    const rejected = await response(scope, "catalog-unverified");
-    assert.equal(rejected.ok, false);
-    assert.equal(rejected.error.code, "HOSTED_DISTRIBUTION_NOT_VERIFIED");
-    assert.equal(rejected.error.status, 503);
-    assert.equal(rejected.error.recoverable, false);
-  });
 
   test("worker orders authoritative download progress and installation", async () => {
     let quotaChecked = false;
@@ -552,8 +512,8 @@ try {
         sha256: "9".repeat(64),
       }],
     };
-    const packCatalog = structuredClone(verifiedCatalog);
-    packCatalog.document.models[0].variants[0].packs.push(optionalPack);
+    const packCatalog = structuredClone(bundledCatalog);
+    packCatalog.models[0].variants[0].packs.push(optionalPack);
     const packProgress = {
       ...progress,
       packId: optionalPack.id,
@@ -657,8 +617,8 @@ try {
         sha256: "8".repeat(64),
       }],
     };
-    const packCatalog = structuredClone(verifiedCatalog);
-    packCatalog.document.models[0].variants[0].packs.push(optionalPack);
+    const packCatalog = structuredClone(bundledCatalog);
+    packCatalog.models[0].variants[0].packs.push(optionalPack);
     const normalWebGpu = compatibleCapabilities().webGpu;
     const limitedCapabilities = compatibleCapabilities({
       webGpu: {
@@ -778,8 +738,8 @@ try {
         sha256: "2".repeat(64),
       }],
     };
-    const packCatalog = structuredClone(verifiedCatalog);
-    const catalogVariant = packCatalog.document.models[0].variants[0];
+    const packCatalog = structuredClone(bundledCatalog);
+    const catalogVariant = packCatalog.models[0].variants[0];
     catalogVariant.packs.push(jlens, sae);
     const normalWebGpu = compatibleCapabilities().webGpu;
     const residentCapabilities = compatibleCapabilities({
@@ -901,8 +861,8 @@ try {
         sha256: "a".repeat(64),
       }],
     };
-    const packCatalog = structuredClone(verifiedCatalog);
-    packCatalog.document.models[0].variants[0].packs.push(optionalPack);
+    const packCatalog = structuredClone(bundledCatalog);
+    packCatalog.models[0].variants[0].packs.push(optionalPack);
     let scope;
     let reads = 0;
     const downloader = {
@@ -950,7 +910,7 @@ try {
     assert.equal(status.download.phase, "failed");
   });
 
-  for (const kind of ["sae", "jlens"]) test(`worker hides a stale same-ID ${kind} until it matches the current signed manifest`, async () => {
+  for (const kind of ["sae", "jlens"]) test(`worker hides a stale same-ID ${kind} until it matches the current catalog manifest`, async () => {
     const optionalPack = {
       id: `smollm2-${kind}-current`,
       kind,
@@ -972,8 +932,8 @@ try {
         sha256: "c".repeat(64),
       }],
     };
-    const packCatalog = structuredClone(verifiedCatalog);
-    packCatalog.document.models[0].variants[0].packs.push(optionalPack);
+    const packCatalog = structuredClone(bundledCatalog);
+    packCatalog.models[0].variants[0].packs.push(optionalPack);
     let scope;
     let downloadCalls = 0;
     const downloader = {
@@ -1015,17 +975,12 @@ try {
         },
       ],
     });
-    scope.send(request("unreconciled-pack-storage", "storage"));
-    assert.equal((await response(scope, "unreconciled-pack-storage")).ok, true);
-    assert.deepEqual(scope.messages.findLast(
-      (message) => message.kind === "event" && message.event === "status",
-    ).payload.installedPackIds, [optionalPack.id]);
     await prepareCapabilities(scope);
-    scope.send(request("current-pack-catalog", "catalog", {}));
+    scope.send(request("current-pack-catalog", "catalog", undefined));
     assert.equal((await response(scope, "current-pack-catalog")).ok, true);
     assert.deepEqual(scope.messages.findLast(
       (message) => message.kind === "event" && message.event === "status",
-    ).payload.installedPackIds, [], "catalog refresh must immediately reconcile pack versions");
+    ).payload.installedPackIds, [], "a pack install the catalog does not describe is not listed");
     scope.send(request("stale-pack-storage", "storage"));
     assert.equal((await response(scope, "stale-pack-storage")).ok, true);
     const staleStatus = scope.messages.findLast(
@@ -1053,7 +1008,7 @@ try {
     );
   });
 
-  test("worker hides a model install a newer catalog rebuilt until it is downloaded again", async () => {
+  test("worker hides a model install a newer deploy's catalog rebuilt until it is downloaded again", async () => {
     // A hook ABI bump rebuilds every library and core: the old install's objects no longer match
     // the variant, so the shell must download it again instead of adding new-runtime packs onto it.
     const stale = [
@@ -1073,15 +1028,15 @@ try {
     ).payload;
     scope.send(request("stale-model-storage", "storage"));
     assert.equal((await response(scope, "stale-model-storage")).ok, true);
-    assert.deepEqual(status().installedModelVariantIds, [variant.id], "without a catalog the install stands");
+    assert.deepEqual(status().installedModelVariantIds, [], "the catalog judges installs from the start");
     await prepareCapabilities(scope);
-    scope.send(request("stale-model-catalog", "catalog", {}));
+    scope.send(request("stale-model-catalog", "catalog", undefined));
     assert.equal((await response(scope, "stale-model-catalog")).ok, true);
     assert.deepEqual(status().installedModelVariantIds, []);
     assert.equal(status().selectedModelVariantId, null);
   });
 
-  test("catalog acceptance narrows listed installs, removes retired q0f32 ones and spares the unlisted rest", async () => {
+  test("the catalog request narrows listed installs, removes retired q0f32 ones and spares the unlisted rest", async () => {
     // The switch to melatonin: a q4 install holds its TVM library and MLC-only files beside the
     // weights the new catalog still lists; a q0f32 variant is retired; an unlisted pack and an
     // unlisted q4 variant stand, since a catalog that omits them must not cost a download.
@@ -1103,8 +1058,8 @@ try {
         sha256: "e".repeat(64),
       }],
     };
-    const packCatalog = structuredClone(verifiedCatalog);
-    packCatalog.document.models[0].variants[0].packs.push(optionalPack);
+    const packCatalog = structuredClone(bundledCatalog);
+    packCatalog.models[0].variants[0].packs.push(optionalPack);
     const current = [
       ...variant.files,
       ...variant.packs.find((pack) => pack.kind === "core").files,
@@ -1142,7 +1097,7 @@ try {
       (message) => message.kind === "event" && message.event === "status",
     ).payload;
     await prepareCapabilities(scope);
-    scope.send(request("reclaim-catalog", "catalog", {}));
+    scope.send(request("reclaim-catalog", "catalog", undefined));
     assert.equal((await response(scope, "reclaim-catalog")).ok, true);
     assert.deepEqual(idleRuns, ["ran"]);
     assert.deepEqual(
@@ -1165,7 +1120,7 @@ try {
     assert.equal(owners.has("model:retired-q0f32"), false);
   });
 
-  test("catalog acceptance leaves the content store alone when it is busy and survives a failed pass", async () => {
+  test("the catalog request leaves the content store alone when it is busy and survives a failed pass", async () => {
     const retired = { id: "retired-q0f32", kind: "model", objectHashes: ["c".repeat(64)], installedAt: 2 };
     const installs = [{
       id: variant.id,
@@ -1180,7 +1135,7 @@ try {
       cancel() { return false; },
     }, { installs, async runWhenContentIdle() { return false; } });
     await prepareCapabilities(busy);
-    busy.send(request("busy-catalog", "catalog", {}));
+    busy.send(request("busy-catalog", "catalog", undefined));
     assert.equal((await response(busy, "busy-catalog")).ok, true);
     assert.deepEqual(busy.installs.map(({ id }) => id), [variant.id, retired.id]);
 
@@ -1198,7 +1153,7 @@ try {
         async runWhenContentIdle(operation) { await operation(); return true; },
       });
       await prepareCapabilities(failing);
-      failing.send(request("failing-catalog", "catalog", {}));
+      failing.send(request("failing-catalog", "catalog", undefined));
       const accepted = await response(failing, "failing-catalog");
       assert.equal(accepted.ok, true);
       assert.equal(warnings.length, 1);
@@ -1230,8 +1185,8 @@ try {
         sha256: "e".repeat(64),
       }],
     };
-    const packCatalog = structuredClone(verifiedCatalog);
-    packCatalog.document.models[0].variants[0].packs.push(optionalPack);
+    const packCatalog = structuredClone(bundledCatalog);
+    packCatalog.models[0].variants[0].packs.push(optionalPack);
     let releasePreflight;
     let reportPreflight;
     const preflightStarted = new Promise((resolve) => (reportPreflight = resolve));
@@ -1294,8 +1249,8 @@ try {
         sha256: "b".repeat(64),
       }],
     };
-    const packCatalog = structuredClone(verifiedCatalog);
-    packCatalog.document.models[0].variants[0].packs.push(optionalPack);
+    const packCatalog = structuredClone(bundledCatalog);
+    packCatalog.models[0].variants[0].packs.push(optionalPack);
     const downloader = {
       async download() { return result; },
       async downloadPack() { assert.fail("rejected pack must not download"); },
@@ -1359,8 +1314,8 @@ try {
         sha256: "e".repeat(64),
       }],
     };
-    const packCatalog = structuredClone(verifiedCatalog);
-    packCatalog.document.models[0].variants[0].packs.push(optionalPack);
+    const packCatalog = structuredClone(bundledCatalog);
+    packCatalog.models[0].variants[0].packs.push(optionalPack);
     let scope;
     const downloader = {
       async download() { return result; },
@@ -1418,8 +1373,8 @@ try {
         sha256: "c".repeat(64),
       }],
     };
-    const packCatalog = structuredClone(verifiedCatalog);
-    packCatalog.document.models[0].variants[0].packs.push(optionalPack);
+    const packCatalog = structuredClone(bundledCatalog);
+    packCatalog.models[0].variants[0].packs.push(optionalPack);
     let scope;
     const downloader = {
       async download() { return result; },
@@ -1575,25 +1530,6 @@ try {
     transport.dispose();
   });
 
-  test("worker accepts and forwards explicit offline catalog state", async () => {
-    let received;
-    const scope = harness({
-      async download() { return result; },
-      cancel() { return false; },
-    }, {
-      catalogGet(request) {
-        received = request;
-        return verifiedCatalog;
-      },
-    });
-    scope.send(request("offline-catalog", "catalog", {
-      offline: true,
-      preferCached: true,
-    }));
-    const accepted = await response(scope, "offline-catalog");
-    assert.equal(accepted.ok, true);
-    assert.deepEqual(received, { offline: true, preferCached: true });
-  });
 
   test("worker requires a successful capability check before download", async () => {
     const scope = harness({
@@ -1686,60 +1622,7 @@ try {
     assert.deepEqual(status.installedModelVariantIds, []);
   });
 
-  test("worker rejects a superseded catalog before starting a download", async () => {
-    let downloads = 0;
-    const scope = harness({
-      async download(_catalog, _modelVariantId, options) {
-        return options.withCatalogAuthorization(async () => {
-          downloads += 1;
-          return result;
-        });
-      },
-      cancel() { return false; },
-    }, {
-      async withDownloadAuthorization() {
-        throw Object.assign(new Error("refresh the accepted catalog"), {
-          code: "CATALOG_SUPERSEDED",
-          recoverable: true,
-          status: 409,
-        });
-      },
-    });
-    await prepareDownload(scope);
-    scope.send(request("download-superseded", "download", downloadPayload()));
-    const rejected = await response(scope, "download-superseded");
-    assert.equal(rejected.error.code, "CATALOG_SUPERSEDED");
-    assert.equal(downloads, 0);
-  });
 
-  test("worker reports authorization-time catalog expiry as a recoverable conflict", async () => {
-    let downloads = 0;
-    const scope = harness({
-      async download(_catalog, _modelVariantId, options) {
-        return options.withCatalogAuthorization(async () => {
-          downloads += 1;
-          return result;
-        });
-      },
-      cancel() { return false; },
-    }, {
-      async withDownloadAuthorization() {
-        throw new catalogModule.CatalogValidationError(
-          "CATALOG_EXPIRED",
-          "The accepted catalog expired while queued",
-        );
-      },
-    });
-    await prepareDownload(scope);
-    scope.send(request("download-expired-at-admission", "download", downloadPayload()));
-    const rejected = await response(scope, "download-expired-at-admission");
-
-    assert.equal(rejected.ok, false);
-    assert.equal(rejected.error.code, "CATALOG_EXPIRED");
-    assert.equal(rejected.error.recoverable, true);
-    assert.equal(rejected.error.status, 409);
-    assert.equal(downloads, 0);
-  });
 
   test("worker preserves a loaded runtime when compatibility is rechecked", async () => {
     let checkCalls = 0;
@@ -1776,10 +1659,10 @@ try {
   });
 
   test("worker preserves a ready backend when a model switch fails preflight", async () => {
-    const switchCatalog = structuredClone(verifiedCatalog);
+    const switchCatalog = structuredClone(bundledCatalog);
     const alternate = structuredClone(variant);
     alternate.id = "fixture-alternate";
-    switchCatalog.document.models[0].variants.push(alternate);
+    switchCatalog.models[0].variants.push(alternate);
     let loads = 0;
     let unloads = 0;
     let requests = 0;
@@ -1877,22 +1760,6 @@ try {
     assert.deepEqual(calls, ["download"]);
   });
 
-  test("worker rechecks catalog expiry when a download starts", async () => {
-    const expiredCatalog = {
-      ...verifiedCatalog,
-      document: {
-        ...verifiedCatalog.document,
-        expiresAt: "2026-02-01T00:00:00.000Z",
-      },
-    };
-    const scope = harness({
-      async download() { return result; },
-      cancel() { return false; },
-    }, { catalog: expiredCatalog });
-    await prepareDownload(scope);
-    scope.send(request("download", "download", downloadPayload()));
-    assert.equal((await response(scope, "download")).error.code, "CATALOG_EXPIRED");
-  });
 
   test("worker settles a thrown capability check as failed", async () => {
     const scope = harness({
@@ -2487,15 +2354,12 @@ try {
     assert.deepEqual((await response(scope, "fixture-manifold-get-local")).result, local);
   });
 
-  test("a load carries the runtime lock's model contract for its variant", async () => {
+  test("a load carries the runtime lock's prefill chunk for its variant", async () => {
     const loads = [];
     const backend = new fakeModelBackendModule.DeterministicBrowserModelBackend();
     const load = backend.load.bind(backend);
     backend.load = async (loadRequest) => {
-      loads.push({
-        prefillChunkSize: loadRequest.prefillChunkSize,
-        legacyRuntimeIdentitySha256: loadRequest.legacyRuntimeIdentitySha256,
-      });
+      loads.push(loadRequest.prefillChunkSize);
       return load(loadRequest);
     };
     const scope = harness({
@@ -2505,7 +2369,7 @@ try {
     await prepareDownload(scope);
     scope.send(request("load-lock-block-sites", "load", downloadPayload()));
     assert.equal((await response(scope, "load-lock-block-sites")).ok, true);
-    assert.deepEqual(loads, [fixtureModelContract(variant)]);
+    assert.deepEqual(loads, [fixturePrefillChunkSize(variant)]);
   });
 
   test("the worker fixture serves the units members through its loaded model", async () => {
@@ -2565,14 +2429,13 @@ try {
     assert.equal((await response(scope, "clear-artifacts")).ok, true);
   });
 
-  test("clear-all waits for exact runtime cache cleanup after catalog removal", async () => {
+  test("clear-all waits for exact runtime cache cleanup", async () => {
     const calls = [];
     let finishRuntimeStorageClear;
     const scope = harness({
       async download() { return result; },
       cancel() { return false; },
     }, {
-      async catalogClear() { calls.push("catalog"); },
       async clearRuntimeStorage() {
         calls.push("runtime-storage");
         await new Promise((resolve) => { finishRuntimeStorageClear = resolve; });
@@ -2580,7 +2443,7 @@ try {
     });
     scope.send(request("clear-runtime-storage", "clear", undefined));
     await waitFor(() => calls.includes("runtime-storage"));
-    assert.deepEqual(calls, ["catalog", "runtime-storage"]);
+    assert.deepEqual(calls, ["runtime-storage"]);
     assert.equal(scope.messages.some(
       (message) => message.kind === "response" &&
         message.requestId === "clear-runtime-storage",
@@ -2934,9 +2797,9 @@ try {
     assert.equal(survivingVerifiedHashes.size, manifests.length - 1);
   });
 
-  test("worker binds a same-ID model install to the current signed manifest", async () => {
-    const currentCatalog = structuredClone(verifiedCatalog);
-    const currentVariant = currentCatalog.document.models[0].variants[0];
+  test("worker binds a same-ID model install to the current catalog manifest", async () => {
+    const currentCatalog = structuredClone(bundledCatalog);
+    const currentVariant = currentCatalog.models[0].variants[0];
     currentVariant.files[0].sha256 = "0".repeat(64);
     const currentManifests = [
       ...currentVariant.files,
@@ -3370,8 +3233,8 @@ try {
   });
 
   test("worker removes an optional pack whose verified object was evicted", async () => {
-    const packCatalog = structuredClone(verifiedCatalog);
-    const packVariant = packCatalog.document.models[0].variants[0];
+    const packCatalog = structuredClone(bundledCatalog);
+    const packVariant = packCatalog.models[0].variants[0];
     const optionalPack = {
       id: "fixture-evicted-sae",
       kind: "sae",
@@ -3479,8 +3342,8 @@ try {
         sha256: "2".repeat(64),
       }],
     };
-    const packCatalog = structuredClone(verifiedCatalog);
-    packCatalog.document.models[0].variants[0].packs.push(optionalPack, stalePack);
+    const packCatalog = structuredClone(bundledCatalog);
+    packCatalog.models[0].variants[0].packs.push(optionalPack, stalePack);
     const baseManifests = [
       ...variant.files,
       ...variant.packs.find((pack) => pack.kind === "core").files,
@@ -3543,8 +3406,8 @@ try {
   });
 
   test("worker fails before backend load when persisted state exposes ambiguous instrument packs", async () => {
-    const packCatalog = structuredClone(verifiedCatalog);
-    const packVariant = packCatalog.document.models[0].variants[0];
+    const packCatalog = structuredClone(bundledCatalog);
+    const packVariant = packCatalog.models[0].variants[0];
     const instrument = (id, sha256) => ({
       id,
       kind: "sae",
@@ -3625,8 +3488,8 @@ try {
   });
 
   test("worker loads multiple installed lens sources for in-session J/R swapping", async () => {
-    const packCatalog = structuredClone(verifiedCatalog);
-    const packVariant = packCatalog.document.models[0].variants[0];
+    const packCatalog = structuredClone(bundledCatalog);
+    const packVariant = packCatalog.models[0].variants[0];
     const instrument = (id, sha256) => ({
       id,
       kind: "jlens",
@@ -5476,8 +5339,8 @@ try {
   });
 
   test("worker cleanly reloads once after a ready-time non-OOM device loss", async () => {
-    const recoveryCatalog = structuredClone(verifiedCatalog);
-    const recoveryVariant = recoveryCatalog.document.models[0].variants[0];
+    const recoveryCatalog = structuredClone(bundledCatalog);
+    const recoveryVariant = recoveryCatalog.models[0].variants[0];
     const recoveryPacks = [
       ["recovery-jlens", "jlens", "b".repeat(64)],
       ["recovery-sae", "sae", "c".repeat(64)],
@@ -5623,52 +5486,6 @@ try {
     );
   });
 
-  test("device-loss recovery rejects a changed accepted artifact binding", async () => {
-    const changedCatalog = structuredClone(verifiedCatalog);
-    changedCatalog.document.models[0].variants[0].files[0].sha256 = "d".repeat(64);
-    let catalogReads = 0;
-    let loads = 0;
-    let deviceLoss;
-    const backend = {
-      async load(input) {
-        loads += 1;
-        deviceLoss = input.onDeviceLost;
-        return { prefillTokensPerSecond: 30, decodeTokensPerSecond: 12 };
-      },
-      async request() { return null; },
-      async generate() {},
-      async stop() {},
-      async unload() {},
-    };
-    const scope = harness({
-      async download() { return result; },
-      cancel() { return false; },
-    }, {
-      catalogGet() {
-        catalogReads += 1;
-        return catalogReads === 1 ? verifiedCatalog : changedCatalog;
-      },
-      modelBackend: backend,
-    });
-    await prepareDownload(scope);
-    scope.send(request("load-before-catalog-change", "load", downloadPayload()));
-    assert.equal((await response(scope, "load-before-catalog-change")).ok, true);
-    scope.send(request("replace-catalog-before-recovery", "catalog", { refresh: true }));
-    assert.equal((await response(scope, "replace-catalog-before-recovery")).ok, true);
-    scope.messages.length = 0;
-
-    deviceLoss({
-      code: "GPU_DEVICE_LOST",
-      message: "fixture adapter reset",
-      confirmedOom: false,
-    });
-    const terminal = await waitFor(() => scope.messages.find((message) =>
-      message.kind === "event" && message.event === "error" &&
-      message.payload?.scope === "lifecycle"
-    ));
-    assert.equal(terminal.payload.failure.code, "MODEL_RECOVERY_BINDING_CHANGED");
-    assert.equal(loads, 1);
-  });
 
   test("device-loss recovery rejects an install removed after initial load", async () => {
     let loads = 0;
@@ -6557,7 +6374,15 @@ try {
       cancel() { return false; },
     }, {
       installs: [
-        { id: variant.id, kind: "model", objectHashes: [], installedAt: 1 },
+        {
+          id: variant.id,
+          kind: "model",
+          objectHashes: [
+            ...variant.files,
+            ...variant.packs.find((pack) => pack.kind === "core").files,
+          ].map((file) => file.sha256),
+          installedAt: 1,
+        },
         { id: "fixture-sae", kind: "pack", objectHashes: [], installedAt: 2 },
         { id: "fixture-core", kind: "pack", objectHashes: [], installedAt: 3 },
       ],
@@ -7010,7 +6835,7 @@ try {
     const pending = transport.call("check", undefined);
     await assert.rejects(pending, /request check timed out/);
     assert.equal(worker.terminated, true);
-    await assert.rejects(transport.call("catalog", {}), /closed/);
+    await assert.rejects(transport.call("catalog", undefined), /closed/);
   });
 
   test("transport cleans up a request when postMessage rejects it synchronously", async () => {

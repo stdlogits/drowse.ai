@@ -29,7 +29,7 @@ try {
   }
   assert.ok(html.includes("Gemma 3 270M"), "the smallest locked chat model is listed");
 
-  // One storage range (signed catalog sequence 9; the lock has no sizes) is used everywhere it appears.
+  // One storage range (the published models' downloads; the lock has no sizes) is used everywhere it appears.
   const range = landingSource.match(/const storageRange = "(\d\.\d to \d\.\d GB)"/)?.[1];
   assert.ok(range, "the storage range is declared once");
   assert.ok(html.includes(`${range} per model`), `requirements state ${range}`);

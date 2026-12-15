@@ -1,5 +1,5 @@
 import type {
-  CatalogWorkerRequest,
+  CatalogDocument,
   DeviceLoadRecord,
   DownloadProgress,
   DownloadWorkerResult,
@@ -10,14 +10,13 @@ import type {
   RuntimeCapabilities,
   RuntimeClient,
   RuntimeSnapshot,
-  VerifiedCatalog,
   WorkerEventEnvelope,
   WorkerScopedFailure,
 } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import { rankCatalogModels } from "../../lib/runtime/recommendation";
 import { ApiError } from "@stdlogits/drowse/webui/lib/runtime/errors";
 import { cacheOfflineRuntimeAssets } from "./offlineRuntimeAssets";
-import { retireWebLlmStorageOnce } from "./legacyRuntimeStorage";
+import { retireOldRuntimeStorageOnce } from "./legacyRuntimeStorage";
 import { clearDrowseLocalData } from "@stdlogits/drowse/webui/lib/runtime/localData";
 import { initialRuntimeSnapshot, runtimeFailure } from "../../lib/runtime/state";
 import {
@@ -50,7 +49,8 @@ export interface HostedControllerOptions extends WorkerRpcOptions {
   ownershipFactory?: (options: RuntimeOwnershipOptions) => RuntimeOwnership;
   runDestructiveExclusive?: <T>(operation: () => Promise<T>) => Promise<T>;
   clearLocalData?: () => void;
-  /** The one-time removal of the retired WebLLM runtime's storage, started after a model loads. */
+  /** The one-time removal of the retired runtime's storage (WebLLM's caches and the signed
+   *  catalog's database), started after a model loads. */
   retireLegacyRuntimeStorage?: () => Promise<unknown>;
 }
 
@@ -102,7 +102,7 @@ export class HostedControllerImpl implements HostedController {
       withHostedDestructiveLock;
     this.clearLocalData = options.clearLocalData ?? clearDrowseLocalData;
     this.retireLegacyRuntimeStorage = options.retireLegacyRuntimeStorage ??
-      (() => retireWebLlmStorageOnce());
+      (() => retireOldRuntimeStorageOnce());
     this.unsubscribeEvents = this.transport.subscribe((event) => this.onWorkerEvent(event));
     this.unsubscribeFailures = this.transport.subscribeFailure((reason) => {
       this.ownership?.release();
@@ -134,12 +134,12 @@ export class HostedControllerImpl implements HostedController {
     }
   }
 
-  catalog(request: CatalogWorkerRequest = {}): Promise<VerifiedCatalog> {
-    return this.transport.call("catalog", request);
+  catalog(): Promise<CatalogDocument> {
+    return this.transport.call("catalog", undefined);
   }
 
   recommend(
-    catalog: VerifiedCatalog,
+    catalog: CatalogDocument,
     preference: ModelPreference,
     contextTokens = 2048,
     language?: string,
@@ -147,7 +147,7 @@ export class HostedControllerImpl implements HostedController {
   ): ModelRecommendation[] {
     if (!this.capabilities) throw new Error("Run the compatibility check first");
     assertAppleMobileContext(this.capabilities, contextTokens);
-    return rankCatalogModels(catalog.document.models, {
+    return rankCatalogModels(catalog.models, {
       capabilities: this.capabilities,
       contextTokens,
       loadRecords: this.loadRecords,
@@ -327,7 +327,7 @@ export class HostedControllerImpl implements HostedController {
       .then(() => this.retireLegacyRuntimeStorage())
       .then(() => undefined, (error: unknown) => {
         this.legacyRuntimeStorageRetirement = null;
-        console.warn("Drowse could not remove the retired WebLLM model cache; it will retry after the next model load.", error);
+        console.warn("Drowse could not remove the retired runtime's storage; it will retry after the next model load.", error);
       });
   }
 

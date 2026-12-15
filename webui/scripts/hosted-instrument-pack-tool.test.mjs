@@ -12,8 +12,8 @@ import { lockPackBinding } from "./hosted-pack-binding.mjs";
 const exec = promisify(execFile);
 const webuiRoot = resolve(import.meta.dirname, "..");
 const repositoryRoot = resolve(webuiRoot, "..");
-// The repository lock: qwen3-1.7b is resolved (packs bind its model identity, or the legacy
-// identity its packs were published under); gpt2-base is pending until its f16 upload.
+// The repository lock: qwen3-1.7b is resolved (packs bind its model identity); gpt2-base is
+// pending until its f16 upload.
 const runtimeLock = JSON.parse(
   await readFile(
     resolve(repositoryRoot, "browser-runtime/runtime-lock.json"),
@@ -25,11 +25,10 @@ const lock = runtimeLock.models.find(
 );
 const binding = lockPackBinding(runtimeLock, lock.id);
 const fingerprint = binding.modelIdentitySha256;
-assert.match(lock.legacyRuntimeIdentitySha256, /^[0-9a-f]{64}$/);
-assert.equal(binding.boundAs(fingerprint), "model");
-assert.equal(binding.boundAs(lock.legacyRuntimeIdentitySha256), "legacy");
-assert.equal(binding.boundAs("0".repeat(64)), null);
-assert.notEqual(binding.contextBinding("model", 2048), binding.contextBinding("legacy", 2048));
+assert.deepEqual(
+  binding.variant().contextProfiles.map((profile) => profile.bindingSha256),
+  lock.contextProfiles.map((contextTokens) => binding.contextBinding(contextTokens)),
+);
 assert.throws(() => lockPackBinding(runtimeLock, "gpt2-base"), /pending in the runtime lock/);
 assert.equal(lockPackBinding(runtimeLock, "gpt2-base", { weightsSha256: "e".repeat(64) }).pending, true);
 assert.throws(
@@ -164,10 +163,8 @@ assert.equal(result.descriptor.features, 2);
 assert.equal(result.descriptor.layer, 16);
 assert.equal(result.modelIdentitySha256, fingerprint);
 
-// The same pack as published before melatonin, bound to the lock's legacy identity, and one
-// bound to neither.
+// The same pack bound to another model identity.
 for (const [name, modelFingerprint, accepted] of [
-  ["legacy-sae-pack", lock.legacyRuntimeIdentitySha256, true],
   ["foreign-sae-pack", "f".repeat(64), false],
 ]) {
   const directory = join(root, name);

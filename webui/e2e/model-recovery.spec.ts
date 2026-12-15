@@ -18,7 +18,7 @@ async function mountRecovery(page: Page, fits = ["recommended"]) {
       tier: "fastest", fit, installed: false, setupComplete: false,
       reason: fit === "blocked" ? "Not supported on this device" : "This model may exceed available memory",
       size: "1 GB", context: "2K", contextTokens: 2048, language: "English",
-      sourceUrl: "https://huggingface.co/a9lim/polythetic", license: "Apache-2.0",
+      sourceUrl: "https://huggingface.co/a9lim/polythetic", license: { name: "Apache-2.0", url: "https://huggingface.co/a9lim/drowse-web-fixture/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/LICENSE.model", notice: null },
       modelDownloadBytes: 100, firstRunBytes: 100, remainingDownloadBytes: 100, firstRunPacks: [],
     }));
     const records = models.map((model, index) => ({

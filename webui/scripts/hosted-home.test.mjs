@@ -10,7 +10,7 @@ try {
   const { render } = await server.ssrLoadModule("svelte/server");
   const { default: HostedHome } = await server.ssrLoadModule("/src/hosted/ui/HostedHome.svelte");
   const model = {
-    id: "gemma", modelId: "google/gemma", tier: "fastest", name: "Gemma 3 1B", sourceUrl: "", license: "", size: "1 GB",
+    id: "gemma", modelId: "google/gemma", tier: "fastest", name: "Gemma 3 1B", sourceUrl: "", license: null, size: "1 GB",
     context: "2K", contextTokens: 2048, fit: "recommended", installed: true, reason: "", language: "", modelDownloadBytes: 1,
     firstRunBytes: 1, remainingDownloadBytes: 0, firstRunPacks: [], setupComplete: true,
   };

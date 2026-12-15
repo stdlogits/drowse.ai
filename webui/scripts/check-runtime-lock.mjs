@@ -1,15 +1,17 @@
-// The browser runtime lock and the distribution lock: their structure, each model's fields, the
-// engine build against the installed melatonin and drowse-core packages, and the CSP's connect
-// sources. A verified lock may carry pending models (published neither at a revision nor with a
-// weights digest), which the app does not offer; `--release` refuses them. Run directly
-// (`node scripts/check-runtime-lock.mjs [--release]`); the other exports serve the release tools.
+// The browser runtime lock and the catalog the app ships: the lock's structure and each model's
+// fields, its engine build against the installed melatonin and drowse-core packages, the committed
+// browser-runtime/catalog.json parsed against it by the app's own parser, and the CSP's connect
+// sources. A lock may carry pending models (published neither at a revision nor with a weights
+// digest); the app does not offer them, so a catalog that lists one does not parse. `--release`
+// also refuses an empty catalog. Run directly (`node scripts/check-runtime-lock.mjs [--release]`);
+// the other exports serve the release tools.
 
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { thinkingProfile } from "./hosted-model-profiles.mjs";
 import { pendingRuntimeModel, validateRuntimeLock } from "./runtime-lock-document.mjs";
-import { CURRENT_CATALOG_URLS } from "./hosted-catalog-location.mjs";
+import { hostedConnectOrigins } from "./hugging-face-origins.mjs";
 
 const repositoryRoot = fileURLToPath(new URL("../../", import.meta.url));
 /** Where the engine build's packages and wasm binaries are installed. */
@@ -67,7 +69,7 @@ async function main() {
   const options = parseArguments(process.argv.slice(2));
   const read = (path) => readFile(new URL(path, import.meta.url), "utf8");
   const lock = JSON.parse(await read("../../browser-runtime/runtime-lock.json"));
-  const distribution = JSON.parse(await read("../../browser-runtime/distribution-lock.json"));
+  const catalog = JSON.parse(await read("../../browser-runtime/catalog.json"));
 
   validateRuntimeLock(lock);
   for (const model of lock.models) {
@@ -86,110 +88,27 @@ async function main() {
   if (lock.status === "verified" && pending.length === lock.models.length) {
     throw new Error("verified browser runtime lock offers no model");
   }
-  if (options.release && pending.length > 0) {
-    throw new Error(`a release cannot ship pending models (publish them or remove them from the lock): ${pending.join(", ")}`);
+  // Imported late: it starts Vite to load the app's parser.
+  const { parseWithAppParser } = await import("./build-hosted-catalog.mjs");
+  const parsed = await parseWithAppParser(catalog, lock);
+  if (options.release && parsed.models.length === 0) {
+    throw new Error("a release cannot ship an empty catalog: build it with build-hosted-catalog.mjs RELEASE_SPEC");
   }
-  validateDistribution(distribution);
-  if (distribution.status === "verified" && lock.status !== "verified") {
-    throw new Error("verified browser distribution requires a verified runtime");
-  }
-  validateHostedConnectSources(await read("../public-hosted/_headers"), distribution);
+  validateHostedConnectSources(await read("../public-hosted/_headers"));
   console.log(`Browser runtime lock: ${lock.status}, melatonin ${lock.engine.melatoninVersion}, drowse-core ${lock.engine.drowseCoreVersion}`);
   if (pending.length > 0) console.log(`Pending models (not offered): ${pending.join(", ")}`);
-  console.log(`Browser distribution lock: ${distribution.status}`);
+  console.log(`Catalog: ${parsed.models.map((model) => model.id).join(", ") || "empty"}`);
 }
 
-function validateDistribution(value) {
-  exactKeys(value, [
-    "$schema",
-    "schemaVersion",
-    "status",
-    "catalogUrl",
-    "signatureUrl",
-    "minimumAcceptedSequence",
-    "publicKeys",
-    "allowedCatalogRedirectOrigins",
-    "allowedArtifactRedirectOrigins",
-  ], "distribution lock");
-  if (value.schemaVersion !== 1) throw new Error("unsupported distribution lock schema");
-  if (!["feasibility-required", "verified"].includes(value.status)) {
-    throw new Error("invalid browser distribution lock status");
-  }
-  // Each runtime generation reads its catalog at its own path (hosted-catalog-location.mjs).
-  if (value.catalogUrl !== CURRENT_CATALOG_URLS.catalogUrl) throw new Error("unexpected browser catalog URL");
-  if (value.signatureUrl !== CURRENT_CATALOG_URLS.signatureUrl) {
-    throw new Error("unexpected browser catalog signature URL");
-  }
-  if (!Number.isSafeInteger(value.minimumAcceptedSequence) || value.minimumAcceptedSequence < 1) {
-    throw new Error("invalid minimum accepted catalog sequence");
-  }
-  if (!Array.isArray(value.publicKeys) || value.publicKeys.length > 2) {
-    throw new Error("browser catalog key ring must contain at most two keys");
-  }
-  const keyIds = new Set();
-  for (const key of value.publicKeys) {
-    exactKeys(key, ["keyId", "ed25519PublicKeyBase64"], "catalog public key");
-    if (typeof key.keyId !== "string" || !key.keyId || keyIds.has(key.keyId)) {
-      throw new Error("catalog public key IDs must be unique and non-empty");
-    }
-    keyIds.add(key.keyId);
-    const decoded = Buffer.from(String(key.ed25519PublicKeyBase64), "base64");
-    if (decoded.length !== 32 || decoded.toString("base64") !== key.ed25519PublicKeyBase64) {
-      throw new Error(`catalog public key ${key.keyId} is invalid`);
-    }
-  }
-  validateOrigins(value.allowedCatalogRedirectOrigins, "catalog redirect");
-  validateOrigins(value.allowedArtifactRedirectOrigins, "artifact redirect");
-  if (value.status === "verified") {
-    if (value.publicKeys.length !== 2) throw new Error("verified distribution must embed current and next catalog keys");
-    if (!value.allowedCatalogRedirectOrigins.some((origin) => origin === "https://huggingface.co")) {
-      throw new Error("verified distribution must allow the catalog origin");
-    }
-    if (value.allowedArtifactRedirectOrigins.length === 0) {
-      throw new Error("verified distribution must allow an artifact redirect origin");
-    }
-  }
-}
-
-function validateOrigins(values, label) {
-  if (!Array.isArray(values) || new Set(values).size !== values.length) {
-    throw new Error(`${label} origins must be a unique array`);
-  }
-  for (const value of values) {
-    let url;
-    try {
-      url = new URL(value);
-    } catch {
-      throw new Error(`${label} origin is invalid`);
-    }
-    if (url.protocol !== "https:" || url.origin !== value) throw new Error(`${label} origin must be an HTTPS origin`);
-  }
-}
-
-export function validateHostedConnectSources(headers, distributionLock) {
+/** The CSP's connect-src is the app's own origin and exactly the origins it fetches from:
+ *  Hugging Face and its download redirect, and Neuronpedia (hugging-face-origins.mjs). */
+export function validateHostedConnectSources(headers) {
   const match = /(?:^|;)\s*connect-src\s+([^;\n]+)/m.exec(headers);
   if (!match) throw new Error("hosted CSP has no connect-src directive");
   const actual = new Set(match[1].trim().split(/\s+/));
-  const expected = new Set([
-    "'self'",
-    "https://www.neuronpedia.org",
-    ...distributionLock.allowedCatalogRedirectOrigins,
-    ...distributionLock.allowedArtifactRedirectOrigins,
-  ]);
+  const expected = new Set(["'self'", ...hostedConnectOrigins()]);
   if (actual.size !== expected.size || [...actual].some((source) => !expected.has(source))) {
-    throw new Error("hosted CSP connect-src does not match distribution and description sources");
-  }
-  if ([...actual].some((source) => source.includes("*"))) {
-    throw new Error("hosted CSP connect-src must not contain wildcard origins");
-  }
-}
-
-function exactKeys(value, keys, label) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be an object`);
-  const actual = Object.keys(value).sort();
-  const expected = [...keys].sort();
-  if (actual.length !== expected.length || actual.some((key, index) => key !== expected[index])) {
-    throw new Error(`${label} has unknown or missing fields`);
+    throw new Error("hosted CSP connect-src does not match the download and description sources");
   }
 }
 

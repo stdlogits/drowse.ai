@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { validateHostedConnectSources } from "./check-runtime-lock.mjs";
+import { hostedConnectOrigins } from "./hugging-face-origins.mjs";
 import { releaseRobots } from "./agent-discovery.mjs";
 import {
   accessHeaders,
@@ -26,17 +27,14 @@ assert.throws(() => assertJavaScriptResponse(new Response("<html></html>", { hea
 assert.throws(() => assertJavaScriptResponse(new Response("not found", { status: 404 })), /did not return/);
 assert.equal(workboxRuntimeName('define(["./workbox-651d168f"], function () { precache([{url:"assets/workbox-window.prod.es5-Bd17z0YL.js"}]); });'), "workbox-651d168f.js");
 assert.throws(() => workboxRuntimeName('precache([{url:"assets/workbox-window.prod.es5-Bd17z0YL.js"}]);'));
-const distributionLock = {
-  catalogUrl: "https://huggingface.co/a9lim/catalog/catalog.json",
-  signatureUrl: "https://huggingface.co/a9lim/catalog/catalog.sig.json",
-  allowedCatalogRedirectOrigins: ["https://huggingface.co"],
-  allowedArtifactRedirectOrigins: ["https://cdn.example.test"],
-};
-const connectSources = "connect-src 'self' https://www.neuronpedia.org https://huggingface.co https://cdn.example.test;";
-assert.doesNotThrow(() => validateHostedConnectSources(connectSources, distributionLock));
-assert.throws(() => validateHostedConnectSources(connectSources.replace("https://www.neuronpedia.org ", ""), distributionLock));
-assert.throws(() => validateHostedConnectSources(connectSources.replace("https://www.neuronpedia.org", "https://unexpected.example.test"), distributionLock));
-assert.throws(() => validateHostedConnectSources(connectSources.replace("https://www.neuronpedia.org", "https://*.neuronpedia.org"), distributionLock));
+// The app connects to itself, Hugging Face (models, packs, manifold search), its artifact CDN and
+// Neuronpedia, in any order.
+assert.deepEqual(hostedConnectOrigins(), ["https://huggingface.co", "https://us.aws.cdn.hf.co", "https://www.neuronpedia.org"]);
+const connectSources = "connect-src 'self' https://www.neuronpedia.org https://huggingface.co https://us.aws.cdn.hf.co;";
+assert.doesNotThrow(() => validateHostedConnectSources(connectSources));
+assert.throws(() => validateHostedConnectSources(connectSources.replace("https://www.neuronpedia.org ", "")));
+assert.throws(() => validateHostedConnectSources(connectSources.replace("https://www.neuronpedia.org", "https://unexpected.example.test")));
+assert.throws(() => validateHostedConnectSources(connectSources.replace("https://www.neuronpedia.org", "https://*.neuronpedia.org")));
 
 function expectFailure(callback, pattern) {
   assert.throws(callback, pattern);
@@ -120,7 +118,7 @@ await assert.rejects(
   /\/app is publicly reachable/,
 );
 
-const csp = [...expectedCsp(distributionLock)]
+const csp = [...expectedCsp()]
   .map(([name, values]) => `${name} ${values.join(" ")}`)
   .join("; ");
 const headers = {
@@ -134,7 +132,7 @@ const headers = {
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
 };
-assert.doesNotThrow(() => assertSecurityHeaders(new Response("", { headers }), distributionLock));
+assert.doesNotThrow(() => assertSecurityHeaders(new Response("", { headers })));
 expectFailure(
   () => assertSecurityHeaders(
     new Response("", {
@@ -143,7 +141,6 @@ expectFailure(
         "Content-Security-Policy": csp.replace("; worker-src 'self' blob:", ""),
       },
     }),
-    distributionLock,
   ),
   /directive set differs/,
 );

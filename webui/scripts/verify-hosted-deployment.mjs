@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "@playwright/test";
 import { releaseRobots } from "./agent-discovery.mjs";
+import { hostedConnectOrigins } from "./hugging-face-origins.mjs";
 
 const usage = `Usage:
   CF_ACCESS_CLIENT_ID=... CF_ACCESS_CLIENT_SECRET=... \\
@@ -145,18 +146,11 @@ export function parseCsp(value) {
   return directives;
 }
 
-export function expectedCsp(distributionLock) {
-  const connectOrigins = [...new Set([
-    "https://www.neuronpedia.org",
-    new URL(distributionLock.catalogUrl).origin,
-    new URL(distributionLock.signatureUrl).origin,
-    ...distributionLock.allowedCatalogRedirectOrigins,
-    ...distributionLock.allowedArtifactRedirectOrigins,
-  ])].sort();
+export function expectedCsp() {
   return new Map([
     ["default-src", ["'self'"]],
     ["base-uri", ["'self'"]],
-    ["connect-src", ["'self'", ...connectOrigins]],
+    ["connect-src", ["'self'", ...hostedConnectOrigins()]],
     ["font-src", ["'self'", "data:"]],
     ["form-action", ["'self'"]],
     ["frame-ancestors", ["'none'"]],
@@ -169,7 +163,7 @@ export function expectedCsp(distributionLock) {
   ]);
 }
 
-export function assertSecurityHeaders(response, distributionLock) {
+export function assertSecurityHeaders(response) {
   assertHeader(response, "Cross-Origin-Opener-Policy", "same-origin");
   assertHeader(response, "Cross-Origin-Embedder-Policy", "require-corp");
   assertHeader(response, "Cross-Origin-Resource-Policy", "same-origin");
@@ -181,7 +175,7 @@ export function assertSecurityHeaders(response, distributionLock) {
   const csp = normalizedHeader(response, "Content-Security-Policy");
   assert.ok(csp, `${response.url} is missing Content-Security-Policy`);
   const actual = parseCsp(csp);
-  const expected = expectedCsp(distributionLock);
+  const expected = expectedCsp();
   assert.deepEqual(
     [...actual.keys()].sort(),
     [...expected.keys()].sort(),
@@ -492,9 +486,6 @@ async function main() {
   }
   const origin = deploymentOrigin(options.baseUrl);
   const headers = accessHeaders(options.channel);
-  const distributionLock = JSON.parse(
-    await readFile(new URL("../../browser-runtime/distribution-lock.json", import.meta.url), "utf8"),
-  );
 
   if (options.channel !== "release") await assertAccessProtected(origin);
   const [rootResponse, appResponse, robotsResponse] = await Promise.all([
@@ -510,7 +501,7 @@ async function main() {
 
   for (const response of [rootResponse, appResponse]) {
     assertMime(response, "text/html");
-    assertSecurityHeaders(response, distributionLock);
+    assertSecurityHeaders(response);
     assertRobotsHeader(response, options.channel);
   }
   assertChannelHtml(rootHtml, options.channel, options.revision);
@@ -518,7 +509,7 @@ async function main() {
   for (const path of ["/app/", "/credits", "/contact"]) {
     const response = await fetchRoute(origin, path, headers);
     assertMime(response, "text/html");
-    assertSecurityHeaders(response, distributionLock);
+    assertSecurityHeaders(response);
     assertRobotsHeader(response, options.channel);
     assertChannelHtml(await response.text(), options.channel, options.revision);
   }
@@ -527,7 +518,7 @@ async function main() {
     const response = await fetch(new URL(path, origin), { cache: "no-store", credentials: "omit", headers, redirect: "manual", signal: AbortSignal.timeout(20_000) });
     assert.equal(response.status, status, `${path} returned HTTP ${response.status}, expected ${status}`);
     if (location) assert.equal(new URL(response.headers.get("location") ?? "", origin).pathname, location, `${path} must redirect to ${location}`);
-    else assertSecurityHeaders(response, distributionLock);
+    else assertSecurityHeaders(response);
   }
   assertRobotsFile(robots, options.channel);
   await assertPwaAssets(origin, headers, rootHtml);

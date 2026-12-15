@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,43 +17,17 @@ const exec = promisify(execFile);
 const script = (name) => new URL(`./${name}`, import.meta.url).pathname;
 const dir = await mkdtemp(join(tmpdir(), "drowse-catalog-test-"));
 
-// A signed catalog verifies, and the same signature refuses an edited catalog.
-{
-  const catalog = join(dir, "catalog.json");
-  const signature = join(dir, "catalog.sig.json");
-  const privateKeyPath = join(dir, "private.pem");
-  const publicKeyPath = join(dir, "public.pem");
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  await Promise.all([
-    writeFile(catalog, '{"schemaVersion":1,"sequence":7}\n'),
-    writeFile(privateKeyPath, privateKey.export({ type: "pkcs8", format: "pem" })),
-    writeFile(publicKeyPath, publicKey.export({ type: "spki", format: "pem" })),
-  ]);
-  await exec(process.execPath, [script("sign-catalog.mjs"), catalog, privateKeyPath, "test-key", signature]);
-  const verified = await exec(process.execPath, [script("verify-catalog.mjs"), catalog, signature, publicKeyPath]);
-  assert.match(verified.stdout, /Verified catalog sequence 7/);
-  await writeFile(catalog, '{"schemaVersion":1,"sequence":8}\n');
-  await assert.rejects(
-    exec(process.execPath, [script("verify-catalog.mjs"), catalog, signature, publicKeyPath]),
-    /catalog signature verification failed/,
-  );
-  const envelope = JSON.parse(await readFile(signature, "utf8"));
-  assert.equal(envelope.algorithm, "Ed25519");
-  assert.equal(envelope.keyId, "test-key");
-}
-
-// The repository's locks pass the checker; a release refuses pending models.
+// The repository's lock and catalog pass the checker.
 {
   const { stdout } = await exec(process.execPath, [script("check-runtime-lock.mjs")]);
   assert.match(stdout, /Browser runtime lock: verified, melatonin /);
-  assert.match(stdout, /Browser distribution lock: /);
+  assert.match(stdout, /Catalog: /);
   assert.deepEqual(parseCheckArguments([]), { release: false });
   assert.deepEqual(parseCheckArguments(["--release"]), { release: true });
   assert.throws(() => parseCheckArguments(["--force"]), /usage/);
 }
 
-// The lock (schema 3): its engine is the installed build; pending models are listed, not offered;
-// the legacy alias is the MLC catalog's identity for each model.
+// The lock (schema 3): its engine is the installed build; pending models are listed, not offered.
 {
   const lock = JSON.parse(await readFile(new URL("../../browser-runtime/runtime-lock.json", import.meta.url), "utf8"));
   assert.doesNotThrow(() => validateRuntimeLock(lock));
@@ -92,8 +65,10 @@ const dir = await mkdtemp(join(tmpdir(), "drowse-catalog-test-"));
     lock.models.filter((model) => model.convertedRevision === null).map((model) => model.id),
   );
   assert.throws(() => lockedModelIdentity(lock, pending[0] ?? "none"), /pending|unknown/);
-  // Every published model carries its v3 catalog identity as the legacy alias.
-  for (const model of lock.models) assert.match(model.legacyRuntimeIdentitySha256, /^[0-9a-f]{64}$/);
+  assert.throws(
+    () => validateRuntimeLock(withModel("qwen3-1.7b", (model) => { model.legacyRuntimeIdentitySha256 = "0".repeat(64); })),
+    /unknown or missing fields/,
+  );
   const offered = lock.models.find((model) => model.convertedRevision !== null);
   const identity = lockedModelIdentity(lock, offered.id);
   assert.equal(identity.wireFormat, "melatonin-hook-program-v1");
@@ -120,4 +95,4 @@ const dir = await mkdtemp(join(tmpdir(), "drowse-catalog-test-"));
   assert.match(manifest.files[0].sha256, /^[0-9a-f]{64}$/);
 }
 
-console.log("Hosted catalog tools passed");
+console.log("Hosted runtime lock tools passed");

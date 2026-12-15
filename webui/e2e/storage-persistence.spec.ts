@@ -53,7 +53,7 @@ async function mountNotice(page: Page, surface: "models" | "chats", scenario: Sc
     const model = {
       id: "storage-model", modelId: "storage-model", name: "Storage model", tier: "fastest",
       fit: "recommended", installed: true, setupComplete: true, reason: "Ready", size: "1 GB",
-      context: "2K", contextTokens: 2048, language: "English", license: "Apache-2.0",
+      context: "2K", contextTokens: 2048, language: "English", license: { name: "Apache-2.0", url: "https://huggingface.co/a9lim/drowse-web-fixture/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/LICENSE.model", notice: null },
       sourceUrl: "https://huggingface.co", modelDownloadBytes: 100, firstRunBytes: 100,
       remainingDownloadBytes: 0, firstRunPacks: [],
     };

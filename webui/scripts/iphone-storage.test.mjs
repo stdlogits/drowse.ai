@@ -52,7 +52,7 @@ async function writeSlices() {
   const expected = Uint8Array.of(1, 2, 3, 4, 5, 6).map(value => value + seed);
   const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", expected))]
     .map(byte => byte.toString(16).padStart(2, "0")).join("");
-  const descriptor = { sha256: hash, expectedBytes: 6, url: "https://example.test/slices", revision: "a".repeat(40), etag: null, partialOwners: [{ id: "slice-test", kind: "model", catalogSequence: 1 }] };
+  const descriptor = { sha256: hash, expectedBytes: 6, url: "https://example.test/slices", revision: "a".repeat(40), etag: null, partialOwners: [{ id: "slice-test", kind: "model" }] };
   await store.beginPartial(descriptor);
   if (!(await store.verifiedFile(hash))) {
     const writer = await store.openWrite(hash, 0);
@@ -96,7 +96,7 @@ async function transfer({ catalog, pause }) {
     if (error.code !== "DOWNLOAD_CANCELLED") throw error;
     cancelled = true;
   }
-  const file = catalog.document.models[0].variants[0].files[0];
+  const file = catalog.models[0].variants[0].files[0];
   const record = await store.inspectObject(file.sha256);
   const installed = await store.listInstalls();
   let digest = null;
@@ -116,10 +116,10 @@ try {
   const file = (path, bytes, role) => ({ path, url: `${origin}/${path}`, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), revision: "a".repeat(40), role });
   const modelFile = file("model.bin", modelBytes, "weight");
   const coreFile = file("core.bin", coreBytes, "core_pack");
-  const catalog = { allowDownloads: true, document: { sequence: 1, models: [{ variants: [{
+  const catalog = { models: [{ variants: [{
     id: "iphone-fixture", downloadBytes: modelBytes.length, requiredCorePackBytes: coreBytes.length,
     files: [modelFile], packs: [{ id: "iphone-core", kind: "core", required: true, bytes: coreBytes.length, files: [coreFile] }],
-  }] }] } };
+  }] }] };
   for (const [name, browserType, options] of [["webkit-iphone", webkit, devices["iPhone 13"]], ["chromium", chromium, {}]]) {
     if (!storageBrowsers.includes(name)) continue;
     requests.length = 0;

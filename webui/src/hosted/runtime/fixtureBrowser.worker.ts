@@ -4,7 +4,6 @@ import type {
   CatalogDocument,
   CatalogInstrumentPack,
   RuntimeCapabilities,
-  VerifiedCatalog,
 } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import { DeterministicBrowserModelBackend } from "./fakeModelBackend";
 import { BrowserContentStore } from "./contentStore";
@@ -58,18 +57,17 @@ const fixtureSaePack: CatalogInstrumentPack = {
   }],
 };
 
-const document: CatalogDocument = {
-  schemaVersion: 1,
-  sequence: 1,
-  issuedAt: "2026-01-01T00:00:00.000Z",
-  expiresAt: "2099-01-01T00:00:00.000Z",
-  engine,
+const catalog: CatalogDocument = {
   models: [{
     id: "qwen3-1.7b",
     displayName: "Qwen3 1.7B fixture",
     description: "Deterministic worker-backed development runtime",
     sourceUrl: "https://huggingface.co/Qwen/Qwen3-1.7B",
-    license: "Apache-2.0",
+    license: {
+      name: "Apache-2.0",
+      url: `https://huggingface.co/a9lim/drowse-web-fixture/blob/${revision}/LICENSE.model`,
+      notice: null,
+    },
     languages: ["en"],
     variants: [{
       id: "qwen3-1.7b-fixture",
@@ -182,19 +180,6 @@ const document: CatalogDocument = {
   }],
 };
 
-const catalog: VerifiedCatalog = {
-  document,
-  exactBytes: new TextEncoder().encode(JSON.stringify(document)),
-  signature: {
-    schemaVersion: 1,
-    algorithm: "Ed25519",
-    keyId: "development-fixture",
-    signature: "development-only",
-  },
-  allowDownloads: true,
-  stale: false,
-};
-
 const capabilities: RuntimeCapabilities = {
   checkedAt: 0,
   supported: true,
@@ -284,15 +269,7 @@ new HostedRuntimeWorker(
       },
       clearAdapter() {},
     },
-    catalogRepository: {
-      async get() {
-        return catalog;
-      },
-      async withDownloadAuthorization(_catalog, operation) {
-        return operation();
-      },
-      async clear() {},
-    },
+    catalog,
     contentStore,
     downloader: new VerifiedArtifactDownloader(contentStore, { fetch: fixtureFetch }),
     modelBackend: new DeterministicBrowserModelBackend(generationDelayMs, {

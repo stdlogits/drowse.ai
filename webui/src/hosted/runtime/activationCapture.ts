@@ -9,8 +9,6 @@ import type {
   ResidualCapture as DrowseResidualCapture,
 } from "./generationPlan";
 import type { ElicitationPrompt } from "@stdlogits/drowse/core";
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
 import { loadDrowseCore } from "./drowseCore";
 
 const DEFAULT_CAPTURE_BATCH_ROWS = 16;
@@ -179,12 +177,6 @@ export interface PreparedActivationCapture {
   identity: FitCaptureIdentity;
 }
 
-/** The capture version the browser wrote before the identity moved into drowse-core: its own
- *  digests (JSON of the render, then of that digest with the context binding and the model
- *  identity), which no other runtime computed. Nothing writes it; `recordedCaptureMatches` still
- *  verifies it, as native still verifies the version 3 it wrote. */
-const LEGACY_CAPTURE_VERSION = 3;
-
 /** Render a fit's rows and compute their capture identity. `groupOffsets` partitions the rows into
  *  nodes (`[0, …, rows.length]`, strictly increasing). */
 export async function prepareActivationCaptureRows(
@@ -227,41 +219,20 @@ export interface RecordedCapture {
   capture_version?: unknown;
   capture_sha256?: unknown;
   model_fingerprint?: unknown;
-  context_binding_sha256?: unknown;
 }
 
-/** Whether a fitted sidecar's recorded capture is `capture`'s, as native drowse's
- *  `CaptureIdentity.matches` decides: a current sidecar by its capture digest, bound to the
- *  fingerprint it records; a version-3 one, the browser's form before the identity moved into
- *  drowse-core, by that form recomputed from the same rows with the model and context binding it
- *  records; any other version is stale. The caller has already matched the recorded model and
- *  context binding to the loaded variant's. */
+/** Whether a fitted sidecar's recorded capture is `capture`'s: a sidecar of the current capture
+ *  version by its capture digest, bound to the fingerprint it records; any other version is
+ *  stale, so the fit is made again. The caller has already matched the recorded model and context
+ *  binding to the loaded variant's. */
 export async function recordedCaptureMatches(
   recorded: RecordedCapture,
   capture: PreparedActivationCapture,
 ): Promise<boolean> {
   const fingerprint = recorded.model_fingerprint;
   if (typeof fingerprint !== "string" || fingerprint.length === 0) return false;
-  if (recorded.capture_version === capture.identity.captureVersion) {
-    const core = await loadDrowseCore();
-    return recorded.capture_sha256 ===
-      core.captureSha256(capture.identity.captureRenderSha256, fingerprint);
-  }
-  if (recorded.capture_version === LEGACY_CAPTURE_VERSION) {
-    return recorded.capture_sha256 === jsonSha256({
-      captureRenderSha256: jsonSha256({
-        schemaVersion: 1,
-        groupOffsets: [...capture.groupOffsets],
-        rows: capture.preparedRows.map((row) => ({ inputIds: row.inputIds, position: row.position })),
-      }),
-      captureVersion: LEGACY_CAPTURE_VERSION,
-      contextBindingSha256: recorded.context_binding_sha256,
-      runtimeIdentitySha256: fingerprint,
-    });
-  }
-  return false;
-}
-
-function jsonSha256(value: unknown): string {
-  return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(value))));
+  if (recorded.capture_version !== capture.identity.captureVersion) return false;
+  const core = await loadDrowseCore();
+  return recorded.capture_sha256 ===
+    core.captureSha256(capture.identity.captureRenderSha256, fingerprint);
 }

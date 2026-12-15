@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
@@ -1233,9 +1232,7 @@ async function saeExtractionCheck(BrowserManifoldFitting, coordinator, browserFi
 }
 
 /** An extraction reuses its cached fit only while the fit's recorded capture is the one a fit
- *  would make now: version 4 by drowse-core's digest, version 3 (the browser's own form before
- *  drowse-core held the identity) by that form, as native drowse still verifies the version 3 it
- *  wrote; any other version, or other rows, refits. */
+ *  would make now: version 4 by drowse-core's digest; any other version, or other rows, refits. */
 async function extractionCaptureCacheCheck(BrowserManifoldFitting, coordinator, browserFittedPack) {
   const harness = authoringHarness();
   let fittedArchive = null;
@@ -1279,32 +1276,16 @@ async function extractionCaptureCacheCheck(BrowserManifoldFitting, coordinator, 
   await extract();
   assert.equal(packInputs.length, 1, "a current version-4 fit is reused");
 
-  // The same fit as the browser recorded it before version 4.
-  const statements = harness.current.nodes[0].statements.length;
-  const json = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-  const legacyCapture = (rows) => json({
-    captureRenderSha256: json({
-      schemaVersion: 1,
-      groupOffsets: [0, statements],
-      rows: rows.map((inputIds) => ({ inputIds, position: 1 })),
-    }),
-    captureVersion: 3,
-    contextBindingSha256: "b".repeat(64),
-    runtimeIdentitySha256: "a".repeat(64),
-  });
-  const rows = Array.from({ length: statements }, (_row, index) => [1, index + 2]);
   const install = async (identity) => {
     harness.exported = await browserFittedPack({
       ...packInputs[0],
       identity: { ...packInputs[0].identity, ...identity },
     });
   };
-  await install({ captureVersion: 3, captureSha256: legacyCapture(rows), captureRenderSha256: null });
+  // The capture version the browser recorded before drowse-core held the identity refits.
+  await install({ captureVersion: 3 });
   await extract();
-  assert.equal(packInputs.length, 1, "a version-3 fit of the same rows stays current");
-  await install({ captureVersion: 3, captureSha256: legacyCapture(rows.map(([bos, id]) => [bos, id + 1])) });
-  await extract();
-  assert.equal(packInputs.length, 2, "a version-3 fit of other rows refits");
+  assert.equal(packInputs.length, 2, "a version-3 fit refits");
   assert.equal(packInputs[1].identity.captureVersion, 4);
   await install({ captureVersion: 2 });
   await extract();

@@ -60,7 +60,7 @@ import {
   type GenerationResult,
 } from "./generationPlan";
 import { MELATONIN_MAX_INTRINSIC_DIM } from "./capabilities";
-import { modelPackBindings } from "./packBindings";
+import { boundTo, modelPackBinding } from "./packBindings";
 
 const LENGTH_DIRECTIVE = "Answer in one short paragraph.";
 const RESPONSE_MAX_TOKENS = 256;
@@ -766,9 +766,10 @@ export class BrowserManifoldFitting {
         ? artifact.variant === "raw" && artifact.variantIdentity === null
         : artifact.variant === "sae" && artifact.variantIdentity === saeRelease) &&
       artifact.modelId === context.loadRequest.variant.runtimeIdentity.model.sourceModel &&
-      modelPackBindings(context.loadRequest, context.loadRequest.contextTokens).some((binding) =>
-        artifact.modelFingerprint === binding.runtimeIdentitySha256 &&
-        artifact.contextBindingSha256 === binding.contextBindingSha256
+      boundTo(
+        modelPackBinding(context.loadRequest, context.loadRequest.contextTokens),
+        artifact.modelFingerprint,
+        artifact.contextBindingSha256,
       )
     );
     if (!fitted) return null;
@@ -785,7 +786,7 @@ export class BrowserManifoldFitting {
     };
     // A fit of another capture or fit policy is stale: a miss that refits in place. The capture
     // is checked as native's registry checks it on load: the manifold's rows rendered on the
-    // loaded model now against the recorded identity (a version-3 fit in its own form).
+    // loaded model now against the recorded identity.
     if (
       sidecar.fit_policy_version !== FIT_POLICY_VERSION ||
       sae !== null && (

@@ -266,7 +266,6 @@ assert.match(builderSource, /message\.type !== "done"/);
 assert.doesNotMatch(builderSource, /manifold === null|manifold !== null/);
 const validatorSource = await readFile(resolve(import.meta.dirname, "validate-hosted-core-pack.mjs"), "utf8");
 assert.match(validatorSource, /variant: binding\.variant\(\)/);
-assert.match(validatorSource, /legacyRuntimeIdentitySha256: binding\.legacyRuntimeIdentitySha256/);
 assert.match(validatorSource, /readRuntimeLock\(runtimeLockPath\)/);
 
 // drowse 6.0's default concepts, as core sources: the checked-in copies equal the pinned drowse's

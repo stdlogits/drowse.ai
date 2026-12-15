@@ -14,15 +14,13 @@ directly), `weightsSha256` over the configuration and weight files, the tokenize
 tokenizer-config and chat-template digests, the wire format (`melatonin-hook-program-v1`),
 hidden size and layer map; and beside it the converted repository and revision, contexts,
 prefill chunk and thinking profile. A model whose `convertedRevision` and `weightsSha256` are
-null is pending: the lock lists it, the app does not offer it, and `check-runtime-lock.mjs
---release` (the first step of `build:hosted:release`) refuses to build while any model is
-pending.
+null is pending: the lock lists it, the app does not offer it, and a catalog that lists it
+neither builds nor parses.
 
 A model's identity digest (`modelIdentitySha256`) binds what depends only on the model: packs,
 context profiles and saved sessions, so they survive engine releases. Device load records bind
-the whole runtime identity (model and engine). Packs published for the MLC runtime are bound
-to that runtime's identity, which each lock entry keeps as `legacyRuntimeIdentitySha256`; the
-browser accepts a pack sidecar bound to either until the packs are refitted.
+the whole runtime identity (model and engine). A pack bound to any other identity does not
+load.
 
 The browser core-pack compiler loads each release model's required neutral whitener and seed
 manifold pack. Steering expressions parse with drowse-core's grammar (the
@@ -91,9 +89,9 @@ position-targeted steering, and named-role, user-seat and scene-stitched generat
 
 ## Hosted repository provisioning
 
-The runtime and distribution locks target the `stdlogits` Hugging Face namespace.
+The runtime lock targets the `stdlogits` Hugging Face namespace.
 Changing this configuration does not transfer repositories or publish artifacts.
-The pinned revisions must exist there, and the catalog must be signed for the new
+The pinned revisions must exist there, and the catalog must be rebuilt for the new
 artifact URLs before downloads can work. Check repositories without mutation, or
 create any missing public repositories with the authenticated owner account:
 
@@ -134,25 +132,17 @@ through `tensor-cache.json`, so they need no new upload.
 `publish:hosted:model` checks a publish directory against the lock (strictly: only the layout's
 files and `lock-entry.json`; tokenizer digests, config shape, F16 tensors whose data fills the
 file, and the weights digest unless the entry is pending) and, with `--upload`, uploads it to
-the converted repository without `lock-entry.json`. The repository keeps what earlier revisions
-published, which deployed builds still read at those revisions; the catalog lists only the new
-format's files.
+the converted repository without `lock-entry.json` and writes the new `convertedRevision` and
+`weightsSha256` into `runtime-lock.json` (or the lock `--runtime-lock` names). For a model
+uploaded some other way, `--record REVISION` writes the same two fields from SNAPSHOT, the
+converted repository at that commit (read as a snapshot: licenses and packs beside the model
+files are fine, and the weights may be new), after checking that the repository serves every
+model file at that commit:
 
 ```bash
-npm run publish:hosted:model -- MODEL_ID PUBLISH_DIR [--runtime-lock CANDIDATE.json]
+npm run publish:hosted:model -- MODEL_ID PUBLISH_DIR [--runtime-lock LOCK.json]
 npm run publish:hosted:model -- MODEL_ID PUBLISH_DIR --upload
-```
-
-`prepare-hosted-candidate-lock.mjs` fills one model's `weightsSha256` (and, given the upload's
-revision, `convertedRevision`) from its publish directory, and chains models into one candidate
-lock; new weights without a revision leave the model pending. `--adopt` writes the candidate to
-`runtime-lock.json`. It refuses to overwrite an output:
-
-```bash
-npm run prepare:hosted:candidate-lock -- MODEL_ID PUBLISH_DIR CANDIDATE_1.json --converted-revision SHA
-npm run prepare:hosted:candidate-lock -- MODEL_ID PUBLISH_DIR CANDIDATE_2.json \
-  --base CANDIDATE_1.json --converted-revision SHA
-npm run prepare:hosted:candidate-lock -- --adopt CANDIDATE_3.json
+npm run publish:hosted:model -- MODEL_ID SNAPSHOT --record REVISION
 ```
 
 The packs (core, R and S lenses, units, SAE) are built and published with their own tools:
@@ -195,8 +185,8 @@ a layer in that map.
 
 The pack publisher is check-only unless `--upload` is supplied. Uploading creates a
 Hugging Face commit, so it must be an explicit release action. Model publication alone is
-insufficient: the matching required core pack, signed catalog, and distribution lock must also
-be published before production loading is enabled. Precomputed R-lens, S-lens, units and SAE
+insufficient: the matching required core pack must be published too, and a catalog that lists
+both built and deployed, before production loading is enabled. Precomputed R-lens, S-lens, units and SAE
 packs are optional model-specific capabilities and are listed only when a compatible release
 already exists.
 
@@ -212,9 +202,8 @@ conversion not yet uploaded) builds from its directory's own weights digest; its
 packs bind the same model identity the uploaded model will have, since the identity
 does not name the converted revision. The validators take that digest as
 `--weights-sha256` (`convert_f16_artifacts.py`'s `lock-entry.json`). Builders write
-`modelIdentitySha256` and its context bindings; the validators also accept a pack
-published before melatonin, bound to the lock's `legacyRuntimeIdentitySha256` and its
-legacy context bindings, as the app does.
+`modelIdentitySha256` and its context bindings, the only binding the validators and the app
+accept.
 
 The whitener builder is a physical WebGPU release tool. It fits the reduced
 Mahalanobis representation with the shipped Rust/WASM kernel
@@ -344,7 +333,7 @@ units pack installs its manifests, model-wide statistics and the live readout's 
 layers (up to eight, evenly spaced over the blocks before the last, within 448 MiB:
 `lensReadoutLayers`, the readout's rule since the first lens packs), so the readout runs
 offline after an install as before. Every other layer file is fetched the first time a
-read needs it, verified against the signed catalog closure and added to the pack's
+read needs it, verified against the catalog closure and added to the pack's
 install (`packFileResidency`, `VerifiedArtifactDownloader.downloadPackFile`, the
 worker's `fetchFile`); the registry keeps recently read layers decoded
 (`BrowserInstrumentRegistry.lensMatrix`, `embeddingStatistics`, `unitsLayer`).
@@ -360,84 +349,67 @@ units layer is about 11.4 MiB of contrast statistics on Gemma's 262k vocabulary 
 Qwen's 152k) plus its reads. The 4B models' rows follow their fits (the parity handoff's
 `lanes/B6.md`).
 
-Build the catalog from an exact release spec only after every model and pack has
-an immutable revision. Model directories contain `hosted-artifacts.json`; each
-core or optional-instrument directory contains `hosted-pack-artifacts.json`
-with exact relative paths, byte sizes, and SHA-256 digests. The builder rehashes
-every file, closes all runtime-lock context profiles, derives runtime/context
-identity digests, derives each variant's `maxBufferSize` and
-`maxStorageBufferBindingSize` from its largest weight binding (see Release below;
-the spec's `requirements` name only features and the other limits), and validates
-the completed catalog with the browser parser:
+## The catalog
+
+The app's model list is `browser-runtime/catalog.json`, which the build imports
+(`src/hosted/runtime/bundledCatalog.ts`): the deploy is its trust root, and the app never
+fetches a catalog. Every file the app downloads is still checked against the catalog's size
+and SHA-256 before it is installed.
+
+`build:hosted:catalog` writes it from a release spec, `{"schemaVersion": 1, "models": [...]}`,
+whose models name each model's snapshot of its converted repository at the locked revision and
+each pack's directory and published revision. It lists each variant's files from
+`MODEL_FILE_LAYOUT` (other files in the snapshot are ignored), rehashes every file, closes every
+runtime-lock context profile, validates every pack, derives each variant's `maxBufferSize` and
+`maxStorageBufferBindingSize` from its largest weight binding (the largest F16 tensor, or the
+largest q4 tensor record; the spec's `requirements` name only features and the other limits),
+and parses the result with the app's own parser (`parseCatalog`) before it replaces the
+committed file. A model the lock still has pending fails the build.
 
 ```bash
-npm run build:hosted:catalog -- RELEASE_SPEC.json catalog.json
-node scripts/sign-catalog.mjs catalog.json PRIVATE_KEY.pem KEY_ID catalog.sig.json
-npm run publish:hosted:catalog -- catalog.json catalog.sig.json
+npm run build:hosted:catalog -- RELEASE_SPEC.json
 ```
 
-`distribution-lock.json` independently gates the signed catalog and download
-origins. It embeds the catalog and signature URLs, the current and next Ed25519
-public keys, the minimum catalog sequence, and the exact Hugging Face artifact
-redirect origin exercised by the full distribution preflight. Its verified state
-authorizes catalog downloads.
+The document is `{"models": [...]}`. Each model has its `id`, `modelType` (base models
+only), `displayName`, `description`, `sourceUrl`, `license`, `languages` and `variants`; each
+variant its `id`, `tier`, `thinkingProfile`, `contextProfiles`, `downloadBytes`,
+`requiredCorePackBytes`, `requirements`, `modelIdentity`, `modelIdentitySha256`, `files` and
+`packs`. A variant names only its model identity: the app pairs it with the engine the lock
+pins for the runtime identity load records bind, so repinning the engine needs no new catalog.
 
-Each browser runtime generation reads its catalog at its own path of
-`stdlogits/drowse-web-catalog` (`webui/scripts/hosted-catalog-location.mjs`): runtime v1
-builds read the root `catalog.json` (sequences up to 10), runtime v2 builds (hook ABI v5)
-`v2/catalog.json` (11), runtime v3 builds (hook ABI v6, MLC) `v3/catalog.json` (12), and
-melatonin builds `v4/catalog.json` and `v4/catalog.sig.json` (from 13), which the lock names and
-`check-runtime-lock.mjs` requires. Publishing a catalog for the new runtime therefore never
-changes what the deployed site reads, and builds of the previous runtime keep working until
-the new one is deployed. A v4 catalog carries the `engine` it was built for (the lock's) and,
-per variant, `runtimeIdentity` `{model, engine}`, `runtimeIdentitySha256` and
-`modelIdentitySha256`; its `schemaVersion` stays 1, the generation is the path.
+`license` is `{name, url, notice}`. The name is the spec's; the URL is the license text in the
+converted repository at the locked revision (`GEMMA-TERMS.html` for Gemma, `LICENSE.model`
+otherwise), which the snapshot must hold; `notice` is null except for Gemma, whose terms ask
+that a notice travel with the weights: the line its `NOTICE.txt` carries, "Gemma is provided
+under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms". The app shows
+the notice and the link wherever a Gemma model is offered or downloaded.
+
+`modelIdentitySha256` is SHA-256 over canonical, recursively key-sorted JSON of the model
+identity, and the app's `runtimeIdentitySha256` the same over `{model, engine}`. A context
+binding is the same digest over `{"contextTokens":N,"modelIdentitySha256":"..."}`. The parser
+recomputes every value, checks the variant's files against the layout, the tokenizer side
+against the identity and `weightsSha256` against the configuration and weight files, and
+checks each variant against the runtime lock (a published model with the lock's identity,
+contexts, thinking profile and converted revision; the license link at that revision).
+`check-runtime-lock.mjs` parses the committed catalog on every check; with `--release` an
+empty catalog fails too.
 
 ## Release
 
-1. Convert each f16 model (`convert_f16_artifacts.py`, above) and check it
-   (`publish:hosted:model` without `--upload`).
-2. Upload each (`publish:hosted:model -- ... --upload`) and fill a candidate lock from the
-   publish directories and returned revisions (`prepare:hosted:candidate-lock`, one model at a
-   time with `--base`, `--converted-revision`); adopt it (`--adopt`). `check-runtime-lock.mjs
-   --release` passes once no model is pending.
-3. Refit the packs on the new identities, or keep the published packs through the legacy alias
-   (their sidecars bind `legacyRuntimeIdentitySha256`; the catalog lists them under the model
-   identity). Publish refitted packs with `publish:hosted:pack`. Packs fitted from native torch
-   captures carry over: gemma3-1b's whitener rebuilt from melatonin captures matches the
-   published one to 1.9e-6. Packs fitted from MLC browser captures (gpt2-base, pythia-70m-base,
-   qwen35-2b-base) do not: gpt2's differs by 5–24% in its means while melatonin's captures match
-   torch to 1.1e-6, so refit those with `build:hosted:whitener` on melatonin.
-4. Build, sign and publish the catalog at the lock's path (`build:hosted:catalog` with a sequence
-   of at least 13, `sign-catalog.mjs` with the offline key, `publish:hosted:catalog`), then set
-   `distribution-lock.json`'s minimum sequence and status. Commit, merge to `main`, run
-   `./deploy.sh`.
+1. Publish each model and its packs. `publish:hosted:model -- MODEL_ID DIR --upload` uploads a
+   converted model and writes its revision and weights digest into `runtime-lock.json`;
+   `--record REVISION` does the same for a model uploaded another way. `publish:hosted:pack`
+   prints each pack's revision for the release spec.
+2. `npm run build:hosted:catalog -- RELEASE_SPEC.json` writes `browser-runtime/catalog.json`
+   (`npm run check:hosted` parses it against the lock again).
+3. Commit, merge to `main`, run `./deploy.sh`.
 
-`build:hosted:catalog` lists each variant's files from `MODEL_FILE_LAYOUT` at the locked
-revision (other files in the repository are ignored) and derives the WebGPU buffer limits
-(`maxBufferSize`, `maxStorageBufferBindingSize`) from the largest weight binding: the largest
-F16 tensor, or the largest q4 tensor record.
-
-`modelIdentitySha256` and `runtimeIdentitySha256` are SHA-256 over canonical, recursively
-key-sorted JSON of the model identity and of `{model, engine}`. A context binding is the same
-digest over `{"contextTokens":N,"modelIdentitySha256":"..."}`. Catalog validation recomputes
-every value, checks the variant's files against the layout, the tokenizer side against the
-identity and `weightsSha256` against the configuration and weight files, before a pack can be
-activated.
-
-The catalog signing key is never stored in this repository. The signing tool
-accepts an Ed25519 PKCS#8 PEM key path and signs the exact `catalog.json` bytes.
-The publisher writes to the directory the lock's URLs name and verifies the catalog published
-there against the lock's keys before it advances the sequence. The first catalog at a new
-directory has nothing there to advance, so the publisher verifies the previous directory's
-catalog instead (the one deployed builds still read) and requires a greater sequence: catalog 12
-at `v3/` must verify `v2/`'s catalog 11 and exceed it. A new directory whose predecessor has
-nothing published is refused; only the root may start without one. `./deploy.sh`
-checks the signed catalog at the lock's URL before every upload (`preflight-hosted-distribution.mjs`),
-so a build never ships pointing at an unpublished path. A rotation that cannot sign with the outgoing
-key replaces both keys in the lock and passes the lock the published catalog was
-signed under: `--previous-lock OLD_DISTRIBUTION_LOCK`. Builds with the old lock
-reject the new catalog, so deploy the new build right after publishing.
+Packs bind the model identity, so a model's packs are rebuilt whenever its identity changes
+(new weights, tokenizer or shape). Packs fitted from native torch captures reproduce on
+melatonin: gemma3-1b's whitener rebuilt from melatonin captures matches the torch-fitted one to
+1.9e-6. Packs fitted from MLC browser captures (gpt2-base, pythia-70m-base, qwen35-2b-base) do
+not: gpt2's differs by 5–24% in its means while melatonin's captures match torch to 1.1e-6, so
+those refit with `build:hosted:whitener` on melatonin.
 
 ## Cloudflare Pages deployment
 
@@ -475,8 +447,8 @@ contains no credentials.
 
 ### Public release
 
-`./deploy.sh` from a clean `main` that is pushed: it runs `build:hosted:release` (the lock check,
-the signed catalog at the lock's URL, the build and its output checks), uploads
+`./deploy.sh` from a clean `main` that is pushed: it runs `build:hosted:release` (the lock and
+catalog check, the build and its output checks), uploads
 `webui/dist-hosted` to the `drowse-web` Pages project with Wrangler, and verifies the live site
 anonymously with `verify:hosted:deployment --channel release --revision HEAD`. `--dry-run` stops
 before the upload.

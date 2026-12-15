@@ -1,9 +1,11 @@
 // The browser runtime lock (schema 3): the engine build drowse.ai ships (melatonin and
 // drowse-core, by version and wasm sha256) and every model it may load, by the identity melatonin
 // reads. A model whose convertedRevision or weightsSha256 is null is pending: the app does not
-// offer it and the release gate (`check-runtime-lock.mjs --release`) refuses it.
+// offer it, so a catalog that lists it does not parse. `publish-hosted-model.mjs --upload` fills
+// both from the revision it publishes.
 
-import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
 
 export const RUNTIME_LOCK_SCHEMA_VERSION = 3;
 export const WIRE_FORMAT = "melatonin-hook-program-v1";
@@ -61,6 +63,40 @@ export function validateEngine(value) {
   ) throw new Error("runtime lock engine is invalid");
 }
 
+/** `runtimeLock` with `modelId` published: its converted revision and the weights digest of the
+ *  files at that revision. Returns a new, validated lock. */
+export function publishedRuntimeLock(runtimeLock, modelId, { convertedRevision, weightsSha256 }) {
+  validateRuntimeLock(runtimeLock);
+  const published = structuredClone(runtimeLock);
+  const model = published.models.find((entry) => entry.id === modelId);
+  if (!model) throw new Error(`unknown runtime-lock model ${String(modelId)}`);
+  model.convertedRevision = convertedRevision;
+  model.weightsSha256 = weightsSha256;
+  validateRuntimeLock(published);
+  return published;
+}
+
+/** The lock file's text: two-space JSON with arrays of numbers on one line, as it is committed. */
+export function formatRuntimeLock(runtimeLock) {
+  return `${JSON.stringify(runtimeLock, null, 2).replace(
+    /\[\n\s+([-\d.,\s]+?)\n\s+\]/g,
+    (_, items) => `[${items.trim().split(/,\s*/).join(", ")}]`,
+  )}\n`;
+}
+
+/** Replaces the lock file at `path` with `runtimeLock` (validated), atomically. */
+export async function writeRuntimeLock(path, runtimeLock) {
+  validateRuntimeLock(runtimeLock);
+  const stage = `${path}.partial-${randomUUID()}`;
+  try {
+    await writeFile(stage, formatRuntimeLock(runtimeLock), { flag: "wx" });
+    await rename(stage, path);
+  } catch (error) {
+    await rm(stage, { force: true });
+    throw error;
+  }
+}
+
 /** Whether a lock model is pending: converted, but not yet published at a revision. */
 export function pendingRuntimeModel(model) {
   return model.convertedRevision === null || model.weightsSha256 === null;
@@ -84,7 +120,6 @@ function validateRuntimeModel(value) {
     "layerMap",
     "contextProfiles",
     "prefillChunkSize",
-    "legacyRuntimeIdentitySha256",
     ...("modelType" in value ? ["modelType"] : []),
   ], `runtime lock model ${String(value?.id)}`);
   if (
@@ -103,7 +138,6 @@ function validateRuntimeModel(value) {
     !isSha256(value.tokenizerSha256) ||
     !isSha256(value.tokenizerConfigSha256) ||
     !nullablePattern(value.chatTemplateSha256, SHA256) ||
-    !nullablePattern(value.legacyRuntimeIdentitySha256, SHA256) ||
     !Number.isSafeInteger(value.hiddenSize) || value.hiddenSize < 1
   ) throw new Error(`runtime lock model ${String(value.id)} is invalid`);
   if (value.thinkingProfile !== null) {

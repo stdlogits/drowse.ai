@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-/** The engine build the fixture catalog and its lock name. */
+/** The engine build the fixture lock names (the deploy's engine the catalog's variants run on). */
 export const FIXTURE_ENGINE = Object.freeze({
   engine: "melatonin",
   melatoninVersion: "0.4.1",
@@ -9,18 +9,15 @@ export const FIXTURE_ENGINE = Object.freeze({
   drowseCoreWasmSha256: "2".repeat(64),
 });
 export const FIXTURE_REVISION = "a".repeat(40);
-export const FIXTURE_SIGNATURE = {
-  schemaVersion: 1,
-  algorithm: "Ed25519",
-  keyId: "fixture-key",
-  signature: Buffer.alloc(64).toString("base64"),
-};
+const FIXTURE_REPOSITORY = "a9lim/drowse-web-fixture";
 
-export function catalogFixture(overrides = {}) {
+/** The fixture catalog as browser-runtime/catalog.json holds it: each variant names its model
+ *  identity. */
+function catalogJsonFixture() {
   const file = (path, role, bytes, sha256) => ({
     path,
     role,
-    url: `https://huggingface.co/a9lim/drowse-web-fixture/resolve/${FIXTURE_REVISION}/${path}`,
+    url: `https://huggingface.co/${FIXTURE_REPOSITORY}/resolve/${FIXTURE_REVISION}/${path}`,
     revision: FIXTURE_REVISION,
     bytes,
     sha256,
@@ -44,22 +41,19 @@ export function catalogFixture(overrides = {}) {
     hiddenSize: 960,
     layerMap: [0, 1],
   };
-  const runtimeIdentity = { model, engine: { ...FIXTURE_ENGINE } };
-  const runtimeIdentitySha256 = digestCanonical(runtimeIdentity);
   const modelIdentitySha256 = digestCanonical(model);
   const bindingSha256 = digestCanonical({ contextTokens: 2048, modelIdentitySha256 });
-  const document = {
-    schemaVersion: 1,
-    sequence: 7,
-    issuedAt: "2026-01-01T00:00:00.000Z",
-    expiresAt: "2027-01-01T00:00:00.000Z",
-    engine: { ...FIXTURE_ENGINE },
+  return {
     models: [{
       id: "smollm2-360m",
       displayName: "SmolLM2 360M",
       description: "Deterministic catalog fixture",
       sourceUrl: "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct",
-      license: "Apache-2.0",
+      license: {
+        name: "Apache-2.0",
+        url: `https://huggingface.co/${FIXTURE_REPOSITORY}/blob/${FIXTURE_REVISION}/LICENSE.model`,
+        notice: null,
+      },
       languages: ["en"],
       variants: [{
         id: "smollm2-360m-q4f32",
@@ -85,8 +79,7 @@ export function catalogFixture(overrides = {}) {
             maxComputeInvocationsPerWorkgroup: 256,
           },
         },
-        runtimeIdentity,
-        runtimeIdentitySha256,
+        modelIdentity: model,
         modelIdentitySha256,
         files,
         packs: [{
@@ -120,29 +113,45 @@ export function catalogFixture(overrides = {}) {
       }],
     }],
   };
-  return Object.assign(document, overrides);
 }
 
-export function catalogBytes(overrides = {}) {
-  return new TextEncoder().encode(JSON.stringify(catalogFixture(overrides)));
+/** The fixture catalog as the app holds it once parsed (`parseCatalog`): each variant's runtime
+ *  identity is its model identity on the fixture engine. */
+export function catalogFixture(document = catalogJsonFixture()) {
+  return {
+    models: document.models.map((model) => ({
+      ...model,
+      variants: model.variants.map(({ modelIdentity, ...variant }) => {
+        const runtimeIdentity = { model: modelIdentity, engine: { ...FIXTURE_ENGINE } };
+        return {
+          ...variant,
+          runtimeIdentity,
+          runtimeIdentitySha256: digestCanonical(runtimeIdentity),
+        };
+      }),
+    })),
+  };
 }
 
-/** What the fixture lock records about a variant beyond its identity: its prefill chunk (the
- *  variant's smallest context) and its legacy MLC identity (none). */
-export function fixtureModelContract(variant) {
-  const prefillChunkSize = Math.min(...variant.contextProfiles.map((profile) => profile.contextTokens));
-  return { prefillChunkSize, legacyRuntimeIdentitySha256: null };
+/** The prefill chunk the fixture lock records for a variant: its smallest context. */
+export function fixturePrefillChunkSize(variant) {
+  return Math.min(...variant.contextProfiles.map((profile) => profile.contextTokens));
 }
 
-export function catalogRuntimeLockModels(document = catalogFixture()) {
-  return document.models.flatMap((model) => model.variants.map((variant) => ({
-    runtimeIdentity: structuredClone(variant.runtimeIdentity),
-    thinkingProfile: structuredClone(variant.thinkingProfile),
-    convertedRepository: "a9lim/drowse-web-fixture",
-    convertedRevision: FIXTURE_REVISION,
-    contextProfiles: variant.contextProfiles.map((profile) => profile.contextTokens),
-    ...fixtureModelContract(variant),
-  })));
+/** The lock a parsed fixture catalog was checked against (`CatalogRuntimeLock`). */
+export function fixtureRuntimeLock(document = catalogFixture()) {
+  return {
+    engine: { ...FIXTURE_ENGINE },
+    models: document.models.flatMap((model) => model.variants.map((variant) => ({
+      modelType: model.modelType ?? "chat",
+      model: structuredClone(variant.runtimeIdentity.model),
+      thinkingProfile: structuredClone(variant.thinkingProfile),
+      convertedRepository: FIXTURE_REPOSITORY,
+      convertedRevision: FIXTURE_REVISION,
+      contextProfiles: variant.contextProfiles.map((profile) => profile.contextTokens),
+      prefillChunkSize: fixturePrefillChunkSize(variant),
+    }))),
+  };
 }
 
 /** `weightsSha256` of catalog files (the configuration, weight manifest and weights). */

@@ -726,7 +726,6 @@ try {
       artifacts,
       optionalPacks,
       contextTokens: 2048,
-      legacyRuntimeIdentitySha256: options.legacyRuntimeIdentitySha256 ?? null,
       signal: new AbortController().signal,
     };
     return { request, manifest, artifacts };
@@ -866,31 +865,6 @@ try {
       /has no fit for this exact browser runtime/);
   });
 
-  test("reads a core pack bound to the retired runtime identity only through the load's legacy alias", async () => {
-    const { legacyContextBindingSha256 } = await server.ssrLoadModule("/src/lib/runtime/catalog.ts");
-    // An MLC-era pack binds the retired runtime identity and its context binding over it.
-    const legacyId = "c".repeat(64);
-    const legacyBinding = legacyContextBindingSha256(legacyId, 2048);
-    const build = async (legacyRuntimeIdentitySha256) => {
-      const built = await fixture({
-        fingerprint: legacyId,
-        withWhitener: true,
-        fittedContextBindingSha256: legacyBinding,
-        whitenerContextBindingSha256: legacyBinding,
-        legacyRuntimeIdentitySha256,
-      });
-      built.request.variant.modelIdentitySha256 = "e".repeat(64);
-      return built;
-    };
-    await assert.rejects(async () => BrowserFeasibilityCorePackCompiler.load((await build(null)).request),
-      /has no fit for this exact browser runtime/);
-    // Another legacy id is no alias for this one.
-    await assert.rejects(async () => BrowserFeasibilityCorePackCompiler.load((await build("d".repeat(64))).request),
-      /has no fit for this exact browser runtime/);
-    const named = await build(legacyId);
-    const compiler = await BrowserFeasibilityCorePackCompiler.load(named.request);
-    assert.ok(compiler.compileMelatonin("0.5 alert").program !== null);
-  });
   test("requires explicit role selectors and stamps the active generation role", async () => {
     const { request } = await fixture({ role: "scholar", withWhitener: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
@@ -1502,28 +1476,17 @@ try {
     );
   });
 
-  test("binds J-lens packs to the variant's own runtime identity; the vocabulary alias loads", async () => {
+  test("binds J-lens packs to the variant's own model identity; the vocabulary alias loads", async () => {
     const baseline = await fixture();
     const currentFingerprint = sha256(canonicalJson(baseline.request.variant.runtimeIdentity.model));
-    // An MLC-era pack binds the retired runtime identity; it loads only when the variant names
-    // that identity as its legacy alias.
-    const legacyFingerprint = "c".repeat(64);
-    const legacy = await fixture({
+    // A pack bound to any other identity does not load.
+    const other = await fixture({
       withWhitener: true,
       withJlens: true,
       fingerprint: currentFingerprint,
-      instrumentModelFingerprint: legacyFingerprint,
+      instrumentModelFingerprint: "c".repeat(64),
     });
-    await assert.rejects(() => BrowserFeasibilityCorePackCompiler.load(legacy.request));
-    const aliased = await fixture({
-      withWhitener: true,
-      withJlens: true,
-      fingerprint: currentFingerprint,
-      instrumentModelFingerprint: legacyFingerprint,
-      legacyRuntimeIdentitySha256: legacyFingerprint,
-    });
-    assert.ok((await BrowserFeasibilityCorePackCompiler.load(aliased.request))
-      .compileMelatonin("0.5 jlens/hello").program !== null);
+    await assert.rejects(() => BrowserFeasibilityCorePackCompiler.load(other.request));
     for (const slug of ["polythetic", "saklas"]) {
       const { request } = await fixture({
         withWhitener: true,

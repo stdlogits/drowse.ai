@@ -27,8 +27,13 @@ export const LEGACY_WEBLLM_INDEXED_DB_NAMES = Object.freeze([
 /** The OPFS root directory of TVM's ArtifactOPFSCache, in the same fork. */
 export const LEGACY_WEBLLM_OPFS_DIRECTORY = "tvmjs-opfs-store";
 
-/** Set once the retired WebLLM storage is gone; a `drowse.` key, so clearing local data resets it. */
-export const WEBLLM_STORAGE_RETIRED_KEY = "drowse.webllm-storage-retired.v1";
+/** The database the signed remote catalog was kept in (its bytes, signature and sequence floor).
+ *  The catalog now ships inside the app, so no build reads it. */
+export const RETIRED_CATALOG_INDEXED_DB_NAME = "drowse-hosted-catalog";
+
+/** Set once the retired runtime's storage is gone; a `drowse.` key, so clearing local data
+ *  resets it. */
+export const RETIRED_RUNTIME_STORAGE_KEY = "drowse.retired-runtime-storage.v1";
 
 interface RuntimeStorageCleanupDependencies {
   cacheStorage?: Pick<CacheStorage, "keys" | "delete"> | null;
@@ -54,7 +59,11 @@ export async function clearOwnedRuntimeStorage(
   }
 
   if (indexedDb !== null) {
-    for (const name of [...LEGACY_WEBLLM_INDEXED_DB_NAMES, ...LEGACY_PRODUCT_INDEXED_DB_NAMES]) {
+    for (const name of [
+      ...LEGACY_WEBLLM_INDEXED_DB_NAMES,
+      RETIRED_CATALOG_INDEXED_DB_NAME,
+      ...LEGACY_PRODUCT_INDEXED_DB_NAMES,
+    ]) {
       await deleteIndexedDatabase(indexedDb, name);
     }
   }
@@ -74,30 +83,31 @@ export async function clearOwnedRuntimeStorage(
   }
 }
 
-interface WebLlmStorageRetirementDependencies extends RuntimeStorageCleanupDependencies {
+interface RuntimeStorageRetirementDependencies extends RuntimeStorageCleanupDependencies {
   /** Where completion is recorded (localStorage by default; null when it is unavailable). */
   marker?: Pick<Storage, "getItem" | "setItem"> | null;
 }
 
 /**
  * Deletes what the retired MLC/WebLLM runtime could have stored under its own names: the exact
- * WebLLM and TVM Cache Storage scopes and IndexedDB databases, and TVM's OPFS store. Nothing else
- * is touched: the content store's verified model files (melatonin reads the q4 shards from them),
- * the app's own caches and databases, and chats, sessions, fitted artifacts and settings stay.
+ * WebLLM and TVM Cache Storage scopes and IndexedDB databases, TVM's OPFS store, and the database
+ * its signed catalog was accepted into. Nothing else is touched: the content store's verified
+ * model files (melatonin reads the q4 shards from them), the app's own caches and databases, and
+ * chats, sessions, fitted artifacts and settings stay.
  *
- * The drowse.ai builds handed WebLLM a read-only view of those verified files, so these names are
+ * The drowse.ai builds handed WebLLM a read-only view of those verified files, so its names are
  * usually absent and the call costs a few lookups. It runs once per browser profile: a marker in
- * localStorage records success, and any failure (a blocked database included) leaves the marker
- * unset, so the next model load retries. Returns whether it ran.
+ * localStorage records success, and any failure (a database another tab still holds open
+ * included) leaves the marker unset, so the next model load retries. Returns whether it ran.
  */
-export async function retireWebLlmStorageOnce(
-  dependencies: WebLlmStorageRetirementDependencies = {},
+export async function retireOldRuntimeStorageOnce(
+  dependencies: RuntimeStorageRetirementDependencies = {},
 ): Promise<boolean> {
   const { cacheStorage, indexedDb, storage } = resolveDependencies(dependencies);
   if (cacheStorage === null && indexedDb === null && storage === null) return false;
   let marker = dependencies.marker === undefined ? browserLocalStorage() : dependencies.marker;
   try {
-    if (marker !== null && marker.getItem(WEBLLM_STORAGE_RETIRED_KEY) !== null) return false;
+    if (marker !== null && marker.getItem(RETIRED_RUNTIME_STORAGE_KEY) !== null) return false;
   } catch {
     // Unreadable storage cannot hold the marker; the deletions below are idempotent and cheap.
     marker = null;
@@ -110,7 +120,7 @@ export async function retireWebLlmStorageOnce(
     }
   }
   if (indexedDb !== null) {
-    for (const name of LEGACY_WEBLLM_INDEXED_DB_NAMES) {
+    for (const name of [...LEGACY_WEBLLM_INDEXED_DB_NAMES, RETIRED_CATALOG_INDEXED_DB_NAME]) {
       await deleteIndexedDatabase(indexedDb, name);
     }
   }
@@ -118,7 +128,7 @@ export async function retireWebLlmStorageOnce(
     await removeRootEntry(await storage.getDirectory(), LEGACY_WEBLLM_OPFS_DIRECTORY);
   }
   try {
-    marker?.setItem(WEBLLM_STORAGE_RETIRED_KEY, new Date().toISOString());
+    marker?.setItem(RETIRED_RUNTIME_STORAGE_KEY, new Date().toISOString());
   } catch {
     // The storage is gone either way; without the marker the next load repeats the lookups.
   }

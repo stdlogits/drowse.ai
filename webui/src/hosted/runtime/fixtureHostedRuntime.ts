@@ -12,7 +12,6 @@ import type {
   RuntimeCapabilities,
   RuntimeIdentity,
   RuntimeSnapshot,
-  VerifiedCatalog,
 } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import { rankCatalogModels } from "../../lib/runtime/recommendation";
 import { initialRuntimeSnapshot } from "../../lib/runtime/state";
@@ -53,7 +52,11 @@ const fixtureModel: CatalogModel = {
   displayName: "Qwen3 1.7B fixture",
   description: "Deterministic development-only runtime",
   sourceUrl: "https://huggingface.co/Qwen/Qwen3-1.7B",
-  license: "Apache-2.0",
+  license: {
+    name: "Apache-2.0",
+    url: `https://huggingface.co/a9lim/drowse-web-fixture/blob/${REVISION}/LICENSE.model`,
+    notice: null,
+  },
   languages: ["en"],
   variants: [{
     id: VARIANT_ID,
@@ -99,27 +102,7 @@ const fixtureModel: CatalogModel = {
   }],
 };
 
-const document: CatalogDocument = {
-  schemaVersion: 1,
-  sequence: 1,
-  issuedAt: "2026-01-01T00:00:00.000Z",
-  expiresAt: "2099-01-01T00:00:00.000Z",
-  engine,
-  models: [fixtureModel],
-};
-
-const catalog: VerifiedCatalog = {
-  document,
-  exactBytes: new TextEncoder().encode(JSON.stringify(document)),
-  signature: {
-    schemaVersion: 1,
-    algorithm: "Ed25519",
-    keyId: "development-fixture",
-    signature: "development-only",
-  },
-  allowDownloads: true,
-  stale: false,
-};
+const catalog: CatalogDocument = { models: [fixtureModel] };
 
 const capabilities: RuntimeCapabilities = {
   checkedAt: 0,
@@ -213,11 +196,11 @@ class FixtureHostedController implements HostedController {
     return { ...capabilities, checkedAt: Date.now() };
   }
 
-  async catalog(): Promise<VerifiedCatalog> {
+  async catalog(): Promise<CatalogDocument> {
     if (!this.withInstruments) return catalog;
     const result = structuredClone(catalog);
     // The optional packs a first run chooses among: the R lens, and 6.0's S lens and units (e2e).
-    result.document.models[0].variants[0].packs.push(...FIXTURE_OPTIONAL_PACKS.map((pack) => ({
+    result.models[0].variants[0].packs.push(...FIXTURE_OPTIONAL_PACKS.map((pack) => ({
       ...fixtureModel.variants[0].packs[0], ...pack, required: false,
       // One install file each (a units pack with no bytes would not fit the resident budget).
       files: [{
@@ -225,18 +208,17 @@ class FixtureHostedController implements HostedController {
         url: `https://fixture.invalid/${pack.id}.bin`, revision: REVISION, bytes: pack.bytes, sha256: SHA,
       }],
     })));
-    result.exactBytes = new TextEncoder().encode(JSON.stringify(result.document));
     return result;
   }
 
   recommend(
-    verified: VerifiedCatalog,
+    catalog: CatalogDocument,
     preference: ModelPreference,
     contextTokens = 2048,
     language = "en-US",
     options: { explicitOomRetry?: boolean } = {},
   ): ModelRecommendation[] {
-    return rankCatalogModels(verified.document.models, {
+    return rankCatalogModels(catalog.models, {
       capabilities,
       contextTokens,
       loadRecords: this.loadRecords,

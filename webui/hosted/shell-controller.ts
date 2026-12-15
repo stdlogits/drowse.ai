@@ -29,7 +29,6 @@ import {
 } from "../src/hosted/runtime/optionalPackCompatibility";
 
 type FirstRunPack = HostedModelOption["firstRunPacks"][number];
-import { hostedNetworkIsOffline } from "../src/hosted/runtime/networkState";
 import { userFacingError } from "@stdlogits/drowse/webui/lib/runtime/userFacingError";
 
 const releaseBuild = typeof __DROWSE_HOSTED_RELEASE__ !== "undefined" &&
@@ -50,6 +49,8 @@ const baseChecks = (state: HostedCheckItem["state"] = "pending"): HostedCheckIte
   },
 ];
 
+/** The chat lineup, shown even when this release's catalog does not list a model (then it is
+ *  visible but never downloadable). */
 const models: HostedModelOption[] = [
   {
     id: "gemma3-1b-instruct-q4f16_1",
@@ -57,7 +58,7 @@ const models: HostedModelOption[] = [
     tier: "balanced",
     name: "Gemma 3 1B",
     sourceUrl: "https://huggingface.co/unsloth/gemma-3-1b-it",
-    license: "Gemma",
+    license: null,
     size: "about 0.9 GB with its tools",
     context: "Best for short chats",
     contextTokens: 2048,
@@ -77,7 +78,7 @@ const models: HostedModelOption[] = [
     tier: "quality",
     name: "Gemma 3 4B",
     sourceUrl: "https://huggingface.co/unsloth/gemma-3-4b-it",
-    license: "Gemma",
+    license: null,
     size: "about 2.9 GB with its tools",
     context: "Best for short chats",
     contextTokens: 2048,
@@ -97,7 +98,7 @@ const models: HostedModelOption[] = [
     tier: "balanced",
     name: "Qwen3-1.7B",
     sourceUrl: "https://huggingface.co/Qwen/Qwen3-1.7B",
-    license: "Apache-2.0",
+    license: null,
     size: "about 1.01 GB",
     context: "Best for short chats",
     contextTokens: 2048,
@@ -117,7 +118,7 @@ const models: HostedModelOption[] = [
     tier: "quality",
     name: "Qwen3-4B",
     sourceUrl: "https://huggingface.co/Qwen/Qwen3-4B",
-    license: "Apache-2.0",
+    license: null,
     size: "about 2.3 GB",
     context: "Best for short chats",
     contextTokens: 2048,
@@ -136,13 +137,13 @@ const models: HostedModelOption[] = [
 const lockedDownload: HostedShellSnapshot["download"] = {
   available: false,
   phase: "locked" as const,
-  reason: "The signed public catalog has not been published yet.",
+  reason: "The browser runtime and its models have not been published yet.",
 };
 
 const lockedRuntime: HostedShellSnapshot["runtime"] = {
   available: false,
   phase: "locked",
-  reason: "The public model catalog has not been published yet.",
+  reason: "The browser runtime has not been published yet.",
 };
 
 const idleTakeover: NonNullable<HostedShellSnapshot["takeover"]> = {
@@ -346,11 +347,7 @@ export function createShellController(
         let catalogError: string | undefined;
         if (capabilities.supported) {
           try {
-            const offline = hostedNetworkIsOffline();
-            const catalog = await runtime.catalog({
-              offline,
-              preferCached: offline,
-            });
+            const catalog = await runtime.catalog();
             const recommendations = runtime.recommend(
               catalog,
               capabilities.signals.appleMobile === true ? "speed" : "balanced",
@@ -385,28 +382,25 @@ export function createShellController(
               ...model,
               catalogAvailable: false,
               fit: "blocked",
-              setupIssue: "This chat model is not in the current signed download catalog. You can view its details, but installation is unavailable.",
-              reason: "This chat model is not in the current signed download catalog. You can view its details, but installation is unavailable.",
+              setupIssue: "This chat model is not in this release's catalog. You can view its details, but installation is unavailable.",
+              reason: "This chat model is not in this release's catalog. You can view its details, but installation is unavailable.",
             })));
             const usableModels = recommendedModels.filter((model) => model.fit !== "blocked");
             catalogDetail = usableModels.length === 0
               ? firefoxRuntimeIncompatible
-                ? `Firefox is incompatible with the current signed model runtime. ${
+                ? `Firefox is incompatible with the current model runtime. ${
                     recommendedModels[0]?.reason ??
                       "Its reported graphics limits are below the runtime requirement."
                   }`
                 : recommendedModels[0]?.setupIssue ?? recommendedModels[0]?.reason ??
-                  "No signed model in this catalog fits the browser's reported graphics limits."
-              : catalog.allowDownloads
-                ? capabilities.signals.appleMobile === true
-                  ? "Choose a compact model. The first load confirms whether it fits this iPhone or iPad."
-                  : isPreviewDesktopRuntime(capabilities)
-                    ? "Choose a model to try in this browser preview. Its first successful load becomes the fit evidence for this computer."
-                    : "Choose a model to continue."
-                : "Your last verified model list can open installed files, but it cannot approve a new download while offline.";
+                  "No model in this release fits the browser's reported graphics limits."
+              : capabilities.signals.appleMobile === true
+                ? "Choose a compact model. The first load confirms whether it fits this iPhone or iPad."
+                : isPreviewDesktopRuntime(capabilities)
+                  ? "Choose a model to try in this browser preview. Its first successful load becomes the fit evidence for this computer."
+                  : "Choose a model to continue.";
             const downloadCapability = capabilities.operations.download;
-            const available = catalog.allowDownloads && downloadCapability.available &&
-              usableModels.length > 0;
+            const available = downloadCapability.available && usableModels.length > 0;
             download = {
               available,
               phase: available ? "idle" : "locked",
@@ -414,25 +408,23 @@ export function createShellController(
                 ? "Downloads are ready."
                 : usableModels.length === 0
                   ? firefoxRuntimeIncompatible
-                    ? "Firefox is incompatible with the current signed model runtime on this device."
-                    : "None of the current signed models fit this browser's reported graphics limits."
-                : downloadCapability.reasons[0]
-                  ? userFacingError(
-                      downloadCapability.reasons[0],
-                      "Downloads are not available in this browser. Review the failed device check and try again.",
-                    )
-                  : "This catalog cannot authorize a new download.",
+                    ? "Firefox is incompatible with the current model runtime on this device."
+                    : "None of the current models fit this browser's reported graphics limits."
+                : userFacingError(
+                    downloadCapability.reasons[0],
+                    "Downloads are not available in this browser. Review the failed device check and try again.",
+                  ),
             };
           } catch (error) {
             catalogError = errorMessage(error);
-            catalogDetail = `${catalogError} Check your connection, then check again.`;
+            catalogDetail = catalogError;
             // Placeholder entries keep their names visible but never look downloadable.
             recommendedModels = models.map((model): HostedModelOption => ({
               ...model,
               catalogAvailable: false,
               fit: "blocked",
-              setupIssue: "The verified model list could not load, so this model can't be downloaded right now.",
-              reason: "The verified model list could not load, so this model can't be downloaded right now.",
+              setupIssue: "The model list could not load, so this model can't be downloaded right now.",
+              reason: "The model list could not load, so this model can't be downloaded right now.",
             }));
             download = {
               ...lockedDownload,
@@ -521,7 +513,7 @@ export function createShellController(
           selectedIds.has(candidate.id)
         );
         const manifest = variant.packs.find((candidate) => candidate.id === pack.id);
-        if (!manifest) throw new Error("The selected tool is missing from the verified catalog");
+        if (!manifest) throw new Error("The selected tool is missing from the catalog");
         const hardwareBlock = optionalPackHardwareBlock(
           manifest,
           variant,

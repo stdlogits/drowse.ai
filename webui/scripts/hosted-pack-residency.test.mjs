@@ -260,18 +260,6 @@ try {
   assert.deepEqual(statistics.tensors.get("neuron_scale").shape, [L, 2, 6]);
   assert.equal(statistics.tensors.get("neuron_scale").data.length, L * 12);
   assert.equal(await readNeutralStatistics([], { variant: coreVariant, signal }), null, "a pack without units has none");
-  // A pack published against the model's pre-melatonin runtime identity reads through the lock's
-  // legacy alias, and only through it.
-  const legacy = "a".repeat(64);
-  const legacyPack = corePack({ ...statisticsRecord, runtime_identity_sha256: legacy });
-  assert.equal(
-    (await readNeutralStatistics(legacyPack, { variant: coreVariant, legacyRuntimeIdentitySha256: legacy, signal })).nDocuments,
-    96,
-  );
-  await assert.rejects(
-    readNeutralStatistics(legacyPack, { variant: coreVariant, legacyRuntimeIdentitySha256: null, signal }),
-    { code: "CORE_NEUTRAL_STATISTICS_INVALID" },
-  );
   for (const [label, pack] of [
     ["another runtime", corePack({ ...statisticsRecord, runtime_identity_sha256: "0".repeat(64) })],
     ["a whitener from other rows", corePack({

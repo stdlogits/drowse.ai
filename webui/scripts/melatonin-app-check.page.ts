@@ -26,7 +26,6 @@ export interface AppCheckSettings {
   readonly model: CatalogModel;
   readonly base: string;
   readonly prefillChunkSize: number | null;
-  readonly legacyRuntimeIdentitySha256: string | null;
   readonly maxTokens: number;
   readonly prompt: string;
   /** Extra expressions to try besides the ones picked from the core pack. */
@@ -166,7 +165,6 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
     activationSpool: {} as ActivationSpool,
     signal: new AbortController().signal,
     prefillChunkSize: settings.prefillChunkSize,
-    legacyRuntimeIdentitySha256: settings.legacyRuntimeIdentitySha256,
     onProgress: (event: RuntimeProgressEvent) => {
       const phase = (event as { data?: { phase?: string } }).data?.phase;
       if (phase && progress.at(-1) !== phase) progress.push(phase);
@@ -445,7 +443,6 @@ export async function fit(settings: AppCheckSettings & { detail: ManifoldInfo })
     activationSpool: new BrowserActivationSpool(),
     signal: new AbortController().signal,
     prefillChunkSize: settings.prefillChunkSize,
-    legacyRuntimeIdentitySha256: settings.legacyRuntimeIdentitySha256,
     onDeviceLost: () => undefined,
   });
   const started = performance.now();
@@ -519,7 +516,6 @@ export async function compile(settings: AppCheckSettings) {
     activationSpool: {} as ActivationSpool,
     signal: new AbortController().signal,
     prefillChunkSize: settings.prefillChunkSize,
-    legacyRuntimeIdentitySha256: settings.legacyRuntimeIdentitySha256,
     onDeviceLost: () => undefined,
   });
   for (const probe of settings.probes ?? []) compiler.attachProbe({ selector: probe.selector, name: probe.name });

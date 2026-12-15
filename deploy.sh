@@ -2,8 +2,8 @@
 # Deploy drowse.ai to Cloudflare Pages (project drowse-web): build the release from a clean, pushed
 # HEAD, upload it with Wrangler, then verify that the live site serves that revision.
 #
-#   ./deploy.sh            the release build (the locks, the signed catalog at the distribution
-#                          lock's URL, the build and its output checks), upload, verify
+#   ./deploy.sh            the release build (the runtime lock and the committed catalog, the
+#                          build and its output checks), upload, verify
 #   ./deploy.sh --dry-run  build and check only
 #
 # Wrangler is webui/contact-worker's pinned copy. It needs access to the Cloudflare account that
@@ -52,8 +52,8 @@ fi
 
 cd webui
 export DROWSE_PUBLIC_ORIGIN=https://drowse.ai
-# The build reads the catalog at the distribution lock's URL (a runtime generation's own path, such
-# as v2/catalog.json), so build:hosted:release checks the signed catalog there before building.
+# The catalog ships inside the build (browser-runtime/catalog.json), so build:hosted:release parses
+# it against the runtime lock, and refuses an empty one, before building.
 npm run build:hosted:release
 
 [[ "$dry_run" == 1 ]] && exit 0

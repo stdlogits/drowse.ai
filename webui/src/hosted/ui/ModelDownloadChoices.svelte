@@ -177,6 +177,9 @@
                 </div>
               {/if}
               {#if failed && !model.setupComplete}<p class="model-error" role="alert">{failed}</p>{/if}
+              {#if model.license?.notice && !model.setupComplete}
+                <p class="model-terms">{model.license.notice} <a href={model.license.url} target="_blank" rel="noreferrer">{model.license.name} terms</a></p>
+              {/if}
             </div>
           {/each}
         </div>
@@ -209,6 +212,9 @@
   .model-status { color: var(--ink3); font: var(--type-small); }
   .model-choice.armed .model-status { color: var(--ink); }
   .model-warning, .model-error { color: var(--ink); font: var(--type-small); }
+  .model-terms { color: var(--ink3); font: var(--type-small); }
+  .model-terms a { color: var(--ink2); text-decoration: underline; text-decoration-color: var(--wash2); text-decoration-thickness: 2px; text-underline-offset: 4px; transition: color var(--fast) var(--ease); }
+  @media (hover: hover) { .model-terms a:hover { color: var(--ink); } }
   .model-download { display: grid; gap: var(--s2); }
   .progress-track { position: relative; height: 4px; border-radius: 2px; background: var(--wash); overflow: hidden; }
   .progress-track span { display: block; height: 100%; border-radius: 2px; background: var(--ink); transition: width var(--glide) var(--ease); }

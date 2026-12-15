@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
-import {
-  FIXTURE_SIGNATURE,
-  catalogBytes,
-  catalogFixture,
-} from "./catalog-fixture.mjs";
+import { catalogFixture } from "./catalog-fixture.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const server = await createServer({
@@ -130,15 +126,7 @@ function deferred() {
 }
 
 function createBundle(overrides = {}, document = catalogFixture()) {
-  const verifiedCatalog = {
-    document,
-    exactBytes: new TextEncoder().encode(JSON.stringify(document)),
-    signature: FIXTURE_SIGNATURE,
-    allowDownloads: true,
-    stale: false,
-  };
   const calls = [];
-  const catalogRequests = [];
   let runtimeSnapshot = {
     lifecycle: "uninitialized",
     modelVariantId: null,
@@ -166,18 +154,13 @@ function createBundle(overrides = {}, document = catalogFixture()) {
       calls.push("check");
       return capabilities();
     },
-    async catalog(request) {
+    async catalog() {
       calls.push("catalog");
-      catalogRequests.push(request);
-      return verifiedCatalog;
+      return document;
     },
     recommend(catalog) {
       calls.push("recommend");
-      assert.deepEqual(
-        catalog.document.models.map(({ id }) => id),
-        verifiedCatalog.document.models
-          .map(({ id }) => id),
-      );
+      assert.deepEqual(catalog.models.map(({ id }) => id), document.models.map(({ id }) => id));
       return [recommendation(document)];
     },
     async requestPersistence() {
@@ -210,7 +193,6 @@ function createBundle(overrides = {}, document = catalogFixture()) {
   let disposed = 0;
   return {
     calls,
-    catalogRequests,
     bundle: {
       controller,
       runtime: {},
@@ -281,8 +263,8 @@ try {
     shell.dispose();
   });
 
-  test("verified catalog unlocks downloads and recommends its measured model", async () => {
-    const { bundle, calls, catalogRequests } = createBundle();
+  test("the catalog unlocks downloads and recommends its measured model", async () => {
+    const { bundle, calls } = createBundle();
     const shell = createShellController(bundle);
 
     await shell.check();
@@ -298,7 +280,6 @@ try {
     assert.equal(snapshot.models[0].fit, "recommended");
     assert.ok(snapshot.models[0].estimatedDownloadSeconds);
     assert.deepEqual(calls, ["check", "catalog", "recommend"]);
-    assert.deepEqual(catalogRequests, [{ offline: false, preferCached: false }]);
   });
 
   test("a base-only catalog keeps all four chat models visible without authorizing their downloads", async () => {
@@ -319,19 +300,19 @@ try {
       assert.equal(chat.catalogAvailable, false);
       assert.equal(chat.fit, "blocked");
       assert.equal(chat.setupComplete, false);
-      assert.match(chat.reason, /not in the current signed download catalog/);
-      await assert.rejects(shell.download(chat.id), /not in the current signed download catalog/);
+      assert.match(chat.reason, /not in this release's catalog/);
+      await assert.rejects(shell.download(chat.id), /not in this release's catalog/);
     }
     assert.equal(calls.some((call) => call.startsWith("download:")), false);
-    assert.equal(snapshot.download.available, true, "signed base downloads stay available");
+    assert.equal(snapshot.download.available, true, "base downloads stay available");
     shell.dispose();
   });
 
-  test("a restored signed chat entry replaces its unavailable listing without duplicates", async () => {
+  test("a chat entry the catalog lists replaces its unavailable listing without duplicates", async () => {
     let includeChat = false;
     const { bundle } = createBundle({
-      recommend(verified) {
-        const base = recommendation(verified.document);
+      recommend(catalog) {
+        const base = recommendation(catalog);
         base.model = { ...base.model, modelType: "base" };
         if (!includeChat) return [base];
         return [base, {
@@ -468,7 +449,7 @@ try {
     assert.equal(shell.current().models[0].setupComplete, true);
   });
 
-  test("Firefox is called incompatible when every signed model exceeds its limits", async () => {
+  test("Firefox is called incompatible when every model exceeds its limits", async () => {
     const limitReason =
       "smollm2-360m-q4f32 requires maxStorageBuffersPerShaderStage >= 10; this adapter reports 9";
     const { bundle } = createBundle({
@@ -481,9 +462,9 @@ try {
           },
         });
       },
-      recommend(verified) {
+      recommend(catalog) {
         return [{
-          ...recommendation(verified.document),
+          ...recommendation(catalog),
           eligible: false,
           proven: false,
           recommended: false,
@@ -505,18 +486,18 @@ try {
     assert.equal(snapshot.headline, "Firefox is incompatible with the current model runtime");
     assert.equal(
       snapshot.detail,
-      "Firefox is incompatible with the current signed model runtime. This browser provides 9 of the 10 graphics buffers this model needs. Update your browser and graphics driver, then run the device check again. If it still fails, use another supported browser.",
+      "Firefox is incompatible with the current model runtime. This browser provides 9 of the 10 graphics buffers this model needs. Update your browser and graphics driver, then run the device check again. If it still fails, use another supported browser.",
     );
     assert.equal(snapshot.models[0].fit, "blocked");
     assert.equal(snapshot.download.available, false);
     assert.equal(snapshot.download.phase, "locked");
     assert.equal(
       snapshot.download.reason,
-      "Firefox is incompatible with the current signed model runtime on this device.",
+      "Firefox is incompatible with the current model runtime on this device.",
     );
   });
 
-  test("Firefox remains eligible when its adapter satisfies the signed runtime limits", async () => {
+  test("Firefox remains eligible when its adapter satisfies the runtime limits", async () => {
     const { bundle } = createBundle({
       async check() {
         return capabilities({
@@ -540,8 +521,8 @@ try {
 
   test("GPT-2 Base includes its parameter count in the model label", async () => {
     const { bundle } = createBundle({
-      recommend(verified) {
-        const entry = recommendation(verified.document);
+      recommend(catalog) {
+        const entry = recommendation(catalog);
         entry.model.id = "gpt2-base";
         entry.model.displayName = "GPT-2 Base";
         return [entry];
@@ -552,10 +533,10 @@ try {
     assert.equal(shell.current().models.find(model => model.modelId === "gpt2-base").name, "GPT-2 Base (124M)");
   });
 
-  test("Gemma 3 270M remains available from the signed catalog", async () => {
+  test("Gemma 3 270M remains available from the catalog", async () => {
     const { bundle } = createBundle({
-      recommend(verified) {
-        const retained = recommendation(verified.document);
+      recommend(catalog) {
+        const retained = recommendation(catalog);
         const removed = structuredClone(retained);
         removed.model.id = "gemma3-270m-instruct";
         removed.model.displayName = "Gemma 3 270M";
@@ -575,8 +556,8 @@ try {
 
   test("model choices are grouped by family instead of interleaved by size", async () => {
     const { bundle } = createBundle({
-      recommend(verified) {
-        const base = recommendation(verified.document);
+      recommend(catalog) {
+        const base = recommendation(catalog);
         const option = (modelId, displayName, variantId, tier, downloadBytes, recommended) => ({
           ...structuredClone(base),
           model: {
@@ -621,8 +602,8 @@ try {
             download: {
               available: false,
               reasons: [{
-                code: "SIGNED_DISTRIBUTION_UNAVAILABLE",
-                message: "Signed model downloads have not passed release checks",
+                code: "BROWSER_RUNTIME_UNPUBLISHED",
+                message: "The browser runtime and its models have not been published yet",
                 severity: "hard",
               }],
             },
@@ -702,9 +683,9 @@ try {
   test("confirmed OOM remains selectable only through an explicit retry", async () => {
     const seenOptions = [];
     const { bundle } = createBundle({
-      recommend(verified) {
+      recommend(catalog) {
         return [{
-          ...recommendation(verified.document),
+          ...recommendation(catalog),
           eligible: false,
           proven: false,
           recommended: false,
@@ -1770,9 +1751,9 @@ try {
       }],
     });
     const fixture = createBundle({
-      recommend(verified) {
+      recommend(catalog) {
         fixture.calls.push("recommend");
-        return [{ ...recommendation(verified.document), installed: true }];
+        return [{ ...recommendation(catalog), installed: true }];
       },
     }, document);
     const shell = createShellController(fixture.bundle);
@@ -1839,8 +1820,8 @@ try {
   test("catalog failures leave a supported device download-locked", async () => {
     const { bundle } = createBundle({
       async catalog() {
-        throw Object.assign(new Error("Ed25519 verification returned false"), {
-          code: "CATALOG_SIGNATURE_INVALID",
+        throw Object.assign(new Error("Catalog variant fixture is not a published model of the runtime lock"), {
+          code: "CATALOG_MODEL_UNLOCKED",
         });
       },
     });
@@ -1852,10 +1833,10 @@ try {
     assert.equal(snapshot.phase, "supported");
     assert.equal(snapshot.download.available, false);
     assert.equal(snapshot.download.phase, "locked");
-    assert.match(snapshot.detail, /could not verify the model list/i);
-    assert.match(snapshot.download.reason, /could not verify the model list/i);
-    assert.doesNotMatch(snapshot.detail, /Ed25519|verification returned false/i);
-    assert.match(snapshot.catalogError, /could not verify the model list/i);
+    assert.match(snapshot.detail, /could not read the model list/i);
+    assert.match(snapshot.download.reason, /could not read the model list/i);
+    assert.doesNotMatch(snapshot.detail, /runtime lock/i);
+    assert.match(snapshot.catalogError, /could not read the model list/i);
     assert.equal(snapshot.headline, "The model list could not load");
     assert.ok(snapshot.models.length > 0);
     assert.ok(
@@ -1940,9 +1921,9 @@ try {
 
   test("installed models open with their exact measured context", async () => {
     const { bundle, calls } = createBundle({
-      recommend(verified) {
+      recommend(catalog) {
         calls.push("recommend");
-        return [{ ...recommendation(verified.document), installed: true }];
+        return [{ ...recommendation(catalog), installed: true }];
       },
     });
     const shell = createShellController(bundle);
@@ -1952,32 +1933,6 @@ try {
 
     assert.equal(shell.current().runtime.phase, "ready");
     assert.ok(calls.includes("load:smollm2-360m-q4f32:2048"));
-  });
-
-  test("installed models remain openable from an offline last-known-good catalog", async () => {
-    const { bundle, calls } = createBundle({
-      async catalog() {
-        calls.push("catalog");
-        return {
-          document: catalogFixture(),
-          exactBytes: catalogBytes(),
-          signature: FIXTURE_SIGNATURE,
-          allowDownloads: false,
-          stale: true,
-        };
-      },
-      recommend(verified) {
-        calls.push("recommend");
-        return [{ ...recommendation(verified.document), installed: true }];
-      },
-    });
-    const shell = createShellController(bundle);
-    await shell.check();
-    assert.equal(shell.current().download.available, false);
-
-    await shell.open("smollm2-360m-q4f32");
-
-    assert.equal(shell.current().runtime.phase, "ready");
   });
 
   test("open rejects uninstalled and runtime-disabled models", async () => {
@@ -2005,8 +1960,8 @@ try {
           },
         });
       },
-      recommend(verified) {
-        return [{ ...recommendation(verified.document), installed: true }];
+      recommend(catalog) {
+        return [{ ...recommendation(catalog), installed: true }];
       },
     });
     const disabledShell = createShellController(disabled.bundle);
@@ -2019,8 +1974,8 @@ try {
 
   test("load failures stay on onboarding with a retryable error", async () => {
     const { bundle } = createBundle({
-      recommend(verified) {
-        return [{ ...recommendation(verified.document), installed: true }];
+      recommend(catalog) {
+        return [{ ...recommendation(catalog), installed: true }];
       },
       async load() {
         throw new Error("fixture load failed");
@@ -2088,8 +2043,8 @@ try {
   test("an incompatible saved session requires an explicit destructive retry", async () => {
     const attempts = [];
     const { bundle } = createBundle({
-      recommend(verified) {
-        return [{ ...recommendation(verified.document), installed: true }];
+      recommend(catalog) {
+        return [{ ...recommendation(catalog), installed: true }];
       },
       async load(_modelVariantId, _contextTokens, options = {}) {
         attempts.push(structuredClone(options));

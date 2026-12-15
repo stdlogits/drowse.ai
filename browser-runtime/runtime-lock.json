@@ -27,8 +27,7 @@
       "hiddenSize": 640,
       "layerMap": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
       "contextProfiles": [2048, 4096],
-      "prefillChunkSize": 2048,
-      "legacyRuntimeIdentitySha256": "1c11c5983823fe6445e57ec4543a15d2fb6ccc5f3cb4758802f91b349f99ac8e"
+      "prefillChunkSize": 2048
     },
     {
       "id": "gemma3-1b-instruct",
@@ -46,8 +45,7 @@
       "hiddenSize": 1152,
       "layerMap": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
       "contextProfiles": [2048, 4096],
-      "prefillChunkSize": 2048,
-      "legacyRuntimeIdentitySha256": "2bd6b24c85470a6f41d707701a240103c9bc5da58576cf6e425113e904028cce"
+      "prefillChunkSize": 2048
     },
     {
       "id": "gemma3-4b-instruct",
@@ -65,8 +63,7 @@
       "hiddenSize": 2560,
       "layerMap": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33],
       "contextProfiles": [2048, 4096],
-      "prefillChunkSize": 2048,
-      "legacyRuntimeIdentitySha256": "fa16b7e967cb9c083d3b798d964fbb42e9be7770314586649747a6053232359b"
+      "prefillChunkSize": 2048
     },
     {
       "id": "qwen3-4b",
@@ -90,8 +87,7 @@
       "hiddenSize": 2560,
       "layerMap": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35],
       "contextProfiles": [2048, 4096],
-      "prefillChunkSize": 2048,
-      "legacyRuntimeIdentitySha256": "1b4b820606c0acd6d09c2e1c65a1854295d1c6864bef4f61b4b69dd82974d308"
+      "prefillChunkSize": 2048
     },
     {
       "id": "qwen3-1.7b",
@@ -115,8 +111,7 @@
       "hiddenSize": 2048,
       "layerMap": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
       "contextProfiles": [2048, 4096],
-      "prefillChunkSize": 2048,
-      "legacyRuntimeIdentitySha256": "f135c6b89195f9dd863dc7a3ee5661cebb2d90baf9b6dcab5c99efe3df66962e"
+      "prefillChunkSize": 2048
     },
     {
       "id": "gpt2-base",
@@ -135,8 +130,7 @@
       "hiddenSize": 768,
       "layerMap": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
       "contextProfiles": [1024],
-      "prefillChunkSize": 1024,
-      "legacyRuntimeIdentitySha256": "772fb59f4fd2b764b74dc1eddf54855b45b16f2b7446754f29dccbc9850e5a8b"
+      "prefillChunkSize": 1024
     },
     {
       "id": "pythia-70m-base",
@@ -155,8 +149,7 @@
       "hiddenSize": 512,
       "layerMap": [0, 1, 2, 3, 4, 5],
       "contextProfiles": [2048],
-      "prefillChunkSize": 1024,
-      "legacyRuntimeIdentitySha256": "1019a04f0ecae2b25455cb9744b3f3fcc656abc9cf9d35603cf4331757d66b79"
+      "prefillChunkSize": 1024
     },
     {
       "id": "gemma3-1b-pt",
@@ -175,8 +168,7 @@
       "hiddenSize": 1152,
       "layerMap": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
       "contextProfiles": [2048],
-      "prefillChunkSize": 1024,
-      "legacyRuntimeIdentitySha256": "113bc133f12d4819bb518ec0f19b9c257bcaffa1f5cedc3b57668489451a97a5"
+      "prefillChunkSize": 1024
     },
     {
       "id": "qwen35-2b-base",
@@ -195,8 +187,7 @@
       "hiddenSize": 2048,
       "layerMap": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
       "contextProfiles": [2048],
-      "prefillChunkSize": 1024,
-      "legacyRuntimeIdentitySha256": "d1b10ee7365b991262f21c572f5dfb8d8ebcabe28ca0e57ce8b07b61b3dacc8a"
+      "prefillChunkSize": 1024
     }
   ]
 }

@@ -221,7 +221,11 @@ function model(id, displayName, tier) {
     displayName,
     description: "fixture",
     sourceUrl: "https://huggingface.co/fixture/model",
-    license: "Apache-2.0",
+    license: {
+      name: "Apache-2.0",
+      url: `https://huggingface.co/fixture/model-web/blob/${"a".repeat(40)}/LICENSE.model`,
+      notice: null,
+    },
     languages: ["en"],
     variants: [{
       id: variantId,
@@ -783,17 +787,7 @@ try {
     pack(variant, "gemma-sae", "sae", 8 * 1024 * 1024),
   ];
   const catalog = {
-    document: {
-      schemaVersion: 1,
-      sequence: 1,
-      issuedAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-      models: [model("gemma3-270m-instruct", "Gemma 3 270M", "fastest"), oneB],
-    },
-    exactBytes: new Uint8Array(),
-    signature: { schemaVersion: 1, algorithm: "Ed25519", keyId: "fixture", signature: "" },
-    allowDownloads: true,
-    stale: false,
+    models: [model("gemma3-270m-instruct", "Gemma 3 270M", "fastest"), oneB],
   };
   const runtimeSnapshot = {
     lifecycle: "unloaded",
@@ -839,7 +833,7 @@ try {
   });
   await shell.check();
   assert.deepEqual(
-    recommendedCatalog.document.models.map(({ id }) => id),
+    recommendedCatalog.models.map(({ id }) => id),
     ["gemma3-270m-instruct", "gemma3-1b-instruct"],
   );
   assert.equal(recommendedPreference, "speed");

@@ -8,7 +8,6 @@ import {
   BROWSER_RUNTIME_LOCK,
   BROWSER_RUNTIME_RELEASE_VERIFIED,
 } from "./runtimeLock";
-import { HOSTED_DISTRIBUTION_CONFIG } from "./distributionConfig";
 import {
   requestPersistentStorage as requestBrowserPersistentStorage,
   type PersistentStorageManager,
@@ -639,12 +638,6 @@ function operationAvailability(
     available: false,
     reasons: [...hardFailures, hard(code, messageText)],
   });
-  const distributionProvisioned =
-    BROWSER_RUNTIME_RELEASE_VERIFIED &&
-    HOSTED_DISTRIBUTION_CONFIG.status === "verified" &&
-    HOSTED_DISTRIBUTION_CONFIG.publicKeys.size === 2 &&
-    HOSTED_DISTRIBUTION_CONFIG.allowedCatalogRedirectOrigins.size > 0 &&
-    HOSTED_DISTRIBUTION_CONFIG.allowedArtifactRedirectOrigins.size > 0;
   const generationIssue = generationReleaseIssue(
     BROWSER_RUNTIME_RELEASE_VERIFIED,
     BROWSER_MODEL_BACKEND_INTEGRATED,
@@ -661,11 +654,11 @@ function operationAvailability(
     modelBackendIntegrated: BROWSER_MODEL_BACKEND_INTEGRATED,
   });
   return {
-    download: distributionProvisioned
+    download: BROWSER_RUNTIME_RELEASE_VERIFIED
       ? { available: hardFailures.length === 0, reasons: [...hardFailures] }
       : unavailable(
-          "SIGNED_DISTRIBUTION_UNAVAILABLE",
-          "Signed production catalogs and verified model artifacts have not been provisioned",
+          "BROWSER_RUNTIME_UNPUBLISHED",
+          "The browser runtime and its models have not been published yet",
         ),
     generation,
     fitting: fittingReady

@@ -16,7 +16,7 @@ async function chats(page: Page) {
       id: "qwen3-1.7b-fixture", modelId: "qwen3-1.7b-fixture", name: "Qwen3 1.7B",
       modelType: "chat", catalogAvailable: true, tier: "fastest", fit: "recommended",
       installed: true, setupComplete: true, contextTokens: 2048, context: "Short conversations",
-      reason: "Ready", language: "English", sourceUrl: "https://example.com", license: "Apache-2.0",
+      reason: "Ready", language: "English", sourceUrl: "https://example.com", license: { name: "Apache-2.0", url: "https://huggingface.co/a9lim/drowse-web-fixture/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/LICENSE.model", notice: null },
       size: "1 GB", firstRunBytes: 100, modelDownloadBytes: 100, remainingDownloadBytes: 0, firstRunPacks: [],
     };
     let snapshot = {

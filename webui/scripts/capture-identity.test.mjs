@@ -5,11 +5,10 @@
 // fitter's group offsets), so the layout it hands drowse-core is checked, not only the core:
 // the golden/* renders are every capture row native renders for a tokenizer's prompt goldens.
 // Then recordedCaptureMatches, the check an extraction's cached fit passes: a version-4 sidecar
-// by its digest, a version-3 one in the browser's own pre-v4 form, any other version stale.
+// by its digest, any other version stale.
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import { drowsePath } from "./drowse-package.mjs";
@@ -103,37 +102,12 @@ try {
   const regrouped = await prepare(fixture.renders.find((entry) => entry.name === "three_nodes_regrouped"));
   assert.equal(await recordedCaptureMatches(current, regrouped), false, "the partition is part of the capture");
 
-  // Version 3, the browser's own form before drowse-core held the identity: JSON of the render,
-  // then JSON of that digest with the version, the context binding and the model identity.
-  const json = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-  const legacy = {
-    capture_version: 3,
-    model_fingerprint: "9".repeat(64),
-    context_binding_sha256: "b".repeat(64),
-    capture_sha256: json({
-      captureRenderSha256: json({
-        schemaVersion: 1,
-        groupOffsets: [0, 2, 3, 5],
-        rows: three.rows.map(([inputIds, position]) => ({ inputIds, position })),
-      }),
-      captureVersion: 3,
-      contextBindingSha256: "b".repeat(64),
-      runtimeIdentitySha256: "9".repeat(64),
-    }),
-  };
-  assert.equal(await recordedCaptureMatches(legacy, prepared), true, "a version-3 fit of these rows stays current");
-  assert.equal(await recordedCaptureMatches(legacy, regrouped), false, "a version-3 fit of other rows is stale");
-  assert.equal(
-    await recordedCaptureMatches({ ...legacy, context_binding_sha256: "c".repeat(64) }, prepared),
-    false,
-    "version 3 bound the context binding",
-  );
-  for (const version of [2, 5, null, undefined, "4"]) {
+  for (const version of [2, 3, 5, null, undefined, "4"]) {
     assert.equal(await recordedCaptureMatches({ ...current, capture_version: version }, prepared), false, String(version));
   }
   assert.equal(await recordedCaptureMatches({ ...current, model_fingerprint: null }, prepared), false);
 
-  console.log(`Capture identity: ${renders} renders, ${fixture.captures.length} captures and ${fixture.prompts.length} prompt lists match native drowse; v3 and v4 sidecars verify`);
+  console.log(`Capture identity: ${renders} renders, ${fixture.captures.length} captures and ${fixture.prompts.length} prompt lists match native drowse; v4 sidecars verify`);
 } finally {
   await server.close();
 }

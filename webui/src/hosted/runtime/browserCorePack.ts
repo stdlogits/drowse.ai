@@ -68,7 +68,7 @@ import type {
 } from "@stdlogits/drowse/core";
 import { loadDrowseCore } from "./drowseCore";
 import { MELATONIN_MAX_INTRINSIC_DIM } from "./capabilities";
-import { modelPackBindings } from "./packBindings";
+import { boundTo, modelPackBinding } from "./packBindings";
 import type { ResidualGatePort } from "./melatonin/steering";
 import { geometryReadable, type GeometryReadPort } from "./melatonin/geometryReads";
 
@@ -430,11 +430,7 @@ export class BrowserFeasibilityCorePackCompiler {
   async neutralStatistics(signal: AbortSignal): Promise<BrowserNeutralStatistics | null> {
     this.neutralStatisticsRead ??= readNeutralStatistics(
       this.loadRequest.artifacts.filter((artifact) => artifact.manifest.role === "core_pack"),
-      {
-        variant: this.loadRequest.variant,
-        legacyRuntimeIdentitySha256: this.loadRequest.legacyRuntimeIdentitySha256,
-        signal,
-      },
+      { variant: this.loadRequest.variant, signal },
     )
       .catch((error) => {
         this.neutralStatisticsRead = null;
@@ -2537,14 +2533,14 @@ export async function loadCoreWhiteners(
   const context = request.variant.contextProfiles?.find(
     (profile) => profile.contextTokens === request.contextTokens,
   );
-  const compatibleBindings = modelPackBindings(request, request.contextTokens);
   if (
     keys.length !== expectedKeys.length ||
     keys.some((key, index) => key !== expectedKeys[index]) ||
     sidecar.format_version !== 1 ||
-    !context || !compatibleBindings.some((binding) =>
-      sidecar.runtime_identity_sha256 === binding.runtimeIdentitySha256 &&
-      sidecar.context_binding_sha256 === binding.contextBindingSha256
+    !context || !boundTo(
+      modelPackBinding(request, request.contextTokens),
+      sidecar.runtime_identity_sha256,
+      sidecar.context_binding_sha256,
     ) ||
     sidecar.hidden_size !== request.variant.runtimeIdentity.model.hiddenSize ||
     !sameLayerMap(sidecar.layer_map, request.variant.runtimeIdentity.model.layerMap) ||
@@ -2643,10 +2639,10 @@ async function selectCoreWhiteners(
       "The selected context is not present in the model's runtime identity",
     );
   }
-  const allowedBindings = (request.variant.contextProfiles ?? []).flatMap((candidate) =>
-    modelPackBindings(request, candidate.contextTokens)
+  const allowedBindings = (request.variant.contextProfiles ?? []).map((candidate) =>
+    modelPackBinding(request, candidate.contextTokens)
   );
-  const selectedBindings = modelPackBindings(request, request.contextTokens);
+  const selectedBinding = modelPackBinding(request, request.contextTokens);
   const seenBindings = new Set<string>();
   let selected: { tensor: BrowserModelArtifact; sidecar: BrowserModelArtifact } | null = null;
   for (const [key, tensor] of tensors) {
@@ -2662,8 +2658,7 @@ async function selectCoreWhiteners(
       !isRecord(metadata) || metadata.format_version !== 1 ||
       typeof metadata.context_binding_sha256 !== "string" ||
       !allowedBindings.some((binding) =>
-        metadata.runtime_identity_sha256 === binding.runtimeIdentitySha256 &&
-        metadata.context_binding_sha256 === binding.contextBindingSha256
+        boundTo(binding, metadata.runtime_identity_sha256, metadata.context_binding_sha256)
       ) ||
       metadata.tensors_sha256 !== tensor.manifest.sha256 ||
       seenBindings.has(metadata.context_binding_sha256)
@@ -2674,10 +2669,7 @@ async function selectCoreWhiteners(
       );
     }
     seenBindings.add(metadata.context_binding_sha256);
-    if (selectedBindings.some((binding) =>
-      metadata.runtime_identity_sha256 === binding.runtimeIdentitySha256 &&
-      metadata.context_binding_sha256 === binding.contextBindingSha256
-    )) {
+    if (boundTo(selectedBinding, metadata.runtime_identity_sha256, metadata.context_binding_sha256)) {
       selected = { tensor, sidecar };
     }
   }
@@ -2724,16 +2716,15 @@ function matchingFittedArtifacts(
   request: BrowserModelLoadRequest,
   requireContextBinding = false,
 ): readonly VerifiedDrowseArchive["fittedArtifacts"][number][] {
-  const compatibleBindings = modelPackBindings(request, request.contextTokens);
+  const binding = modelPackBinding(request, request.contextTokens);
   return verified.fittedArtifacts.filter((artifact) =>
     (artifact.variant === "raw" && artifact.variantIdentity === null ||
       artifact.variant === "sae" && artifact.variantIdentity !== null) &&
     artifact.modelId === request.variant.runtimeIdentity.model.sourceModel &&
-    compatibleBindings.some((binding) =>
-      artifact.modelFingerprint === binding.runtimeIdentitySha256 &&
-      (!requireContextBinding && artifact.contextBindingSha256 === null ||
-        artifact.contextBindingSha256 === binding.contextBindingSha256)
-    )
+    binding !== null &&
+    artifact.modelFingerprint === binding.runtimeIdentitySha256 &&
+    (!requireContextBinding && artifact.contextBindingSha256 === null ||
+      artifact.contextBindingSha256 === binding.contextBindingSha256)
   );
 }
 

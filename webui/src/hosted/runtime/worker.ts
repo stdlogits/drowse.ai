@@ -1,7 +1,7 @@
 import type {
+  CatalogDocument,
   CatalogInstrumentPack,
   CatalogModel,
-  CatalogWorkerRequest,
   DeviceLoadRecord,
   DownloadWorkerResult,
   PackDownloadWorkerResult,
@@ -14,7 +14,6 @@ import type {
   RuntimeServiceRequest,
   RuntimeSnapshot,
   ModelVariant,
-  VerifiedCatalog,
   WorkerErrorResponse,
   WorkerEventEnvelope,
   WorkerRequest,
@@ -32,20 +31,18 @@ import { assessModelVariant } from "../../lib/runtime/recommendation";
 import { outputTokenLimitForSignals } from "@stdlogits/drowse/webui/lib/runtime/outputTokenPolicy";
 import {
   CatalogValidationError,
-  lockedModelContract,
-  type CatalogRuntimeLockModel,
+  lockedPrefillChunkSize,
+  type CatalogRuntimeLock,
 } from "../../lib/runtime/catalog";
 import { BrowserCapabilityChecker, requestPersistentStorage, storageEstimate } from "./capabilities";
 import type { GpuAdapterLike } from "./capabilities";
-import {
-  CatalogFetchError,
-  VerifiedCatalogRepository,
-} from "./catalogRepository";
+import { BUNDLED_CATALOG } from "./bundledCatalog";
 import {
   BrowserContentStore,
   type ContentAddressedStore,
 } from "./contentStore";
-import { HOSTED_DISTRIBUTION_CONFIG } from "./distributionConfig";
+import { CATALOG_RUNTIME_LOCK } from "./runtimeLock";
+import { huggingFaceRedirectOrigins } from "../../../scripts/hugging-face-origins.mjs";
 import { withHostedDestructiveSharedLock, withIdleHostedDestructiveLock } from "./ownership";
 import { reclaimRetiredContent } from "./contentReclamation";
 import { randomUuid } from "./randomId";
@@ -56,6 +53,7 @@ import {
   selectOptionalPackManifest,
   type ArtifactDownloadOptions,
   type ArtifactDownloadResult,
+  type DownloadManifestSelection,
 } from "./downloader";
 import {
   UnavailableBrowserModelBackend,
@@ -111,31 +109,21 @@ interface CapabilityCheckerLike {
   adapterForLoad?(): GpuAdapterLike | Promise<GpuAdapterLike>;
 }
 
-interface CatalogRepositoryLike {
-  get(request?: CatalogWorkerRequest): Promise<VerifiedCatalog>;
-  withDownloadAuthorization<T>(
-    catalog: VerifiedCatalog,
-    operation: () => Promise<T>,
-    signal?: AbortSignal,
-  ): Promise<T>;
-  clear(): Promise<void>;
-}
-
 interface ArtifactDownloaderLike {
   download(
-    catalog: VerifiedCatalog,
+    catalog: CatalogDocument,
     modelVariantId: string,
     options: ArtifactDownloadOptions,
   ): Promise<ArtifactDownloadResult>;
   downloadPack(
-    catalog: VerifiedCatalog,
+    catalog: CatalogDocument,
     modelVariantId: string,
     packId: string,
     options: ArtifactDownloadOptions,
   ): Promise<ArtifactDownloadResult>;
   /** One on-demand layer file into an installed pack (`VerifiedArtifactDownloader`). */
   downloadPackFile?(
-    catalog: VerifiedCatalog,
+    catalog: CatalogDocument,
     modelVariantId: string,
     packId: string,
     path: string,
@@ -182,15 +170,16 @@ interface LoadedModelSelection {
 export interface HostedRuntimeWorkerDependencies {
   capabilityChecker?: CapabilityCheckerLike;
   contentStore?: ContentAddressedStore;
-  catalogRepository?: CatalogRepositoryLike;
+  /** The catalog the app was built with (browser-runtime/catalog.json) by default. */
+  catalog?: CatalogDocument;
   downloader?: ArtifactDownloaderLike;
   artifactService?: ArtifactServicePort;
   activationSpool?: ActivationSpool;
   storageEstimator?: () => Promise<RuntimeCapabilities["storage"]>;
   modelBackend?: BrowserModelBackend;
-  /** The runtime lock's models a load takes its library's block sites from (the embedded
-   *  lock's by default, the one the catalog was verified against). */
-  runtimeLockModels?: readonly CatalogRuntimeLockModel[];
+  /** The runtime lock a load takes its prefill chunk from (the bundled lock by default, the one
+   *  the bundled catalog was checked against). */
+  runtimeLock?: CatalogRuntimeLock;
   sessionPersistence?: SessionCoordinatorPersistencePort;
   sessionCoordinatorFactory?: SessionCoordinatorFactory;
   clearRuntimeStorage?: () => Promise<void>;
@@ -203,8 +192,8 @@ export class HostedRuntimeWorker {
   private readonly scope: WorkerScopeLike;
   private readonly capabilityChecker: CapabilityCheckerLike;
   private readonly contentStore: ContentAddressedStore;
-  private readonly catalogRepository: CatalogRepositoryLike;
-  private readonly runtimeLockModels: readonly CatalogRuntimeLockModel[];
+  private readonly catalog: CatalogDocument;
+  private readonly runtimeLock: CatalogRuntimeLock;
   private readonly downloader: ArtifactDownloaderLike;
   private readonly artifactService: ArtifactServicePort;
   private readonly activationSpool: ActivationSpool;
@@ -214,7 +203,6 @@ export class HostedRuntimeWorker {
   private readonly sessionCoordinatorFactory: SessionCoordinatorFactory;
   private readonly clearRuntimeStorage: () => Promise<void>;
   private readonly runWhenContentIdle: (operation: () => Promise<unknown>) => Promise<boolean>;
-  private acceptedCatalog: VerifiedCatalog | null = null;
   /** On-demand pack files are fetched one at a time: each fetch rewrites its pack's install
    *  record from the record it reads, so two at once would drop one's object from the record. */
   private packFileFetches: Promise<unknown> = Promise.resolve();
@@ -263,15 +251,11 @@ export class HostedRuntimeWorker {
     this.scope = scope;
     this.capabilityChecker = dependencies.capabilityChecker ?? new BrowserCapabilityChecker();
     this.contentStore = dependencies.contentStore ?? new BrowserContentStore();
-    this.catalogRepository = dependencies.catalogRepository ?? new VerifiedCatalogRepository();
-    this.runtimeLockModels = dependencies.runtimeLockModels ?? HOSTED_DISTRIBUTION_CONFIG.runtimeLockModels;
+    this.catalog = dependencies.catalog ?? BUNDLED_CATALOG;
+    this.runtimeLock = dependencies.runtimeLock ?? CATALOG_RUNTIME_LOCK;
     this.downloader = dependencies.downloader ?? new VerifiedArtifactDownloader(
       this.contentStore,
-      {
-        allowedRedirectOrigins: [
-          ...HOSTED_DISTRIBUTION_CONFIG.allowedArtifactRedirectOrigins,
-        ],
-      },
+      { allowedRedirectOrigins: huggingFaceRedirectOrigins },
     );
     this.storageEstimator = dependencies.storageEstimator ?? storageEstimate;
     this.artifactService = dependencies.artifactService ?? new BrowserDrowseArchiveService();
@@ -464,17 +448,12 @@ export class HostedRuntimeWorker {
           this.success(request.requestId, capabilities);
           return;
         }
-        case "catalog": {
-          const catalog = await withHostedDestructiveSharedLock(() =>
-            this.catalogRepository.get(request.payload)
-          );
-          this.acceptedCatalog = catalog;
+        case "catalog":
           await this.ensureContentStore();
-          await this.reclaimContentOutsideCatalog(catalog);
+          await this.reclaimContentOutsideCatalog();
           await this.patchPersistedState(request.requestId);
-          this.success(request.requestId, catalog);
+          this.success(request.requestId, this.catalog);
           return;
-        }
         case "download":
           await this.handleDownload(
             request.requestId,
@@ -608,8 +587,6 @@ export class HostedRuntimeWorker {
             installedPackIds: [],
             loadRecords: [],
           }, request.requestId);
-          await this.catalogRepository.clear();
-          this.acceptedCatalog = null;
           await this.clearRuntimeStorage();
           this.success(request.requestId, undefined);
           return;
@@ -659,13 +636,6 @@ export class HostedRuntimeWorker {
       } satisfies DownloadWorkerResult);
       return;
     }
-    const catalog = this.acceptedCatalog;
-    if (!catalog) {
-      throw unavailable(
-        "VERIFIED_CATALOG_REQUIRED",
-        "Load and verify the signed Drowse catalog before downloading a model",
-      );
-    }
     const capabilities = this.checkedCapabilities;
     if (!capabilities?.supported) {
       throw runtimeFailure(
@@ -675,27 +645,7 @@ export class HostedRuntimeWorker {
         412,
       );
     }
-    const expiresAt = Date.parse(catalog.document.expiresAt);
-    if (!Number.isFinite(expiresAt) || Date.now() >= expiresAt) {
-      throw runtimeFailure(
-        "CATALOG_EXPIRED",
-        "The accepted catalog has expired and cannot authorize a new download",
-        true,
-        409,
-      );
-    }
-    const selection = selectDownloadManifest(catalog, modelVariantId);
-    const model = catalog.document.models.find((candidate) =>
-      candidate.variants.some((variant) => variant.id === modelVariantId)
-    );
-    if (!model) {
-      throw runtimeFailure(
-        "MODEL_VARIANT_NOT_FOUND",
-        `Model variant ${modelVariantId} is not present in the verified catalog`,
-        false,
-        404,
-      );
-    }
+    const { model, selection } = this.catalogSelection(modelVariantId);
     const assessment = assessModelVariant(model, selection.variant, {
       capabilities: capabilitiesWithoutStorageAdmission(capabilities),
       contextTokens,
@@ -733,10 +683,8 @@ export class HostedRuntimeWorker {
     this.patchOperation("download", "running", null, requestId);
     let committed = false;
     try {
-      const result = await this.downloader.download(catalog, modelVariantId, {
+      const result = await this.downloader.download(this.catalog, modelVariantId, {
           retainFirstRangeProbe: shouldRetainFirstRangeProbe(),
-          withCatalogAuthorization: (operation, signal) =>
-            this.catalogRepository.withDownloadAuthorization(catalog, operation, signal),
           checkQuota: async ({ remainingManifestBytes }) => {
             if (remainingManifestBytes === 0) return true;
             const estimate = await this.storageEstimator();
@@ -758,7 +706,7 @@ export class HostedRuntimeWorker {
         this.contentStore.listLoadRecords(),
         this.contentStore.selectedModelVariantId(),
       ]);
-      const installedModelVariantIds = modelInstallIds(installs, this.acceptedCatalog);
+      const installedModelVariantIds = modelInstallIds(installs, this.catalog);
       const selectedModelVariantId =
         storedSelection !== null && installedModelVariantIds.includes(storedSelection)
           ? storedSelection
@@ -767,7 +715,7 @@ export class HostedRuntimeWorker {
       this.patchSnapshot({
         selectedModelVariantId,
         installedModelVariantIds,
-        installedPackIds: packInstallIds(installs, this.acceptedCatalog),
+        installedPackIds: packInstallIds(installs, this.catalog),
         loadRecords,
         download: operationState(this.snapshot.download, "complete", null),
       }, requestId);
@@ -816,13 +764,6 @@ export class HostedRuntimeWorker {
       } satisfies PackDownloadWorkerResult);
       return;
     }
-    const catalog = this.acceptedCatalog;
-    if (!catalog) {
-      throw unavailable(
-        "VERIFIED_CATALOG_REQUIRED",
-        "Load and verify the signed Drowse catalog before downloading an instrument pack",
-      );
-    }
     if (!this.checkedCapabilities?.supported) {
       throw runtimeFailure(
         "COMPATIBILITY_CHECK_REQUIRED",
@@ -831,19 +772,8 @@ export class HostedRuntimeWorker {
         412,
       );
     }
-    const expiresAt = Date.parse(catalog.document.expiresAt);
-    if (!Number.isFinite(expiresAt) || Date.now() >= expiresAt) {
-      throw runtimeFailure(
-        "CATALOG_EXPIRED",
-        "The accepted catalog has expired and cannot authorize a new download",
-        true,
-        409,
-      );
-    }
-    const selection = selectOptionalPackManifest(catalog, modelVariantId, packId);
-    const modelSelection = selectDownloadManifest(catalog, modelVariantId, {
-      requireDownloadAuthorization: false,
-    });
+    const selection = selectOptionalPackManifest(this.catalog, modelVariantId, packId);
+    const modelSelection = selectDownloadManifest(this.catalog, modelVariantId);
     await this.ensureContentStore();
     const assertPackPrerequisites = async (signal?: AbortSignal): Promise<void> => {
       signal?.throwIfAborted();
@@ -866,7 +796,7 @@ export class HostedRuntimeWorker {
       )) {
         throw runtimeFailure(
           "PACK_MODEL_BINDING_MISMATCH",
-          `Reinstall model variant ${modelVariantId} from the current verified catalog before adding ${selection.pack.displayName}`,
+          `Reinstall model variant ${modelVariantId} from the current catalog before adding ${selection.pack.displayName}`,
           true,
           409,
         );
@@ -897,7 +827,7 @@ export class HostedRuntimeWorker {
           .map((profile) => profile.bindingSha256)
         : selection.pack.compatibleContextBindingSha256;
       const installedPackIds = new Set(
-        packInstallIds(installs, catalog),
+        packInstallIds(installs, this.catalog),
       );
       const concurrentPacks = selection.variant.packs.filter((candidate) =>
         candidate.id !== packId && !candidate.required && candidate.kind !== "core" &&
@@ -952,14 +882,12 @@ export class HostedRuntimeWorker {
     let committed = false;
     try {
       const result = await this.downloader.downloadPack(
-          catalog,
+          this.catalog,
           modelVariantId,
           packId,
           {
             retainFirstRangeProbe: shouldRetainFirstRangeProbe(),
             authorizeSelection: assertPackPrerequisites,
-            withCatalogAuthorization: (operation, signal) =>
-              this.catalogRepository.withDownloadAuthorization(catalog, operation, signal),
             checkQuota: async ({ remainingManifestBytes }) => {
               if (remainingManifestBytes === 0) return true;
               const estimate = await this.storageEstimator();
@@ -977,9 +905,9 @@ export class HostedRuntimeWorker {
       );
       committed = true;
       const currentInstalls = await this.contentStore.listInstalls();
-      const installedPackIds = packInstallIds(currentInstalls, this.acceptedCatalog);
+      const installedPackIds = packInstallIds(currentInstalls, this.catalog);
       this.patchSnapshot({
-        installedModelVariantIds: modelInstallIds(currentInstalls, this.acceptedCatalog),
+        installedModelVariantIds: modelInstallIds(currentInstalls, this.catalog),
         installedPackIds,
         download: operationState(this.snapshot.download, "complete", null),
       }, requestId);
@@ -1074,32 +1002,10 @@ export class HostedRuntimeWorker {
       );
     }
     this.requireOperationAvailable("generation");
-    const catalog = this.acceptedCatalog;
-    if (!catalog) {
-      throw runtimeFailure(
-        "VERIFIED_CATALOG_REQUIRED",
-        "Load and verify a catalog snapshot before opening an installed model",
-        true,
-        412,
-      );
-    }
-    const selection = selectDownloadManifest(catalog, modelVariantId, {
-      requireDownloadAuthorization: false,
-    });
-    const model = catalog.document.models.find((candidate) =>
-      candidate.variants.some((variant) => variant.id === modelVariantId)
-    );
-    if (!model) {
-      throw runtimeFailure(
-        "MODEL_VARIANT_NOT_FOUND",
-        `Model variant ${modelVariantId} is not present in the verified catalog`,
-        false,
-        404,
-      );
-    }
+    const { model, selection } = this.catalogSelection(modelVariantId);
     await this.ensureContentStore();
     let installs = await this.contentStore.listInstalls();
-    const installedModelIds = modelInstallIds(installs, this.acceptedCatalog);
+    const installedModelIds = modelInstallIds(installs, this.catalog);
     const modelInstall = installs.find((install) =>
       install.id === modelVariantId && install.kind === "model"
     );
@@ -1117,7 +1023,7 @@ export class HostedRuntimeWorker {
     )) {
       throw runtimeFailure(
         "MODEL_INSTALL_BINDING_MISMATCH",
-        `Reinstall model variant ${modelVariantId} from the current verified catalog before loading it`,
+        `Reinstall model variant ${modelVariantId} from the current catalog before loading it`,
         true,
         409,
       );
@@ -1207,7 +1113,7 @@ export class HostedRuntimeWorker {
         if (activeKind && pack.kind !== "jlens") {
           throw runtimeFailure(
             "INSTRUMENT_PACK_AMBIGUOUS",
-            `The verified catalog selects both ${activeKind.pack.displayName} and ${pack.displayName} for this ${contextTokens}-token profile. Install a catalog with only one ${pack.kind} pack for each context profile.`,
+            `The catalog selects both ${activeKind.pack.displayName} and ${pack.displayName} for this ${contextTokens}-token profile; it may select only one ${pack.kind} pack for each context profile.`,
             true,
             409,
           );
@@ -1308,7 +1214,7 @@ export class HostedRuntimeWorker {
         modelVariantId,
         contextTokens,
         installedModelVariantIds: installedModelIds,
-        installedPackIds: packInstallIds(installs, this.acceptedCatalog),
+        installedPackIds: packInstallIds(installs, this.catalog),
         loadRecords,
         error: null,
       }, requestId);
@@ -2112,50 +2018,15 @@ export class HostedRuntimeWorker {
     }
   }
 
+  /** The loaded selection, checked again before a device-loss reload: the model and its packs are
+   *  still installed with the catalog's objects (another tab may have removed them), and the packs
+   *  still fit the adapter. The catalog ships with the app, so its bindings are the ones the model
+   *  was loaded with. */
   private async reauthorizeLoadedSelection(
     previous: LoadedModelSelection,
     capabilities: RuntimeCapabilities,
   ): Promise<LoadedModelSelection> {
-    const catalog = this.acceptedCatalog;
-    if (!catalog) {
-      throw runtimeFailure(
-        "VERIFIED_CATALOG_REQUIRED",
-        "Reload the verified catalog before recovering the installed model",
-        true,
-        412,
-      );
-    }
-    const current = selectDownloadManifest(catalog, previous.variant.id, {
-      requireDownloadAuthorization: false,
-    });
-    const model = catalog.document.models.find((candidate) =>
-      candidate.id === previous.model.id &&
-      candidate.variants.some((variant) => variant.id === previous.variant.id)
-    );
-    const previousContext = previous.variant.contextProfiles.find(
-      (profile) => profile.contextTokens === previous.contextTokens,
-    );
-    const currentContext = current.variant.contextProfiles.find(
-      (profile) => profile.contextTokens === previous.contextTokens,
-    );
-    if (
-      !model || current.variant.runtimeIdentitySha256 !==
-        previous.variant.runtimeIdentitySha256 ||
-      !previousContext || !currentContext ||
-      currentContext.bindingSha256 !== previousContext.bindingSha256 ||
-      current.requiredCorePack.id !== previous.requiredCorePack.id ||
-      !sameObjectHashes(
-        current.files.map((file) => file.sha256),
-        previous.artifacts.map(({ manifest }) => manifest.sha256),
-      )
-    ) {
-      throw runtimeFailure(
-        "MODEL_RECOVERY_BINDING_CHANGED",
-        `The verified catalog binding for ${previous.variant.id} changed; reopen it explicitly after reinstalling if needed`,
-        true,
-        409,
-      );
-    }
+    const current = selectDownloadManifest(this.catalog, previous.variant.id);
     await this.ensureContentStore();
     const installs = await this.contentStore.listInstalls();
     const modelInstall = installs.find((install) =>
@@ -2175,7 +2046,7 @@ export class HostedRuntimeWorker {
     )) {
       throw runtimeFailure(
         "MODEL_INSTALL_BINDING_MISMATCH",
-        `Reinstall model variant ${previous.variant.id} from the current verified catalog before recovering it`,
+        `Reinstall model variant ${previous.variant.id} from the current catalog before recovering it`,
         true,
         409,
       );
@@ -2187,25 +2058,7 @@ export class HostedRuntimeWorker {
     );
     const optionalPacks: BrowserInstrumentPackArtifacts[] = [];
     const selectedPackManifests: CatalogInstrumentPack[] = [];
-    for (const previousPack of previous.optionalPacks) {
-      const pack = current.variant.packs.find((candidate) =>
-        candidate.id === previousPack.pack.id
-      );
-      const previousHashes = previousPack.pack.files.map((file) => file.sha256);
-      if (
-        !pack || pack.kind !== previousPack.pack.kind || pack.required ||
-        pack.kind === "core" ||
-        pack.modelIdentitySha256 !== current.variant.modelIdentitySha256 ||
-        !pack.compatibleContextBindingSha256.includes(currentContext.bindingSha256) ||
-        !sameObjectHashes(pack.files.map((file) => file.sha256), previousHashes)
-      ) {
-        throw runtimeFailure(
-          "INSTRUMENT_PACK_RECOVERY_BINDING_CHANGED",
-          `The verified binding for instrument pack ${previousPack.pack.id} changed; reopen the model explicitly after reinstalling the pack if needed`,
-          true,
-          409,
-        );
-      }
+    for (const { pack } of previous.optionalPacks) {
       const install = installs.find((candidate) =>
         candidate.kind === "pack" && candidate.id === pack.id
       );
@@ -2220,7 +2073,7 @@ export class HostedRuntimeWorker {
       if (!packInstallCovers(pack, current.variant, install.objectHashes)) {
         throw runtimeFailure(
           "INSTRUMENT_PACK_BINDING_MISMATCH",
-          `Reinstall ${pack.displayName} from the current verified catalog before recovering it`,
+          `Reinstall ${pack.displayName} from the current catalog before recovering it`,
           true,
           409,
         );
@@ -2245,16 +2098,8 @@ export class HostedRuntimeWorker {
       });
       selectedPackManifests.push(pack);
     }
-    if (!sameVerifiedCatalogSnapshot(this.acceptedCatalog, catalog)) {
-      throw runtimeFailure(
-        "CATALOG_CHANGED_DURING_RECOVERY",
-        "The verified catalog changed while the model artifacts were being reopened; try again",
-        true,
-        409,
-      );
-    }
     return {
-      model,
+      model: previous.model,
       variant: current.variant,
       requiredCorePack: current.requiredCorePack,
       contextTokens: previous.contextTokens,
@@ -2307,25 +2152,22 @@ export class HostedRuntimeWorker {
     if (stored && stored.size === manifest.bytes && install.objectHashes.includes(manifest.sha256)) {
       return stored;
     }
-    const catalog = this.acceptedCatalog;
-    if (catalog === null || this.downloader.downloadPackFile === undefined) {
+    if (this.downloader.downloadPackFile === undefined) {
       throw runtimeFailure(
-        "CATALOG_UNAVAILABLE",
-        `Reconnect to fetch ${manifest.path} of ${pack.displayName}`,
+        "PACK_FILE_DOWNLOAD_UNAVAILABLE",
+        `${manifest.path} of ${pack.displayName} is not stored and cannot be fetched here`,
         true,
         503,
       );
     }
     await this.downloader.downloadPackFile(
-      catalog,
+      this.catalog,
       modelVariantId,
       pack.id,
       manifest.path,
       install.objectHashes,
       {
         signal,
-        withCatalogAuthorization: (operation, authorizationSignal) =>
-          this.catalogRepository.withDownloadAuthorization(catalog, operation, authorizationSignal),
         checkQuota: async ({ remainingManifestBytes }) => {
           if (remainingManifestBytes === 0) return true;
           const estimate = await this.storageEstimator();
@@ -2418,28 +2260,27 @@ export class HostedRuntimeWorker {
     }
   }
 
-  /** Keeps the content store to what the accepted catalog lists (contentReclamation.ts), before
-   *  the shell reads the installs. It waits for nothing: with a model loaded or loading here or in
-   *  another tab, or a download, deletion or clear under way anywhere, it is skipped, and the next
-   *  catalog acceptance (the next page load) tries again; a failure is logged and leaves the
-   *  catalog accepted. */
-  private async reclaimContentOutsideCatalog(catalog: VerifiedCatalog): Promise<void> {
+  /** Keeps the content store to what the catalog lists (contentReclamation.ts), before the shell
+   *  reads the installs. It waits for nothing: with a model loaded or loading here or in another
+   *  tab, or a download, deletion or clear under way anywhere, it is skipped, and the next catalog
+   *  request (the next page load) tries again; a failure is logged and changes nothing else. */
+  private async reclaimContentOutsideCatalog(): Promise<void> {
     if (
       this.backendLoaded || this.activeBackendLoadController !== null ||
       this.admittedDownloadRequestId !== null || this.activeDownloadSettled !== null
     ) return;
     try {
-      await this.runWhenContentIdle(() => reclaimRetiredContent(this.contentStore, catalog));
+      await this.runWhenContentIdle(() => reclaimRetiredContent(this.contentStore, this.catalog));
     } catch (error) {
       console.warn(
-        "Drowse could not reclaim storage the current catalog no longer lists; it will try again when the catalog is next accepted.",
+        "Drowse could not reclaim storage the catalog no longer lists; it will try again on the next page load.",
         error,
       );
     }
   }
 
   private async loadModelBackend(
-    request: Omit<BrowserModelLoadRequest, "signal" | "prefillChunkSize" | "legacyRuntimeIdentitySha256">,
+    request: Omit<BrowserModelLoadRequest, "signal" | "prefillChunkSize">,
   ): Promise<BrowserModelLoadResult> {
     if (this.activeBackendLoadController !== null) {
       throw runtimeFailure(
@@ -2454,11 +2295,9 @@ export class HostedRuntimeWorker {
     this.activeBackendLoadController = controller;
     this.activeBackendLoadSettled = settled.promise;
     try {
-      // The lock's prefill chunk, and the pre-melatonin identity the model's published packs are
-      // bound to (accepted as this model's by the pack loaders).
       return await this.modelBackend.load({
         ...request,
-        ...lockedModelContract(this.runtimeLockModels, request.variant),
+        prefillChunkSize: lockedPrefillChunkSize(this.runtimeLock, request.variant),
         signal: controller.signal,
       });
     } finally {
@@ -2805,6 +2644,24 @@ export class HostedRuntimeWorker {
     this.success(requestId, undefined);
   }
 
+  /** A variant the catalog lists, with its model and its download manifest. */
+  private catalogSelection(modelVariantId: string): {
+    model: CatalogModel;
+    selection: DownloadManifestSelection;
+  } {
+    const selection = selectDownloadManifest(this.catalog, modelVariantId);
+    const model = this.catalog.models.find((candidate) => candidate.variants.includes(selection.variant));
+    if (!model) {
+      throw runtimeFailure(
+        "MODEL_VARIANT_NOT_FOUND",
+        `Model variant ${modelVariantId} is not in the catalog`,
+        false,
+        404,
+      );
+    }
+    return { model, selection };
+  }
+
   private async ensureContentStore(): Promise<void> {
     await this.contentStore.initialize();
   }
@@ -2815,7 +2672,7 @@ export class HostedRuntimeWorker {
       this.contentStore.listLoadRecords(),
       this.contentStore.selectedModelVariantId(),
     ]);
-    const installedModelVariantIds = modelInstallIds(installs, this.acceptedCatalog);
+    const installedModelVariantIds = modelInstallIds(installs, this.catalog);
     const selectedModelVariantId =
       storedSelection !== null && installedModelVariantIds.includes(storedSelection)
         ? storedSelection
@@ -2823,7 +2680,7 @@ export class HostedRuntimeWorker {
     this.patchSnapshot({
       selectedModelVariantId,
       installedModelVariantIds,
-      installedPackIds: packInstallIds(installs, this.acceptedCatalog),
+      installedPackIds: packInstallIds(installs, this.catalog),
       loadRecords,
     }, requestId);
   }
@@ -3011,13 +2868,7 @@ function validRequest(value: unknown): value is WorkerRequest {
         Object.keys(payload).every((key) => key === "requestId") &&
         typeof payload.requestId === "string" && payload.requestId.length > 0 && payload.requestId.length <= 128);
     case "catalog":
-      return isRecord(payload) &&
-        Object.keys(payload).every((key) =>
-          key === "refresh" || key === "offline" || key === "preferCached"
-        ) &&
-        (payload.refresh === undefined || typeof payload.refresh === "boolean") &&
-        (payload.offline === undefined || typeof payload.offline === "boolean") &&
-        (payload.preferCached === undefined || typeof payload.preferCached === "boolean");
+      return payload === undefined;
     case "download":
       return isRecord(payload) &&
         Object.keys(payload).every((key) =>
@@ -3189,29 +3040,9 @@ function isFittingCancellation(error: unknown): boolean {
   return isRecord(error) && error.code === "FITTING_CANCELLED";
 }
 
-function unavailable(code: string, message: string): RuntimeFailure {
-  return runtimeFailure(code, message, false, 503);
-}
-
 function asFailure(error: unknown): RuntimeFailure {
-  if (error instanceof CatalogFetchError) {
-    return runtimeFailure(error.code, error.message, true, 503);
-  }
   if (error instanceof CatalogValidationError) {
-    const unavailable = new Set([
-      "SIGNED_CATALOG_KEYS_UNCONFIGURED",
-      "HOSTED_DISTRIBUTION_NOT_VERIFIED",
-      "CATALOG_OFFLINE_UNAVAILABLE",
-      "ED25519_UNAVAILABLE",
-    ]).has(error.code);
-    const conflict = error.code === "CATALOG_SUPERSEDED" ||
-      error.code === "CATALOG_EXPIRED";
-    return runtimeFailure(
-      error.code,
-      error.message,
-      error.code === "CATALOG_OFFLINE_UNAVAILABLE" || conflict,
-      unavailable ? 503 : conflict ? 409 : 400,
-    );
+    return runtimeFailure(error.code, error.message, false, 400);
   }
   if (
     error &&
@@ -3368,16 +3199,15 @@ function operationState(
   };
 }
 
-/** The model installs the accepted catalog still describes. A later catalog that rebuilds a
+/** The model installs the catalog still describes. A later deploy whose catalog rebuilds a
  *  variant's core or weights leaves the old install stale: it is not listed, so the shell
  *  downloads the variant again (stored objects are reused) rather than adding packs bound to the
- *  new model onto it. Catalog acceptance narrows an install holding more than the catalog lists
+ *  new model onto it. The catalog request narrows an install holding more than the catalog lists
  *  to the catalog's closure and removes retired q0f32 installs (reclaimContentOutsideCatalog);
- *  without a catalog, or for any other variant the catalog no longer lists, the install stands,
- *  as a pack's does. */
+ *  for any other variant the catalog no longer lists, the install stands, as a pack's does. */
 function modelInstallIds(
   installs: import("./contentStore").InstalledContentRecord[],
-  catalog: VerifiedCatalog | null,
+  catalog: CatalogDocument,
 ): string[] {
   return installs
     .filter((install) => install.kind === "model" && modelInstallCurrent(install, catalog))
@@ -3387,16 +3217,15 @@ function modelInstallIds(
 
 function modelInstallCurrent(
   install: import("./contentStore").InstalledContentRecord,
-  catalog: VerifiedCatalog | null,
+  catalog: CatalogDocument,
 ): boolean {
-  if (catalog === null) return true;
-  const listed = catalog.document.models.some((model) =>
+  const listed = catalog.models.some((model) =>
     model.variants.some((variant) => variant.id === install.id)
   );
   if (!listed) return true;
   let files: readonly { sha256: string }[];
   try {
-    files = selectDownloadManifest(catalog, install.id, { requireDownloadAuthorization: false }).files;
+    files = selectDownloadManifest(catalog, install.id).files;
   } catch {
     return true; // a malformed variant refuses its download with its own error
   }
@@ -3405,15 +3234,15 @@ function modelInstallCurrent(
 
 function packInstallIds(
   installs: import("./contentStore").InstalledContentRecord[],
-  catalog: VerifiedCatalog | null,
+  catalog: CatalogDocument,
 ): string[] {
-  const packs = catalog?.document.models.flatMap((model) =>
+  const packs = catalog.models.flatMap((model) =>
     model.variants.flatMap((variant) => variant.packs.map((pack) => ({ pack, variant })))
   );
   return installs
     .filter((install) => {
       if (install.kind !== "pack") return false;
-      const entry = packs?.find((candidate) => candidate.pack.id === install.id);
+      const entry = packs.find((candidate) => candidate.pack.id === install.id);
       return !entry || packInstallCovers(entry.pack, entry.variant, install.objectHashes);
     })
     .map((install) => install.id)
@@ -3425,20 +3254,6 @@ function sameObjectHashes(left: readonly string[], right: readonly string[]): bo
   const rightSet = new Set(right);
   return leftSet.size === rightSet.size &&
     [...leftSet].every((hash) => rightSet.has(hash));
-}
-
-function sameVerifiedCatalogSnapshot(
-  left: VerifiedCatalog | null,
-  right: VerifiedCatalog,
-): boolean {
-  if (
-    left === null || left.signature.schemaVersion !== right.signature.schemaVersion ||
-    left.signature.algorithm !== right.signature.algorithm ||
-    left.signature.keyId !== right.signature.keyId ||
-    left.signature.signature !== right.signature.signature ||
-    left.exactBytes.byteLength !== right.exactBytes.byteLength
-  ) return false;
-  return left.exactBytes.every((byte, index) => byte === right.exactBytes[index]);
 }
 
 function capabilitiesWithoutStorageAdmission(

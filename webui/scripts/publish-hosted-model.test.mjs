@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   PUBLISH_SIDECARS,
   parseArguments,
+  recordPublishedModel,
   validatePublishDirectory,
 } from "./publish-hosted-model.mjs";
+import { FIXTURE_ENGINE } from "./catalog-fixture.mjs";
+import { formatRuntimeLock } from "./runtime-lock-document.mjs";
 import { loadModelFileLayout, readModelDirectory } from "./hosted-model-directory.mjs";
 import { thinkingProfile } from "./hosted-model-profiles.mjs";
 import {
@@ -52,9 +55,16 @@ await check("argument parsing", () => {
     modelId: "gpt2-base",
     directory: join(process.cwd(), "candidate"),
     upload: false,
+    record: null,
     runtimeLock: null,
   });
   assert.equal(parseArguments(["gpt2-base", "./candidate", "--upload"]).upload, true);
+  assert.equal(parseArguments(["gpt2-base", "./snapshot", "--record", "e".repeat(40)]).record, "e".repeat(40));
+  for (const revision of ["main", "E".repeat(40), "e".repeat(39)]) {
+    assert.throws(() => parseArguments(["gpt2-base", "./snapshot", "--record", revision]), /usage/);
+  }
+  assert.throws(() => parseArguments(["gpt2-base", "./snapshot", "--record"]), /usage/);
+  assert.throws(() => parseArguments(["gpt2-base", "./snapshot", "--upload", "--record", "e".repeat(40)]), /usage/);
   assert.throws(() => parseArguments(["gpt2-base"]), /usage/);
   assert.throws(() => parseArguments(["gpt2-base", "./candidate", "--force"]), /usage/);
   assert.throws(() => parseArguments(["gpt2-base", "./candidate", "--runtime-lock"]), /usage/);
@@ -261,6 +271,51 @@ try {
     const gemmaEntry = { ...pending, id: "gemma-fixture", architecture: "gemma3_text", modelType: undefined };
     delete gemmaEntry.modelType;
     assert.equal((await validatePublishDirectory(directory, gemmaEntry, layout)).weightsSha256, expectedWeightsSha256(gemma));
+  });
+
+  await check("a model published elsewhere is recorded in the lock from its snapshot", async () => {
+    // The snapshot of the repository at the new revision: new weights, and a license beside them.
+    const retrained = f16ModelFiles({ seed: 2 });
+    await reset(retrained);
+    await writeFile(join(directory, "LICENSE.model"), "MIT License\n");
+    const lockPath = join(root, "runtime-lock.json");
+    const lock = {
+      $schema: "./runtime-lock.schema.json",
+      schemaVersion: 3,
+      status: "verified",
+      engine: { ...FIXTURE_ENGINE },
+      wireFormat: "melatonin-hook-program-v1",
+      models: [published],
+    };
+    await writeFile(lockPath, formatRuntimeLock(lock));
+    const revision = "e".repeat(40);
+    // A repository that does not serve a model file at that commit records nothing.
+    await assert.rejects(
+      () => recordPublishedModel(lockPath, "gpt2-base", directory, revision, {
+        servedPaths: new Set(["config.json", "model.safetensors", "tokenizer.json"]),
+        layout,
+      }),
+      /stdlogits\/drowse-web-gpt2-base at e{40} does not serve tokenizer_config\.json/,
+    );
+    await assert.rejects(() => recordPublishedModel(lockPath, "gpt2-base", directory, "main", { layout }), /is not a commit/);
+    assert.equal(await readFile(lockPath, "utf8"), formatRuntimeLock(lock));
+    const recorded = await recordPublishedModel(lockPath, "gpt2-base", directory, revision, {
+      servedPaths: new Set([...Object.keys(retrained), "LICENSE.model"]),
+      layout,
+    });
+    assert.equal(recorded.weightsSha256, expectedWeightsSha256(retrained));
+    const written = await readFile(lockPath, "utf8");
+    assert.equal(written, formatRuntimeLock({
+      ...lock,
+      models: [{ ...published, convertedRevision: revision, weightsSha256: expectedWeightsSha256(retrained) }],
+    }));
+    // The tokenizer side and shape stay the lock's.
+    await reset({ ...retrained, "tokenizer.json": Buffer.from("{\"changed\":true}") });
+    await assert.rejects(
+      () => recordPublishedModel(lockPath, "gpt2-base", directory, revision, { layout }),
+      /tokenizer digest [0-9a-f]{64} differs from the lock's tokenizerSha256/,
+    );
+    assert.equal(await readFile(lockPath, "utf8"), written);
   });
 
   const q4Directory = join(root, "qwen3-q4");

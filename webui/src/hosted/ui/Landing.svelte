@@ -105,10 +105,10 @@
     },
   ];
 
-  // Mirrors the verified runtime lock and the display names in the signed catalog.
+  // Mirrors the verified runtime lock and the display names in browser-runtime/catalog.json.
   // `id` is the catalog variant the app's `?model=` parameter selects;
   // scripts/landing-models.test.mjs checks this list against browser-runtime/runtime-lock.json.
-  // Download range (model plus required core pack) from signed catalog sequence 9.
+  // Download range (model plus required core pack) across browser-runtime/catalog.json's models.
   const storageRange = "0.3 to 2.6 GB";
   const modelGroups = [
     {

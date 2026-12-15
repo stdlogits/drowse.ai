@@ -61,7 +61,7 @@ export function validateRangeResponse(facts: RangeResponseFacts): RangeValidatio
       return {
         action: "reject",
         resumable: false,
-        reason: "The full response length does not match the signed catalog",
+        reason: "The full response length does not match the catalog",
       };
     }
     return { action: "append", resumable: false, reason: null };

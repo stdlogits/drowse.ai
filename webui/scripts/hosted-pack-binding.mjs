@@ -1,12 +1,10 @@
-// What a lock model's packs may bind, for the pack validators: the model identity
-// (`modelIdentitySha256`, and its context bindings), or, for a pack published before melatonin,
-// the lock's `legacyRuntimeIdentitySha256` and its legacy context bindings. The app accepts the
-// same two (browserInstrumentPacks.ts `boundToModel`, browserCorePack.ts).
+// What a lock model's packs bind, for the pack validators: the model identity
+// (`modelIdentitySha256`) and its context bindings, as the app checks them
+// (browserInstrumentPacks.ts `boundToModel`, browserCorePack.ts via packBindings.ts).
 
 import {
   contextBindingSha256,
   digestCanonical,
-  legacyContextBindingSha256,
   lockedModelIdentity,
 } from "./hosted-runtime-identity.mjs";
 import { pendingRuntimeModel } from "./runtime-lock-document.mjs";
@@ -35,25 +33,15 @@ export function lockPackBinding(runtimeLock, modelId, { weightsSha256 = null } =
     ? { ...runtimeLock, models: [{ ...lock, convertedRevision: "0".repeat(40), weightsSha256 }] }
     : runtimeLock, modelId);
   const modelIdentitySha256 = digestCanonical(modelIdentity);
-  const legacyRuntimeIdentitySha256 = lock.legacyRuntimeIdentitySha256 ?? null;
   return {
     lock,
     pending,
     modelIdentity,
     runtimeIdentity: { model: modelIdentity, engine: { ...runtimeLock.engine } },
     modelIdentitySha256,
-    legacyRuntimeIdentitySha256,
-    /** "model" or "legacy" for an identity a pack may name, else null. */
-    boundAs(identitySha256) {
-      if (identitySha256 === modelIdentitySha256) return "model";
-      if (legacyRuntimeIdentitySha256 !== null && identitySha256 === legacyRuntimeIdentitySha256) return "legacy";
-      return null;
-    },
-    /** The context binding a pack bound `as` its model or legacy identity carries. */
-    contextBinding(as, contextTokens) {
-      return as === "legacy"
-        ? legacyContextBindingSha256(legacyRuntimeIdentitySha256, contextTokens)
-        : contextBindingSha256(modelIdentitySha256, contextTokens);
+    /** The context binding a pack carries at `contextTokens`. */
+    contextBinding(contextTokens) {
+      return contextBindingSha256(modelIdentitySha256, contextTokens);
     },
     /** The variant the browser loaders take (`ModelVariant`), bound to the model identity. */
     variant() {

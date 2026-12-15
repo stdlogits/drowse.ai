@@ -29,10 +29,11 @@ replays and position-targeted steering are not served on the melatonin engine
 yet and refuse in their own words (`browser-runtime/README.md`, "melatonin
 backend contract").
 
-The runtime and distribution locks are `verified`, with pinned runtime artifacts
-and provisioned catalog signing keys. The deterministic fixture backend remains
-limited to tests and local UI development. Release checks reject unverified locks,
-missing trust roots, and incompatible artifact closures. These release checks do
+The runtime lock is `verified`, with pinned runtime artifacts. The model catalog
+ships inside the app (`browser-runtime/catalog.json`, imported at build time), so
+the deploy is its trust root. The deterministic fixture backend remains limited to
+tests and local UI development. Release checks reject an unverified lock, an empty
+catalog or one the lock does not describe, and incompatible artifact closures. These release checks do
 not certify numerical accuracy across every model, device, or prompt; model-specific
 validation evidence remains separate. No hosted path may substitute cloud inference
 or CPU-only inference when
@@ -41,9 +42,9 @@ is unavailable.
 
 The model runs on melatonin, Standard Logits' WebGPU engine, which the worker
 imports lazily with the first model load. Drowse validates each model's files
-against the signed catalog and the runtime lock (the file layout drowse's
+against the bundled catalog and the runtime lock (the file layout drowse's
 `modelFiles.ts` names: an f16 safetensors checkpoint or a q4f32_1 MLC-format
-repository, its tokenizer and configuration, their digests and signed sizes)
+repository, its tokenizer and configuration, their digests and sizes)
 before melatonin reads those verified OPFS `File` objects directly; it cannot
 populate a second persistent cache or request an unknown URL. A lost device or
 an uncaptured out-of-memory error reaches the worker through melatonin's
@@ -62,6 +63,6 @@ composes them (native `SteeringComposer.compose`) into a melatonin hook program
 and unit gates, ablations and phase windows. The worker validates the model
 identity, context binding and required instrument packs before a program is
 installed; unsupported or incompatible combinations fail before generation. Production downloads require
-the verified runtime lock, immutable model closure, signed catalog, and allowed
-distribution origins; the checked-in distribution lock provisions these origins
-and trust keys.
+the verified runtime lock and the catalog's immutable model closure: files come
+only from Hugging Face (and the CDN it redirects to) at the catalog's revisions,
+and each is checked against its catalog digest.

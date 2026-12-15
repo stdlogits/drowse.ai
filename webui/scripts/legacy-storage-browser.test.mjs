@@ -102,11 +102,12 @@ try {
   assert.deepEqual(final.files.saklas, []);
   assert.deepEqual(final.files.unrelated, ["private.txt"]);
 
-  // The one-time cleanup in a fresh profile that holds the retired engine's storage beside the app's.
+  // The one-time cleanup in a fresh profile that holds the retired engine's storage and the signed
+  // catalog's database beside the app's.
   const retirement = await (await browser.newContext()).newPage();
   await retirement.goto(server.resolvedUrls.local[0]);
   const retired = await retirement.evaluate(async () => {
-    const { retireWebLlmStorageOnce, WEBLLM_STORAGE_RETIRED_KEY, LEGACY_WEBLLM_OPFS_DIRECTORY } =
+    const { retireOldRuntimeStorageOnce, RETIRED_RUNTIME_STORAGE_KEY, LEGACY_WEBLLM_OPFS_DIRECTORY } =
       await import("/src/hosted/runtime/legacyRuntimeStorage.ts");
     async function seedDatabase(name) {
       const database = await new Promise((resolve, reject) => {
@@ -125,7 +126,7 @@ try {
     for (const name of ["webllm/model", "webllm/wasm", "tvmjs", "drowse-hosted-on-demand-wasm-v1", "unrelated-cache"]) {
       await (await caches.open(name)).put(`/${encodeURIComponent(name)}`, new Response(name));
     }
-    for (const name of ["webllm/model", "tvmjs", "drowse-hosted-runtime", "drowse-hosted-sessions", "unrelated-app"]) {
+    for (const name of ["webllm/model", "tvmjs", "drowse-hosted-catalog", "drowse-hosted-runtime", "drowse-hosted-sessions", "unrelated-app"]) {
       await seedDatabase(name);
     }
     const root = await navigator.storage.getDirectory();
@@ -143,16 +144,16 @@ try {
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
-    const blocked = await retireWebLlmStorageOnce().then(() => "resolved", (error) => error.message);
-    const markerAfterBlock = localStorage.getItem(WEBLLM_STORAGE_RETIRED_KEY);
+    const blocked = await retireOldRuntimeStorageOnce().then(() => "resolved", (error) => error.message);
+    const markerAfterBlock = localStorage.getItem(RETIRED_RUNTIME_STORAGE_KEY);
     holder.close();
-    const first = await retireWebLlmStorageOnce();
-    const second = await retireWebLlmStorageOnce();
+    const first = await retireOldRuntimeStorageOnce();
+    const second = await retireOldRuntimeStorageOnce();
     const rootNames = [];
     for await (const name of root.keys()) rootNames.push(name);
     return {
       blocked, markerAfterBlock, first, second,
-      marker: localStorage.getItem(WEBLLM_STORAGE_RETIRED_KEY),
+      marker: localStorage.getItem(RETIRED_RUNTIME_STORAGE_KEY),
       saved: localStorage.getItem("drowse.saved-data-test"),
       caches: (await caches.keys()).sort(),
       databases: (await indexedDB.databases()).map((row) => row.name).sort(),
@@ -170,7 +171,7 @@ try {
   assert.deepEqual(retired.databases, ["drowse-hosted-runtime", "drowse-hosted-sessions", "unrelated-app"]);
   assert.deepEqual(retired.rootNames, ["drowse"]);
   assert.equal(retired.verified, "verified shard");
-  console.log("legacy conversation clear/reload, OPFS reuse and the one-time WebLLM cleanup passed in Chromium");
+  console.log("legacy conversation clear/reload, OPFS reuse and the one-time retired-runtime cleanup passed in Chromium");
 } finally {
   await browser?.close();
   await server.close();

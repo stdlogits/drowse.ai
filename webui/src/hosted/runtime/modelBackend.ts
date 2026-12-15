@@ -39,11 +39,6 @@ export interface BrowserModelLoadRequest {
   /** The runtime lock's `prefillChunkSize`: the positions one prefill forward feeds. Absent
    *  or null: the engine's default chunk. */
   prefillChunkSize?: number | null;
-  /** The runtime lock's `legacyRuntimeIdentitySha256`: the drowse-web-runtime-v3 identity the
-   *  variant's published core and instrument packs were bound to before the melatonin engine.
-   *  A pack whose sidecars name it (and its context binding) is accepted as bound to this
-   *  model; null for a model whose packs bind `modelIdentitySha256` only. */
-  legacyRuntimeIdentitySha256: string | null;
   requiredCorePack: CatalogInstrumentPack;
   contextTokens: number;
   runtimeClass?: BrowserRuntimeClass;

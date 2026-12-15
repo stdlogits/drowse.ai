@@ -2,11 +2,9 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { catalogLocation } from "./hosted-catalog-location.mjs";
 
 const exec = promisify(execFile);
 const runtimeLockUrl = new URL("../../browser-runtime/runtime-lock.json", import.meta.url);
-const distributionLockUrl = new URL("../../browser-runtime/distribution-lock.json", import.meta.url);
 const REPOSITORY = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
 export function parseArguments(args) {
@@ -16,17 +14,17 @@ export function parseArguments(args) {
   return { create: args[0] === "--create" };
 }
 
-export function repositoryPlan(runtimeLock, distributionLock) {
-  const catalog = catalogLocation(distributionLock).repository;
+/** Each lock model's converted repository and its instruments repository, all under one owner. */
+export function repositoryPlan(runtimeLock) {
   const models = runtimeLock.models?.map((model) => model.convertedRepository) ?? [];
   const instruments = models.map((repository) => `${repository}-instruments`);
-  const repositories = [...new Set([catalog, ...models, ...instruments])];
+  const repositories = [...new Set([...models, ...instruments])];
   if (repositories.some((repository) => !REPOSITORY.test(repository))) {
-    throw new Error("runtime locks contain an invalid Hugging Face repository ID");
+    throw new Error("the runtime lock contains an invalid Hugging Face repository ID");
   }
   const owners = new Set(repositories.map((repository) => repository.split("/", 1)[0]));
   if (owners.size !== 1) {
-    throw new Error("catalog and model repositories must share one Hugging Face owner");
+    throw new Error("model repositories must share one Hugging Face owner");
   }
   return { owner: [...owners][0], repositories };
 }
@@ -34,10 +32,9 @@ export function repositoryPlan(runtimeLock, distributionLock) {
 export async function provisionRepositories({
   create = false,
   runtimeLock,
-  distributionLock,
   run = runCommand,
 }) {
-  const plan = repositoryPlan(runtimeLock, distributionLock);
+  const plan = repositoryPlan(runtimeLock);
   if (create) await assertOwnerAccess(plan.owner, run);
   const results = [];
   for (const repository of plan.repositories) {
@@ -104,11 +101,8 @@ async function runCommand(command, args) {
 
 async function main() {
   const options = parseArguments(process.argv.slice(2));
-  const [runtimeLock, distributionLock] = await Promise.all([
-    readFile(runtimeLockUrl, "utf8").then(JSON.parse),
-    readFile(distributionLockUrl, "utf8").then(JSON.parse),
-  ]);
-  const results = await provisionRepositories({ ...options, runtimeLock, distributionLock });
+  const runtimeLock = JSON.parse(await readFile(runtimeLockUrl, "utf8"));
+  const results = await provisionRepositories({ ...options, runtimeLock });
   for (const result of results) console.log(`verified ${result.repository}`);
 }
 

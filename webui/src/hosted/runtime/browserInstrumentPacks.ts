@@ -324,7 +324,7 @@ class PackFiles {
     return this.entry.pack.displayName;
   }
 
-  /** The closure's digest for `path` (the signed catalog's). */
+  /** The closure's digest for `path` (the catalog's). */
   sha256(path: string): string {
     const file = this.closure.get(path);
     if (file === undefined) {
@@ -2055,7 +2055,7 @@ interface CoreNeutralBinding {
 
 async function readCoreNeutralBinding(
   artifacts: readonly BrowserModelArtifact[],
-  request: Pick<BrowserModelLoadRequest, "variant" | "signal" | "legacyRuntimeIdentitySha256">,
+  request: Pick<BrowserModelLoadRequest, "variant" | "signal">,
 ): Promise<CoreNeutralBinding | null> {
   const records = artifacts.filter((artifact) => artifact.manifest.path.split("/").at(-1) === NEUTRAL_STATISTICS_RECORD);
   if (records.length === 0) return null;
@@ -2097,7 +2097,7 @@ async function readCoreNeutralBinding(
  *  units do not cover). */
 export async function readNeutralStatistics(
   artifacts: readonly BrowserModelArtifact[],
-  request: Pick<BrowserModelLoadRequest, "variant" | "signal" | "legacyRuntimeIdentitySha256">,
+  request: Pick<BrowserModelLoadRequest, "variant" | "signal">,
 ): Promise<BrowserNeutralStatistics | null> {
   const binding = await readCoreNeutralBinding(artifacts, request);
   if (binding === null) return null;
@@ -2239,14 +2239,10 @@ function instrumentError(code: string, message: string): Error & {
   return Object.assign(new Error(message), { code, status: 409, recoverable: true });
 }
 
-/** Whether a pack's recorded model binding is this variant's: its `modelIdentitySha256`, or the
- *  MLC runtime identity the lock names as its legacy alias (packs published before melatonin). */
+/** Whether a pack's recorded model binding is this variant's `modelIdentitySha256`. */
 function boundToModel(
   value: unknown,
-  request: Pick<BrowserModelLoadRequest, "variant" | "legacyRuntimeIdentitySha256">,
+  request: Pick<BrowserModelLoadRequest, "variant">,
 ): boolean {
-  return typeof value === "string" && (
-    value === request.variant.modelIdentitySha256 ||
-    (request.legacyRuntimeIdentitySha256 != null && value === request.legacyRuntimeIdentitySha256)
-  );
+  return value === request.variant.modelIdentitySha256;
 }

@@ -74,7 +74,6 @@ def tiny_lock(tokenizer: Path, **overrides: object) -> dict:
         "layerMap": [0, 1],
         "contextProfiles": [1024],
         "prefillChunkSize": 1024,
-        "legacyRuntimeIdentitySha256": None,
     }
     model.update(overrides)
     return {"schemaVersion": 3, "status": "verified", "wireFormat": "melatonin-hook-program-v1", "models": [model]}

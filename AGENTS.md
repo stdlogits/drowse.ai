@@ -46,8 +46,8 @@ crosses the runtime seam.
   - `scripts/` — unit tests, release and catalog tooling.
   - `e2e/` — Playwright specs against the hosted dev and preview servers.
   - `contact-worker/` — separate Cloudflare Worker with its own package.
-- `browser-runtime/` — runtime and distribution locks, the f16 artifact
-  converter, the q4 oracle (`mlc_q4_torch.py`), parity references, release
+- `browser-runtime/` — the runtime lock and the catalog the app ships, the f16
+  artifact converter, the q4 oracle (`mlc_q4_torch.py`), parity references, release
   inputs.
   `browser-runtime/README.md` is the reference for artifacts and release.
 - `tests/` — Python tests for the browser-runtime tools (`pytest`, with
@@ -144,7 +144,7 @@ Release builds record this repository's exact HEAD as the source revision
 `@stdlogits/drowse` pin at that commit (its URL in `webui/package.json`, its
 integrity in `package-lock.json`) pins the drowse source. `./deploy.sh` checks for a clean HEAD pushed to `main`,
 reinstalls exactly the pinned packages with `npm ci` (its clean-tree check cannot see
-`node_modules`), and builds the release (`build:hosted:release`: the lock check, the signed catalog at the distribution lock's URL,
+`node_modules`), and builds the release (`build:hosted:release`: the lock and catalog check,
 the build and its output checks), uploads `webui/dist-hosted` to the `drowse-web` Pages project
 with Wrangler and verifies the live site; `--dry-run` stops before the upload. The Cloudflare
 account is not a9's: deploying needs access granted by its owner. Publishing models, packs and a

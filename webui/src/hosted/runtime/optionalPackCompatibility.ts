@@ -18,7 +18,7 @@ export const OPTIONAL_PACK_RESIDENT_BUDGET_BYTES = 1024 * MEBIBYTE;
 // units reads and contrast statistics per layer, each layer its own file. Installing a pack
 // downloads its manifests and model-wide statistics plus the live readout's R:out layers, so the
 // readout runs offline after an install as it always has; every other layer file is fetched,
-// verified against the signed catalog closure, and kept the first time a read needs it.
+// verified against the catalog closure, and kept the first time a read needs it.
 
 /** The live readout's R:out layers: at most eight, evenly spaced over the blocks before the
  *  last, within a 448 MiB fp32 budget (the hosted readout's rule since the first J-lens packs). */

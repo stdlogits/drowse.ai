@@ -19,7 +19,7 @@ if (!options) {
     "       [--weights-sha256 HEX]\n" +
     "  --neutral-rows    build_hosted_packs.py's core/neutral-rows.safetensors: refit the whitener from it\n" +
     "  --weights-sha256  a pending lock model's converted files' digest (convert_f16_artifacts.py lock-entry.json)\n" +
-    "A pack binds the model identity, or (published before melatonin) the lock's legacy runtime identity.",
+    "Every sidecar and archive in the pack binds the model identity (modelIdentitySha256).",
   );
 }
 const { modelId, input } = options;
@@ -34,15 +34,11 @@ const { value: runtimeLock } = await readRuntimeLock(runtimeLockPath);
 const runtimeLockSource = options.runtimeLock ? "override" : "repository";
 const binding = lockPackBinding(runtimeLock, modelId, { weightsSha256: options.weightsSha256 });
 const { lock } = binding;
-// Every sidecar and archive of one pack names the same identity: the model's or the legacy one.
-let boundAs = null;
+// Every sidecar and archive of the pack names the model identity.
 function requireBinding(identitySha256, contextBindingSha256OrNull, contextTokens, label) {
-  const as = binding.boundAs(identitySha256);
-  assert.ok(as !== null, `${label} binds ${identitySha256}, neither the model identity nor the lock's legacy identity`);
-  assert.ok(boundAs === null || boundAs === as, `${label} binds the ${as} identity, the rest of the pack the ${boundAs}`);
-  boundAs = as;
+  assert.equal(identitySha256, binding.modelIdentitySha256, `${label} binds ${identitySha256}, not the model identity`);
   if (contextBindingSha256OrNull !== null) {
-    assert.equal(contextBindingSha256OrNull, binding.contextBinding(as, contextTokens), `${label}'s context binding`);
+    assert.equal(contextBindingSha256OrNull, binding.contextBinding(contextTokens), `${label}'s context binding`);
   }
 }
 
@@ -228,12 +224,10 @@ try {
     files: coreArtifacts.map((entry) => entry.manifest),
   };
   for (const contextTokens of lock.contextProfiles) {
-    // The app's loader, as a load of this model reads the pack (it accepts the same two
-    // identities: the variant's and the load request's legacy one).
+    // The app's loader, as a load of this model reads the pack.
     const compiler = await BrowserFeasibilityCorePackCompiler.load({
       model: { id: modelId, modelType: lock.modelType === "base" ? "base" : "chat" },
       variant: binding.variant(),
-      legacyRuntimeIdentitySha256: binding.legacyRuntimeIdentitySha256,
       prefillChunkSize: lock.prefillChunkSize,
       requiredCorePack,
       contextTokens,
@@ -264,8 +258,6 @@ try {
     modelId,
     runtimeLockSource,
     modelIdentitySha256: binding.modelIdentitySha256,
-    boundAs,
-    boundIdentitySha256: boundAs === "legacy" ? binding.legacyRuntimeIdentitySha256 : binding.modelIdentitySha256,
     tensorSha256ByContext,
     manifoldSha256ByPath,
     manifolds: [...manifoldIdentities].sort(),
