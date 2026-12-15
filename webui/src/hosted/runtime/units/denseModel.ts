@@ -1,7 +1,7 @@
 // A dense fp32 transformer of the six eligible architectures (B1 §1.1), plain loops over
 // Float32Arrays: the CPU reference the reference backend runs. Test-only; no GPU path uses it.
-import type { BlockSpec } from "../structuredHookProfile";
-import { isLocalAttentionLayer } from "../structuredHookProfile";
+import type { BlockSpec } from "./blockSpec";
+import { isLocalAttentionLayer } from "./blockSpec";
 
 /** One block's weights, row-major `[out, in]` as HF stores them; norm gains with the offset
  *  folded in (`γ = o + w`). */

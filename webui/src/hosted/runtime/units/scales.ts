@@ -1,6 +1,6 @@
 // Unit statistics and reading scales (native `drowse/units/stats.py`): the neutral
 // statistics B6's core pack carries, and the soft floored scale every unit reading divides by.
-import type { BlockSpec } from "../structuredHookProfile";
+import type { BlockSpec } from "./blockSpec";
 
 /** One model's neutral unit statistics (`UnitStats`, fp32), plus the neutral `out` and `mid`
  *  means (the S centring at each site, `[L, d]`). */

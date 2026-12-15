@@ -3,7 +3,7 @@
 // integer arithmetic, the byte-level tokenizer and the hand-built lenses. Test-only: the CPU
 // reference backend and the fixture runtimes build their weights from the model file's integers;
 // nothing here reaches the GPU.
-import type { BlockSpec } from "../structuredHookProfile";
+import type { BlockSpec } from "./blockSpec";
 import type { DenseBlockWeights, DenseModelWeights } from "./denseModel";
 
 /** The model file's `arches.<arch>` record (`units-tiny-models-v1.json`). */

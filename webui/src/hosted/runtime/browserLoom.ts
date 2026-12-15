@@ -26,10 +26,10 @@ import type {
   WSSubmitRequest,
   WSTreeMutatedEvent,
 } from "@stdlogits/drowse/webui/lib/types";
-import type { StructuredHookProgramBuffers } from "./structuredHookProgram";
 
-/** What the loom reads off a compiled steering program; the rest is the runtime's. MLC's
- *  structured buffers and melatonin's drowse-core program both carry it. */
+/** What the loom reads off a compiled steering program; the rest is the engine's. A node replay
+ *  (the units members) also needs the program to be a `ReplayProgram` (`units/replayProgram.ts`),
+ *  which melatonin's compiled steering is through its drowse-core `Program`. */
 export interface LoomSteeringProgram {
   readonly activeRole?: string | null;
   readonly steeringExpression?: string;
@@ -97,7 +97,7 @@ interface ContinuationContext {
   forcedPrefix: number[];
 }
 
-export interface BrowserGenerationPort<P extends LoomSteeringProgram = StructuredHookProgramBuffers> {
+export interface BrowserGenerationPort<P extends LoomSteeringProgram = LoomSteeringProgram> {
   streamGeneration(
     plan: LoomGenerationPlan<P>,
     onToken: (token: GeneratedToken) => void | Promise<void>,
@@ -113,7 +113,7 @@ export interface BrowserGenerationPort<P extends LoomSteeringProgram = Structure
   ): Promise<number[]>;
 }
 
-export interface BrowserLoomOptions<P extends LoomSteeringProgram = StructuredHookProgramBuffers> {
+export interface BrowserLoomOptions<P extends LoomSteeringProgram = LoomSteeringProgram> {
   session: SessionInfo;
   generation: BrowserGenerationPort<P>;
   initialTree?: LoomTreeJSON;
@@ -135,7 +135,7 @@ export interface BrowserLoomOptions<P extends LoomSteeringProgram = StructuredHo
   maxOutputTokens?: number;
 }
 
-export class BrowserLoomRuntime<P extends LoomSteeringProgram = StructuredHookProgramBuffers> {
+export class BrowserLoomRuntime<P extends LoomSteeringProgram = LoomSteeringProgram> {
   private session: SessionInfo;
   private tree: LoomTreeJSON;
   private readonly generation: BrowserGenerationPort<P>;
@@ -628,7 +628,6 @@ export class BrowserLoomRuntime<P extends LoomSteeringProgram = StructuredHookPr
           steeringExpression: boundSteering(hookProgram, effectiveSteering),
           position_spans: settings.positionSpans,
           hookProgram,
-          liveInstruments: this.instruments?.liveInstruments() ?? null,
           maxOutputTokens: this.maxOutputTokens,
           ...(fork === null ? {} : { measurementStartRawIndex: prefix!.length }),
           ...(fork !== null
@@ -1328,7 +1327,6 @@ export class BrowserLoomRuntime<P extends LoomSteeringProgram = StructuredHookPr
         steeringExpression: boundSteering(hookProgram, settings.steering),
         position_spans: settings.positionSpans,
         hookProgram,
-        liveInstruments: this.instruments?.liveInstruments() ?? null,
         maxOutputTokens: this.maxOutputTokens,
         replay: { forcedPrefixTokenIds: forcedPrefix },
         measurementTargetRawIndex: request.rawIndex,
@@ -1502,7 +1500,6 @@ export class BrowserLoomRuntime<P extends LoomSteeringProgram = StructuredHookPr
       steeringExpression: boundSteering(hookProgram, settings.steering),
       position_spans: settings.positionSpans,
       hookProgram,
-      liveInstruments: this.instruments?.liveInstruments() ?? null,
       maxOutputTokens: this.maxOutputTokens,
       replay: { forcedPrefixTokenIds: forcedPrefix, scoreTokenIds },
       onRawToken: (token) => {

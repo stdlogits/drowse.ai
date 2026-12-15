@@ -4,7 +4,7 @@
 // the neutral corpus comes from the offline artifacts (`population_artifacts`' keys).
 import type { SerializedMahalanobisWhitener } from "../../fitting/workerContracts";
 import { f32Tensor, i32Tensor, UNIT_VOCAB_ROWS, type BlockSitesLensLayer } from "../modelBackend";
-import type { BlockSpec } from "../structuredHookProfile";
+import type { BlockSpec } from "./blockSpec";
 import { UNIT_LETTERS, UNIT_NOUNS, type UnitKind } from "@stdlogits/drowse/webui/lib/unitTerms";
 import { isGrammarError, parseUnitRef, resolveLayerSelector, UNIT_NAMESPACES, type LayerSelector } from "../steeringExpression";
 import { copyScore, solve } from "./linalg";
@@ -96,7 +96,7 @@ export interface UnitsArtifacts {
 }
 
 /** A unit the browser runtime serves: an MLP neuron or an attention head, the kinds its block
- *  sites tap, ablate and push (`StructuredUnitKind`) and its reads read. */
+ *  sites tap, ablate and push (`UnitKind`) and its reads read. */
 export interface UnitRef {
   readonly kind: "neuron" | "head";
   readonly layer: number;
