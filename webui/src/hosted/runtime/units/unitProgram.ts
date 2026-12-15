@@ -11,8 +11,13 @@ import { checkUnit, parseUnit, type UnitRef } from "./unitReader";
  *  and the core pack (B6): the block spec (null with the model's refusal),
  *  the neutral statistics and their reading scales, and the device-resolved directions the
  *  async preparation step filled (a neuron's write, an `slens/` footprint profile). */
+/** The block dimensions unit atoms resolve and read against. */
+export type UnitDims = Pick<BlockSpec, "dFF" | "nHeads" | "headDim">;
+
 export interface BrowserUnitProgramSource {
-  readonly spec: BlockSpec | null;
+  /** The unit dimensions a compile reads (a block-sites backend's full `BlockSpec`, or what an
+   *  engine without unit sites reads off the core pack's neutral statistics). */
+  readonly spec: UnitDims | null;
   readonly refusal: string | null;
   readonly layerCount: number;
   readonly statistics: UnitStatistics | null;

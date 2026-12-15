@@ -43,6 +43,8 @@ import {
 } from "../browserBackendSession";
 import { BlobWeightSource, MelatoninRuntime } from "./melatoninRuntime";
 import { streamMelatoninGeneration, type CompiledMelatoninSteering } from "./melatoninGeneration";
+import { melatoninUnitSource } from "./unitSource";
+import type { ProbeRequest } from "@stdlogits/drowse/webui/lib/types";
 
 /** The slice of a `MelatoninRuntime` the backend drives (a test hands in a scripted one). */
 export type MelatoninBackendRuntime = Pick<
@@ -51,7 +53,7 @@ export type MelatoninBackendRuntime = Pick<
   | "renderPrompt" | "stopStrings" | "decode" | "tokenize" | "resetSession" | "forward" | "prepareSteering"
   | "capabilities" | "thinkingProfile" | "unitGates" | "prepareCaptureRows" | "capturePreparedRow" | "free"
   | "unembeddingRows"
-> & Partial<Pick<MelatoninRuntime, "context">>;
+> & Partial<Pick<MelatoninRuntime, "context" | "model">>;
 
 /** A fitting request's context on melatonin. */
 export type MelatoninAuthoringContext = BrowserManifoldFittingContext<CompiledMelatoninSteering>;
@@ -88,6 +90,7 @@ export class MelatoninBackend implements BrowserModelBackend {
   private loadRequest: BrowserModelLoadRequest | null = null;
   private stopRequested = false;
   private releaseDevice: (() => void) | null = null;
+  private resolver: BrowserJlensRuntimeResolver | null = null;
   private performance: BrowserGenerationPerformance = { prefillTokensPerSecond: null, decodeTokensPerSecond: null };
   private readonly bound = new WeakMap<BrowserMelatoninSteering, Promise<CompiledMelatoninSteering>>();
   private readonly unavailableBlockSites = rejectingBlockSitesBackend(
@@ -110,12 +113,21 @@ export class MelatoninBackend implements BrowserModelBackend {
       throwIfAborted(request.signal);
       reportLoadProgress(request, "core_pack_ready", "Response controls ready");
       const capabilities = runtime.capabilities(runtime.baseModel);
-      const instruments = this.options.instrumentsFor?.(request, compiler, {
+      const resolver: BrowserJlensRuntimeResolver = {
         tokenizeText: async (text) => runtime.tokenize(text),
         vocabularySize: () => runtime.vocabSize,
         decodeTokens: async (tokenIds) => runtime.decode(tokenIds),
         unembeddingRows: (tokenIds) => runtime.unembeddingRows(tokenIds),
-      });
+      };
+      const instruments = this.options.instrumentsFor?.(request, compiler, resolver);
+      // Unit atoms compile from the core pack's neutral unit statistics and the loaded weights
+      // (the compiler carries the source across manifold refreshes).
+      if (instruments !== undefined && runtime.model !== undefined) {
+        compiler.setUnitSource(
+          await melatoninUnitSource(runtime.model, instruments.unitsPackSource(request.model.id, request.signal)),
+        );
+        throwIfAborted(request.signal);
+      }
       this.loom = new BrowserLoomRuntime<CompiledMelatoninSteering>({
         session: browserSession(request, this.options.now?.(), undefined, capabilities, runtime.thinkingProfile()),
         generation: this.generationPort(runtime),
@@ -124,8 +136,8 @@ export class MelatoninBackend implements BrowserModelBackend {
         createId: this.options.createId,
         maxOutputTokens: outputTokenLimitForRuntime(request.runtimeClass, request.contextTokens),
         // Through `this.compiler`: a manifold refresh replaces the session's compiler.
-        compileSteering: (expression, probeRequests) =>
-          this.bind(runtime, this.requireCompiler().compileMelatonin(expression, probeRequests)),
+        compileSteering: async (expression, probeRequests) =>
+          this.bind(runtime, await this.compile(expression, probeRequests)),
         steeringDelta: (parent, child) => this.requireCompiler().steeringDelta(parent, child),
         steeringManifolds: () => this.requireCompiler().steeringManifolds(),
         ...(instruments === undefined ? {} : { instruments }),
@@ -133,6 +145,7 @@ export class MelatoninBackend implements BrowserModelBackend {
       this.runtime = runtime;
       this.compiler = compiler;
       this.loadRequest = request;
+      this.resolver = resolver;
       this.releaseDevice = watchDevice(runtime, request);
       return { prefillTokensPerSecond: null, decodeTokensPerSecond: null };
     } catch (error) {
@@ -237,7 +250,7 @@ export class MelatoninBackend implements BrowserModelBackend {
       },
       onProgress,
       signal,
-      compileSteering: (expression) => this.bind(runtime, this.requireCompiler().compileMelatonin(expression)),
+      compileSteering: async (expression) => this.bind(runtime, await this.compile(expression)),
     };
   }
 
@@ -264,6 +277,25 @@ export class MelatoninBackend implements BrowserModelBackend {
     };
   }
 
+  /** Compile `expression` on the session's compiler, after reading off the model what its
+   *  synchronous compile needs: `jlens/` token directions (the R lens over unembedding rows) and
+   *  `neuron/` writes, for the expression and for any probe requests it gates on. */
+  private async compile(expression: string, probeRequests?: readonly ProbeRequest[]): Promise<BrowserMelatoninSteering> {
+    const compiler = this.requireCompiler();
+    const resolver = this.resolver;
+    if (resolver !== null) await compiler.prepareJlensSelectors(expression, resolver);
+    await compiler.prepareUnitSelectors(expression);
+    if (probeRequests !== undefined) {
+      const words = probeRequests.flatMap((request) => {
+        const selector = request.selector.trim();
+        return selector.startsWith("jlens/") ? [selector.slice("jlens/".length)] : [];
+      });
+      if (resolver !== null && words.length > 0) await compiler.prepareJlensWords(words, resolver);
+      for (const request of probeRequests) await compiler.prepareUnitProbe(request.selector);
+    }
+    return compiler.compileMelatonin(expression, probeRequests);
+  }
+
   /** A compiled steering with its unit gates bound on the loaded model, once per program. */
   private bind(runtime: MelatoninBackendRuntime, steering: BrowserMelatoninSteering): Promise<CompiledMelatoninSteering> {
     const cached = this.bound.get(steering);
@@ -284,6 +316,7 @@ export class MelatoninBackend implements BrowserModelBackend {
 
   private clearLoadedState(): void {
     this.releaseDevice = null;
+    this.resolver = null;
     this.runtime = null;
     this.compiler = null;
     this.loom = null;

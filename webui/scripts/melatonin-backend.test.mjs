@@ -90,8 +90,14 @@ function scriptedCompiler(core) {
   for (const layer of [0, 1]) factors.addLayer(layer, means[layer], eye, new Float64Array(4).fill(1), 1e-3);
   const whitener = factors.finish();
   const cache = new Map();
+  const prepared = [];
   return {
     compiled,
+    prepared,
+    async prepareJlensSelectors(expression) { prepared.push(["jlens", expression]); },
+    async prepareUnitSelectors(expression) { prepared.push(["units", expression]); },
+    async prepareJlensWords(words) { prepared.push(["jlensWords", words]); },
+    async prepareUnitProbe(selector) { prepared.push(["unitProbe", selector]); },
     compileMelatonin(expression) {
       compiled.push(expression);
       if (cache.has(expression)) return cache.get(expression);
@@ -167,6 +173,8 @@ try {
   assert.deepEqual(events.filter((event) => event.type === "token").map((event) => event.data?.text ?? event.text), ["a", "b"]);
   assert.equal(events.at(-1).type, "done");
   assert.ok(compiler.compiled.includes("0.5  x"));
+  // The device reads a compile needs come first: jlens/ directions and neuron/ writes.
+  assert.deepEqual(compiler.prepared.slice(0, 2), [["jlens", "0.5  x"], ["units", "0.5  x"]]);
   assert.deepEqual(runtime.boundGates, [["neuron/L1n0"]]);
   assert.equal(runtime.prepared.length, 1);
   assert.equal(runtime.prepared[0].steeringExpression, "0.5 x");
@@ -316,6 +324,40 @@ try {
   const quiet = await watched();
   await quiet.watching.unload();
   assert.equal(quiet.context.lost.size + quiet.context.oom.size, 0);
+
+  // The unit source: dimensions off the neutral statistics, a neuron push's write centred under
+  // LayerNorm and times the MLP output norm's gain, slens/ refused, no statistics refused.
+  const { melatoninUnitSource } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/unitSource.ts");
+  const { parseSteeringExpression } = await server.ssrLoadModule("/src/hosted/runtime/steeringExpression.ts");
+  const unitModel = (modelType, sites) => ({
+    info: { model_type: modelType, num_layers: 2 },
+    normSites: () => sites,
+    neuronWeights: async (layer, ids) => ({ dModel: 3, gate: null, up: new Float32Array(3), down: Float32Array.from([1, 2, 6].map((v) => v * (layer + 1) + ids[0])) }),
+    normWeights: async () => ({ kind: "rms_norm", weight: Float32Array.from([2, 0.5, 1]), bias: null, eps: 1e-6 }),
+  });
+  const unitStats = {
+    statistics: {
+      documents: 4,
+      neuronMean: new Float32Array(2 * 5).fill(0.25),
+      neuronScale: new Float32Array(2 * 2 * 5).fill(1),
+      headMean: new Float32Array(2 * 3 * 4),
+      headScale: new Float32Array(2 * 3).fill(1),
+    },
+    absent: null,
+  };
+  const gemmaUnits = await melatoninUnitSource(unitModel("gemma3_text", ["blocks.1.mlp.post_norm"]), { statistics: async () => unitStats });
+  assert.deepEqual(gemmaUnits.spec, { dFF: 5, nHeads: 3, headDim: 4 });
+  assert.equal(gemmaUnits.refusal, null);
+  await gemmaUnits.prepare(parseSteeringExpression("0.5 neuron/L1n4 + !neuron/L0n1", { manifolds: [] }));
+  assert.deepEqual([...gemmaUnits.neuronWrite(1, 4)], [12, 4, 16]);
+  assert.equal(gemmaUnits.neuronWrite(0, 1), null);
+  const gptUnits = await melatoninUnitSource(unitModel("gpt2", []), { statistics: async () => unitStats });
+  await gptUnits.prepare(parseSteeringExpression("1 neuron/L0n0", { manifolds: [] }));
+  assert.deepEqual([...gptUnits.neuronWrite(0, 0)], [-2, -1, 3]);
+  await assert.rejects(gemmaUnits.prepare(parseSteeringExpression("1 slens/sea", { manifolds: [] })), (error) => error.code === "UnsupportedBlockError");
+  const noUnits = await melatoninUnitSource(unitModel("qwen3", []), { statistics: async () => ({ statistics: null, absent: "no unit statistics here" }) });
+  assert.equal(noUnits.spec, null);
+  assert.equal(noUnits.refusal, "no unit statistics here");
 
   console.log("melatonin backend: ok");
 } finally {
