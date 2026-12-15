@@ -538,6 +538,32 @@ try {
     assert.equal(answered.measurements, captured);
   }
 
+  // A model with neither pack (pythia, gpt2, qwen35-2b-base): an engine that reads lens and SAE
+  // live reports both off and unanswerable, and refuses to turn them on in the packs' words.
+  {
+    const bare = new BrowserInstrumentRuntime({
+      listProfiles: () => ({ profiles: [] }),
+      listProbes: () => [],
+      geometryLiveEnabled: () => false,
+      sessionModelId: () => "pythia-70m-base",
+      instrumentDescriptor: () => ({ jlens: null, sae: null }),
+    });
+    bare.configureReadouts({ lens: true, sae: true, release() {} });
+    const rows = bare.blocks();
+    assert.deepEqual(rows.find((row) => row.family === "lens").live, { enabled: false, layers: null });
+    assert.deepEqual(rows.find((row) => row.family === "sae").live, { enabled: false, layer: null, source: null });
+    assert.ok(rows.every((row) => row.family === "geometry" || row.capabilities.token_readout === false));
+    assert.equal(bare.hasLiveReadout(), false);
+    const setLive = (family) => () => bare.request({ service: "instruments", method: "setLive", args: [family, { enabled: true }] }, () => null);
+    assert.throws(setLive("lens"), (error) => error.code === "JLENS_PACK_UNAVAILABLE");
+    assert.throws(setLive("sae"), (error) => error.code === "SAE_PACK_UNAVAILABLE");
+    const readouts = new ResidentReadouts(scriptedModel({ d, vocab, unembed }), () => ({
+      lensSource: () => null, lensIdentity: () => null, lensSiteLayers: () => [], lensMatrix: async () => null, saeWeights: () => null,
+    }));
+    assert.equal(readouts.rlens(), null);
+    assert.equal(readouts.saeEncoder(), null);
+  }
+
   console.log("melatonin lens and sae: ok");
 } finally {
   await server.close();
