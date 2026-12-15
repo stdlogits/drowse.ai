@@ -119,6 +119,7 @@ function scriptedCompiler(core) {
     steeringDelta: (parent, child) => `${parent ?? "none"}->${child ?? "none"}`,
     steeringManifolds: () => [],
     // No attached probes: a generation measures nothing.
+    unitProbeTaps: () => new Map(),
     geometryReadPorts: () => new Map(),
     geometryLiveEnabled: () => false,
     layerCount: () => 2,

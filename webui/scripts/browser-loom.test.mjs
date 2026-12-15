@@ -960,6 +960,7 @@ try {
       },
     }),
     geometryLiveEnabled: () => replayLive.geometry,
+    unitsReadable: () => false,
     setGeometryLive(enabled) { replayLive.geometry = enabled; },
     listProbes: () => [],
   };

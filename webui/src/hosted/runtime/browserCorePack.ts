@@ -53,6 +53,7 @@ import {
   unitMean,
   unitTapScale,
   type BrowserUnitProgramSource,
+  type UnitTapScale,
 } from "./units/unitProgram";
 import { slensProbeDigest, unitProbeDigest } from "./units/probeDigest";
 import { servedUnit, unitName, type UnitRef } from "./units/unitReader";
@@ -541,6 +542,27 @@ export class BrowserFeasibilityCorePackCompiler {
       );
     }
     this.geometryLive = enabled;
+  }
+
+  /** Whether attached unit probes can be read: a unit source with the core pack's neutral unit
+   *  statistics (their reading scales). */
+  unitsReadable(): boolean {
+    const source = this.unitSource;
+    return source !== null && source.scales !== null && source.spec !== null;
+  }
+
+  /** Each attached unit probe's unit and the reading scale its value divides by (native
+   *  `UnitsInstrument._scale`), by attached name; empty where units cannot be read. */
+  unitProbeTaps(): Map<string, { readonly unit: UnitRef; readonly scale: UnitTapScale }> {
+    const taps = new Map<string, { unit: UnitRef; scale: UnitTapScale }>();
+    const source = this.unitSource;
+    if (source === null || source.scales === null || source.spec === null) return taps;
+    for (const [name, probe] of this.attachedProbes) {
+      if (probe.family !== "units") continue;
+      const unit = servedUnit(probe);
+      taps.set(name, { unit, scale: unitTapScale(source.scales, source.spec, unit) });
+    }
+    return taps;
   }
 
   /** Each attached geometry probe as drowse-core reads it (by attached name), or an empty map

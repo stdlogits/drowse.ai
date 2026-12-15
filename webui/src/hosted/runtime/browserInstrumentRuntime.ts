@@ -189,19 +189,25 @@ export class BrowserInstrumentRuntime {
     return this.compiler.probeHashes();
   }
 
-  /** Whether the generation loop fills the units channel (B4): a configured service and the
-   *  family live. */
+  /** Whether the generation loop fills the units channel (B4): the family served and live. */
   unitsLiveEnabled(): boolean {
-    return this.units !== null && this.unitsLive;
+    return this.unitsServed() && this.unitsLive;
+  }
+
+  /** Whether the units family is served: a configured units service, or (on melatonin, which has
+   *  none) a compiler that reads unit probes off the core pack's neutral unit statistics. Its
+   *  live switch and family block follow. */
+  private unitsServed(): boolean {
+    return this.units !== null || this.compiler.unitsReadable();
   }
 
   blocks(): InstrumentFamilyBlock[] {
     const descriptor = this.compiler.instrumentDescriptor();
     const probes = this.compiler.listProbes();
-    // Native `family_block("units")` once the model load configured the units service: no
-    // source (the model's own parts); no preparations (the browser fetches no unit catalogs);
-    // no token readout (the units channel rides generation and the anatomy replay).
-    const units: InstrumentFamilyBlock[] = this.units === null ? [] : [{
+    // Native `family_block("units")` wherever the family is served (`unitsServed`): no source
+    // (the model's own parts); no preparations (the browser fetches no unit catalogs); no token
+    // readout (the units channel rides generation and the anatomy replay).
+    const units: InstrumentFamilyBlock[] = !this.unitsServed() ? [] : [{
       family: "units",
       live: { enabled: this.unitsLive },
       source: null,
@@ -368,7 +374,7 @@ export class BrowserInstrumentRuntime {
   }
 
   private setLive(args: unknown[]): unknown {
-    if (args[0] === "units" && this.units !== null) {
+    if (args[0] === "units" && this.unitsServed()) {
       // Native `UnitsInstrument.set_live`: all or nothing, no extras.
       const body = record(args[1], "instrument live settings");
       if (typeof body.enabled !== "boolean") {

@@ -368,6 +368,7 @@ export class MelatoninBackend implements BrowserModelBackend {
             plan,
             readouts: this.readouts,
             tokenText: (id) => runtime.decode([id]),
+            unitGates: (specs) => runtime.unitGates(specs),
           },
           runtime.specialTokenIds,
         );

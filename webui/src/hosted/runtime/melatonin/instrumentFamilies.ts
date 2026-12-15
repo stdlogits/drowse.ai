@@ -1,6 +1,7 @@
 // Which instruments one generation on melatonin measures, from the session's state when it
 // starts: the attached probes, each family's live switch and the installed packs. Each family's
-// reads live beside this file (`geometryReads.ts`, `rlensReads.ts`, `saeReads.ts`, …);
+// reads live beside this file (`geometryReads.ts`, `rlensReads.ts`, `saeReads.ts`,
+// `unitReads.ts`, …);
 // `instrumentReads.ts` drives them.
 
 import type { MelatoninModel } from "@stdlogits/melatonin";
@@ -12,7 +13,9 @@ import type { MelatoninGenerationPlan } from "./melatoninGeneration";
 import type { ResidentReadouts } from "./residentReadouts";
 import { jlensGate, rlensFamily } from "./rlensReads";
 import { saeFamily, saeGate } from "./saeReads";
-import type { ResidualGatePort } from "./steering";
+import { melatoninSites, type ResidualGatePort, type SteeringModelPort, type UnitGatePort } from "./steering";
+import { rawUnitGateSpecs, unitReads } from "./unitReads";
+import type { UnitRef } from "../units/unitReader";
 
 /** What a family's reads are built from. */
 export interface InstrumentFamilyContext {
@@ -27,7 +30,15 @@ export interface InstrumentFamilyContext {
   readonly readouts?: ResidentReadouts | null;
   /** A token id's text (native `decode_id`: `tokenizer.decode([id])`). */
   readonly tokenText?: (id: number) => string;
+  /** The loaded model's unit gates (`MelatoninRuntime.unitGates`): a unit probe's raw firing is
+   *  its scale-1 gate's reading. Absent in a scripted runtime. */
+  readonly unitGates?: UnitGateBuilder;
 }
+
+/** `MelatoninRuntime.unitGates`: each spec's gate on the loaded model, by key. */
+export type UnitGateBuilder = (
+  specs: ReadonlyMap<string, { readonly unit: UnitRef; readonly scale: readonly number[] }>,
+) => Promise<Map<string, UnitGatePort>>;
 
 export type InstrumentFamilyFactory = (
   context: InstrumentFamilyContext,
@@ -41,8 +52,40 @@ const geometryFamily: InstrumentFamilyFactory = ({ compiler, plan }) =>
     nLayers: compiler.layerCount(),
   });
 
+/** Each loaded model's scale-1 unit gates (a head's gram is read off the device once), by unit. */
+const rawUnitGates = new WeakMap<object, Map<string, Promise<UnitGatePort | undefined>>>();
+
+/** The attached unit probes: per token while units are live (native's default), and in the
+ *  aggregate either way. */
+const unitsFamily: InstrumentFamilyFactory = async ({ compiler, instruments, model, unitGates }) => {
+  const probes = compiler.unitProbeTaps();
+  if (probes.size === 0 || model === null || unitGates === undefined) return null;
+  const specs = rawUnitGateSpecs(probes);
+  let cache = rawUnitGates.get(model);
+  if (cache === undefined) rawUnitGates.set(model, cache = new Map());
+  const missing = new Map([...specs].filter(([key]) => !cache.has(key)));
+  if (missing.size > 0) {
+    const built = unitGates(missing);
+    for (const key of missing.keys()) {
+      const gate = built.then((gates) => gates.get(key));
+      gate.catch(() => cache.delete(key));
+      cache.set(key, gate);
+    }
+  }
+  const raw = new Map<string, UnitGatePort>();
+  for (const key of specs.keys()) {
+    const gate = await cache.get(key)!;
+    if (gate !== undefined) raw.set(key, gate);
+  }
+  return unitReads(probes, raw, {
+    live: instruments?.unitsLiveEnabled() ?? true,
+    nLayers: compiler.layerCount(),
+    sites: melatoninSites(model as unknown as SteeringModelPort),
+  });
+};
+
 /** The families every generation consults, in envelope order. */
-export const INSTRUMENT_FAMILIES: readonly InstrumentFamilyFactory[] = [geometryFamily, rlensFamily, saeFamily];
+export const INSTRUMENT_FAMILIES: readonly InstrumentFamilyFactory[] = [geometryFamily, rlensFamily, saeFamily, unitsFamily];
 
 /** What a probe gate's reading is built from. */
 export interface ProbeGateContext {
