@@ -58,10 +58,6 @@ const runtimeLock = JSON.parse(await readFile(
   "utf8",
 ));
 assert.ok(drowseVersion, "could not resolve the Drowse source version");
-const fittingManifest = JSON.parse(await readFile(
-  resolve(root, "wasm", "fitting-kernel.json"),
-  "utf8",
-));
 const metadata = (name) => {
   const match = new RegExp(`<meta\\s+(?:name|property)="${name}"\\s+content="([^"]+)"\\s*\\/>`).exec(index);
   assert.ok(match, `hosted index is missing ${name}`);
@@ -143,7 +139,6 @@ assert.match(serviceWorker, /index\.html/);
 assert.match(serviceWorker, /drowse-192\.png/);
 assert.match(serviceWorker, /LICENSE/);
 assert.match(serviceWorker, /drowse-hosted-on-demand-assets-v1/);
-assert.match(serviceWorker, /drowse-hosted-on-demand-wasm-v2/);
 const precacheUrls = [...serviceWorker.matchAll(/\burl:"([^"]+)"/g)].map(match => match[1]);
 assert.equal(new Set(precacheUrls).size, precacheUrls.length, "service worker precache entries must be unique");
 for (const url of precacheUrls) {
@@ -153,21 +148,26 @@ for (const url of precacheUrls) {
 const precacheFile = url => url === "app" ? "app-shell.html" : url;
 assert.ok(precacheUrls.includes("app") && !precacheUrls.includes("app-shell.html"), "the app shell must be precached as /app");
 const precacheBytes = (await Promise.all(precacheUrls.map(url => stat(resolve(root, precacheFile(url)))))).reduce((sum, file) => sum + file.size, 0);
-assert.ok(precacheBytes < 2.2 * 1024 * 1024, `service worker precache grew to ${precacheBytes} bytes`);
+// drowse-core's wasm (about 1 MB since it carries the fit surface, 285 KB before) is precached with
+// the rest of the wasm, though only the runtime and fitting workers load it.
+assert.ok(precacheBytes < 2.9 * 1024 * 1024, `service worker precache grew to ${precacheBytes} bytes`);
 assert.doesNotMatch(serviceWorker, /url:"assets\/[^"]+",revision:"/, "content-hashed assets must not carry a revision");
-for (const cache of ["drowse-hosted-on-demand-assets-v1", "drowse-hosted-on-demand-wasm-v2", "drowse-hosted-sae-descriptions-v1"]) {
+for (const cache of ["drowse-hosted-on-demand-assets-v1", "drowse-hosted-sae-descriptions-v1"]) {
   assert.match(serviceWorker, new RegExp(`cacheName:"${cache}",(?:matchOptions:\\{[^}]*\\},)?plugins:\\[new [A-Za-z_$][\\w$]*\\.ExpirationPlugin\\(`), `${cache} must be bounded`);
 }
 assert.doesNotMatch(serviceWorker, /the-uncertain-loom/);
 assert.doesNotMatch(serviceWorker, /landing-shader|ethereal-orb|\.mp4"/, "the landing is static: no shader, video or orb artwork");
 assert.doesNotMatch(serviceWorker, /drowse-hosted-tab-icons|icons\\\/tab-/, "the tab-icon cache left with tab identity");
+// The fitting worker runs drowse-core's kernel: the same hashed wasm asset the page and the runtime
+// worker load, so one download serves all three.
+const coreWasm = (await readdir(resolve(root, "assets"))).filter(name => /^drowse_core_wasm_bg-[A-Za-z0-9_-]+\.wasm$/u.test(name));
+assert.equal(coreWasm.length, 1, "hosted build must emit drowse-core's wasm once");
 const bundledWorkers = (await readdir(resolve(root, "assets"))).filter(name => /^fitting\.worker-.*\.js$/.test(name));
-for (const name of bundledWorkers) {
-  const source = await readFile(resolve(root, "assets", name), "utf8");
-  for (const file of fittingManifest.files) {
-    assert.ok(source.includes(`/wasm/${file.name}?v=${file.sha256.slice(0, 16)}`), `${name} must load ${file.name} by digest`);
-  }
-}
+assert.equal(bundledWorkers.length, 1, "hosted build must contain one fitting worker");
+assert.ok(
+  (await readFile(resolve(root, "assets", bundledWorkers[0]), "utf8")).includes(coreWasm[0]),
+  "the fitting worker must load drowse-core's wasm",
+);
 assert.doesNotMatch(serviceWorker, /huggingface|cdn\.hf\.co|model-.*\.safetensors/i);
 if (release) {
   assert.doesNotMatch(headers.split(/\n\s*\n/)[0], /X-Robots-Tag:\s*noindex/i);
@@ -232,26 +232,6 @@ for (const path of ["/sw.js", "/manifest.webmanifest"]) {
 for (const icon of ["drowse-192.png", "drowse-512.png", "drowse-maskable-512.png"]) {
   const iconStat = await stat(resolve(root, "icons", icon));
   assert.ok(iconStat.size > 1_000, `${icon} is unexpectedly small`);
-}
-
-assert.equal(fittingManifest.schemaVersion, 1);
-assert.equal(fittingManifest.crate, "drowse-fitting-wasm");
-assert.equal(fittingManifest.crateVersion, "0.1.0");
-assert.equal(fittingManifest.wasmBindgenVersion, "0.2.127");
-assert.match(fittingManifest.cargoLockSha256, /^[a-f0-9]{64}$/);
-assert.deepEqual(
-  fittingManifest.files.map(({ name }) => name).sort(),
-  ["drowse_fitting_wasm.js", "drowse_fitting_wasm_bg.wasm"],
-);
-for (const file of fittingManifest.files) {
-  assert.match(file.sha256, /^[a-f0-9]{64}$/);
-  const bytes = await readFile(resolve(root, "wasm", file.name));
-  assert.equal(bytes.byteLength, file.bytes, `${file.name} has the wrong byte count`);
-  assert.equal(
-    createHash("sha256").update(bytes).digest("hex"),
-    file.sha256,
-    `${file.name} has the wrong digest`,
-  );
 }
 
 const assets = await readdir(resolve(root, "assets"));

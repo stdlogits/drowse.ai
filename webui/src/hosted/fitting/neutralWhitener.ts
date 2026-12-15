@@ -1,7 +1,7 @@
 import { decodeFp32Safetensors, encodeFp32Safetensors } from "../artifacts/safetensors";
 import type { SerializedMahalanobisWhitener } from "./workerContracts";
 
-/** The fitting kernel's whitener entry point (`drowse_fitting_wasm`). */
+/** The kernel's whitener entry point (drowse-core's `fitMahalanobisWhitener`). */
 export interface NeutralWhitenerKernel {
   fitMahalanobisWhitener(
     rows: Float64Array,

@@ -216,20 +216,6 @@ const server = createHttpServer(async (request, response) => {
     if (request.method === "GET" && url.pathname === "/webllm.js") {
       return send(response, await readFile(webLlmPath), "text/javascript; charset=utf-8");
     }
-    if (request.method === "GET" && url.pathname === "/fitting.js") {
-      return send(
-        response,
-        await readFile(resolve(webuiRoot, "public-hosted/wasm/drowse_fitting_wasm.js")),
-        "text/javascript; charset=utf-8",
-      );
-    }
-    if (request.method === "GET" && url.pathname === "/fitting.wasm") {
-      return send(
-        response,
-        await readFile(resolve(webuiRoot, "public-hosted/wasm/drowse_fitting_wasm_bg.wasm")),
-        "application/wasm",
-      );
-    }
     if (request.method === "GET" && url.pathname === "/model") {
       const requested = url.searchParams.get("path");
       const artifact = artifacts.find((candidate) => candidate.path === requested);

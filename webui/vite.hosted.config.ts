@@ -47,20 +47,6 @@ const manifestDescription = siteDescription;
 const pageTitle = siteTitle;
 const siteOrigin = publicOrigin(process.env.DROWSE_PUBLIC_ORIGIN);
 const projectLicense = await readFile(fromRoot("../LICENSE"), "utf8");
-// The fitting kernel has fixed file names, so its URLs carry the pinned digests: a new kernel is a
-// new cache key instead of a stale CacheFirst hit.
-const fittingKernel = JSON.parse(
-  await readFile(fromRoot("./public-hosted/wasm/fitting-kernel.json"), "utf8"),
-) as { files: { name: string; sha256: string }[] };
-const fittingFile = (name: string) => {
-  const file = fittingKernel.files.find((entry) => entry.name === name);
-  if (!file || !/^[0-9a-f]{64}$/.test(file.sha256)) throw new Error(`Hosted build could not resolve the ${name} digest`);
-  return `/wasm/${name}?v=${file.sha256.slice(0, 16)}`;
-};
-const fittingWasm = {
-  module: fittingFile("drowse_fitting_wasm.js"),
-  wasm: fittingFile("drowse_fitting_wasm_bg.wasm"),
-};
 const appDefine = {
   __DROWSE_HOSTED_RELEASE__: JSON.stringify(releaseBuild),
   __DROWSE_SOURCE_REVISION__: JSON.stringify(releaseRevision),
@@ -70,7 +56,6 @@ const appDefine = {
   __DROWSE_RUNTIME_ABI__: JSON.stringify(runtimeLock.runtimeAbi),
   __DROWSE_HOOK_ABI__: JSON.stringify(runtimeLock.hookAbi),
   __DROWSE_HOSTED_CHANNEL__: JSON.stringify(releaseBuild ? "release" : "preview"),
-  __DROWSE_FITTING_WASM__: JSON.stringify(fittingWasm),
 };
 // Ledger's pre-paint theme step for the hosted pages (public-hosted/theme-init.js): served as a file
 // in dev, inlined at build with its digest in the CSP. It names the key lib/theme.ts's createTheme uses.
@@ -369,7 +354,6 @@ export default defineConfig({
           // Runtime registries are shared with the app shell and must remain available offline.
           "assets/drowse-web-llm-*.js",
           "social/**",
-          "wasm/**",
         ],
         maximumFileSizeToCacheInBytes: 1024 * 1024,
         // Hashed assets/ files are keyed by URL (revision null). Only unhashed scripts are pinned to the
@@ -412,16 +396,6 @@ export default defineConfig({
               matchOptions: { ignoreVary: true },
               // Bounds superseded releases. Files stored directly by offline setup are not evicted.
               expiration: { maxEntries: 64, purgeOnQuotaError: true },
-              cacheableResponse: { statuses: [200] },
-            },
-          },
-          {
-            // Versioned by the fitting-kernel digest (see fittingWasm), so a hit is always current.
-            urlPattern: /\/wasm\/[^/]+\.(?:js|json|wasm)(?:\?v=[0-9a-f]+)?$/,
-            handler: "CacheFirst",
-            options: {
-              cacheName: "drowse-hosted-on-demand-wasm-v2",
-              expiration: { maxEntries: 6, purgeOnQuotaError: true },
               cacheableResponse: { statuses: [200] },
             },
           },

@@ -1,29 +1,16 @@
 // The steering grammar is drowse-core's: the Rust crate in drowse that holds the expression
 // language (lexer, parser, fold into the IR, `format_expr`, `term_parts`), layer selectors and
-// unit references, built to wasm and taken as `@stdlogits/drowse/core`. This module loads it once,
-// at import, so every context that imports the grammar (the page, the workers, the script tests)
-// finds it ready, and adapts it to the browser runtime: the compiler's view of an expression as
-// terms, the error codes the runtime reports, and the few refusals the route words itself.
+// unit references, built to wasm and taken as `@stdlogits/drowse/core`. This module loads it
+// (through drowseCore.ts) at import, so every context that imports the grammar (the page, the
+// workers, the script tests) finds it ready, and adapts it to the browser runtime: the compiler's
+// view of an expression as terms, the error codes the runtime reports, and the few refusals the
+// route words itself.
 
-import initCore, * as core from "@stdlogits/drowse/core";
-import type { Control, LayerScope, Steering, Term } from "@stdlogits/drowse/core";
+import type { Control, LayerScope, Steering, Term, UnitRef } from "@stdlogits/drowse/core";
 import type { SteeringPartJSON } from "@stdlogits/drowse/webui/lib/types";
+import { loadDrowseCore } from "./drowseCore";
 
-/** The two Node builtins the SSR branch reads the wasm with (the browser build has no Node types). */
-interface NodeProcess {
-  getBuiltinModule(id: "node:module"): { createRequire(from: string): { resolve(id: string): string } };
-  getBuiltinModule(id: "node:fs"): { readFileSync(path: string): Uint8Array<ArrayBuffer> };
-}
-
-if (import.meta.env.SSR) {
-  // Node (Vite's SSR runner, which the script tests use) cannot fetch a file: hand it the bytes.
-  const node = (globalThis as unknown as { process: NodeProcess }).process;
-  const entry = node.getBuiltinModule("node:module").createRequire(import.meta.url).resolve("@stdlogits/drowse/core");
-  core.initSync({ module: node.getBuiltinModule("node:fs").readFileSync(entry.replace(/[^/\\]+$/u, "drowse_core_wasm_bg.wasm")) });
-} else {
-  // The page and the workers fetch the module's own wasm, which the build emits beside it.
-  await initCore();
-}
+const core = await loadDrowseCore();
 
 const constants = core.constants();
 /** Namespaces that name instruments rather than fitted manifolds (`naming.RESERVED_NAMESPACES`). */
@@ -205,7 +192,7 @@ export function canonicalConceptName(concept: string): string {
 }
 
 /** `naming.parse_unit_ref`: `{namespace, layer, index, name, qualified}` of any unit kind. */
-export function parseUnitRef(namespace: string, name: string): core.UnitRef {
+export function parseUnitRef(namespace: string, name: string): UnitRef {
   return grammar(() => core.parseUnitRef(namespace, name));
 }
 

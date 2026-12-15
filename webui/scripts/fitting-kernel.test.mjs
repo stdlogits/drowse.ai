@@ -1,18 +1,18 @@
+// The topology decisions the browser's fits rest on, through drowse-core's kernel exports as the
+// fitting worker calls them: an automatic curve goes spectral, a circle a one-torus, and the
+// periodic chart reads a thin torus, a Mobius strip and a sphere correctly in either row order.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 
-import init, {
+import {
   detectPeriodicTopology,
+  initSync,
   selectTopologyFromTargets,
-} from "../public-hosted/wasm/drowse_fitting_wasm.js";
+} from "@stdlogits/drowse/core";
 
-const wasm = await readFile(new URL(
-  "../public-hosted/wasm/drowse_fitting_wasm_bg.wasm",
-  import.meta.url,
-));
-assert.doesNotMatch(wasm.toString("latin1"), /\/(?:Users|home)\/[^/\x00]+\//,
-  "shipped WebAssembly must not embed personal home directories");
-await init({ module_or_path: wasm });
+const entry = createRequire(import.meta.url).resolve("@stdlogits/drowse/core");
+initSync({ module: await readFile(entry.replace(/[^/\\]+$/u, "drowse_core_wasm_bg.wasm")) });
 
 const automaticCurveTargets = new Float64Array(40 * 3);
 for (let index = 0; index < 40; index += 1) {
@@ -109,7 +109,7 @@ try {
   unsupportedPeriodicFit.free();
 }
 
-console.log("browser fitting WASM topology checks passed");
+console.log("drowse-core kernel topology checks passed");
 
 function centeredGram(values, rows, columns) {
   const means = new Float64Array(columns);

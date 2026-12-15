@@ -29,9 +29,6 @@ for (const required of [
   "icons/drowse-192.png",
   "icons/drowse-512.png",
   "icons/drowse-maskable-512.png",
-  "wasm/fitting-kernel.json",
-  "wasm/drowse_fitting_wasm.js",
-  "wasm/drowse_fitting_wasm_bg.wasm",
 ]) {
   if (!has(required)) throw new Error(`hosted build is missing ${required}`);
 }

@@ -12,7 +12,7 @@ the browser.
 | Path | What it holds |
 | --- | --- |
 | `webui/` | The hosted shell (`hosted/`), site-only UI and runtime (`src/`), static assets (`public-hosted/`), build, release, and test scripts (`scripts/`), Playwright specs (`e2e/`), and the `/api/contact` Worker (`contact-worker/`). |
-| `browser-runtime/` | The WebGPU runtime: WebLLM/MLC forks and compiler, the Rust/WASM fitting kernel, runtime and distribution locks, and release inputs. |
+| `browser-runtime/` | The WebGPU runtime: WebLLM/MLC forks and compiler, runtime and distribution locks, and release inputs. |
 | `tests/` | Python tests for the browser-runtime build and validation tools. |
 
 [stdlogits/drowse](https://github.com/stdlogits/drowse) comes in as the npm package

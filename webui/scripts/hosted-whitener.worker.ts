@@ -15,6 +15,7 @@ import {
 } from "../src/hosted/fitting/coordinator";
 import { monopolarFoundation } from "../src/hosted/fitting/monopolar";
 import { BrowserFittingWorkerClient } from "../src/hosted/fitting/fittingWorkerClient";
+import { loadDrowseCore } from "../src/hosted/runtime/drowseCore";
 import type { SerializedMahalanobisWhitener } from "../src/hosted/fitting/workerContracts";
 import {
   contextBindingSha256,
@@ -90,11 +91,9 @@ self.onmessage = async (event: MessageEvent<BuildRequest>) => {
   let runtime: DrowseWebLlmRuntime | null = null;
   try {
     const webLlmUrl = "/webllm.js";
-    const fittingUrl = "/fitting.js";
     const webllm = await import(/* @vite-ignore */ webLlmUrl) as unknown as DrowseWebLlmModule;
-    const fitting = await import(/* @vite-ignore */ fittingUrl);
+    const fitting = await loadDrowseCore();
     runtime = new DrowseWebLlmRuntime(webllm);
-    await fitting.default({ module_or_path: "/fitting.wasm" });
     const root = await navigator.storage.getDirectory();
     const directory = await root.getDirectoryHandle("drowse-whitener-build", { create: true });
     const artifacts = [];

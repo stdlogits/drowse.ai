@@ -164,7 +164,7 @@ const vite = await createServer({
 });
 try {
   const transformed = await vite.transformRequest("/scripts/hosted-whitener.worker.ts");
-  assert.ok(transformed?.code.includes("module_or_path"));
+  assert.ok(transformed?.code.includes("await loadDrowseCore()"));
   assert.ok(transformed.code.includes("BrowserFittingCoordinator"));
   assert.ok(transformed.code.includes("structuredHookProfile: event.data.structuredHookProfile"));
   assert.ok(transformed.code.includes("thinkingProfile: event.data.thinkingProfile"));
@@ -186,14 +186,12 @@ try {
   // The monopolar fold against drowse's own (`_fit_monopolar`, `fold_directions_to_subspace`):
   // the kernel's whitener over neutral rows, a concept centroid, and drowse's fp32 whitener over
   // the same rows give the same ray and share.
-  const [{ monopolarFoundation }, { fitNeutralWhitener }, kernel] = await Promise.all([
+  const [{ monopolarFoundation }, { fitNeutralWhitener }, { loadDrowseCore }] = await Promise.all([
     vite.ssrLoadModule("/src/hosted/fitting/monopolar.ts"),
     vite.ssrLoadModule("/src/hosted/fitting/neutralWhitener.ts"),
-    import("../public-hosted/wasm/drowse_fitting_wasm.js"),
+    vite.ssrLoadModule("/src/hosted/runtime/drowseCore.ts"),
   ]);
-  await kernel.default({
-    module_or_path: await readFile(resolve(webuiRoot, "public-hosted/wasm/drowse_fitting_wasm_bg.wasm")),
-  });
+  const kernel = await loadDrowseCore();
   const N = 12;
   const D = 6;
   const layerMap = [0, 1];

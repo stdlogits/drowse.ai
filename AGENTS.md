@@ -46,8 +46,8 @@ crosses the runtime seam.
   - `scripts/` — unit tests, release and catalog tooling.
   - `e2e/` — Playwright specs against the hosted dev and preview servers.
   - `contact-worker/` — separate Cloudflare Worker with its own package.
-- `browser-runtime/` — WebLLM/MLC forks and compiler, the Rust/WASM fitting
-  kernel, runtime and distribution locks, release inputs.
+- `browser-runtime/` — WebLLM/MLC forks and compiler, runtime and
+  distribution locks, release inputs.
   `browser-runtime/README.md` is the reference for artifacts and release.
 - `tests/` — Python tests for the browser-runtime tools (`pytest`, with
   `pip install "./node_modules/@stdlogits/drowse[dev]"` after `npm ci`; the
@@ -76,17 +76,20 @@ and `./webui/svelte.config` its dashboard configs.
 
 ### drowse-core
 
-The steering grammar is drowse's own: `@stdlogits/drowse/core` is drowse-core's
-wasm build (wasm-bindgen, `--target web`), the same Rust the Python engine calls
-as `drowse._core`. `src/hosted/runtime/steeringExpression.ts` is its one importer
-and initializes it with a top-level await: the page and workers fetch the `.wasm`
-from beside the module (Vite emits it as an asset; the service worker precaches
-it), and Vite's SSR runner, which the script tests use, reads the bytes instead.
-A runtime worker entry imports `src/hosted/runtime/workerInbox.ts` first: with that
-await in its graph the worker receives messages before the runtime listens, and
-the inbox holds them until it does. The core's errors carry drowse's Python error
-class as `name` and `code`. The core is the reference: where the browser
-disagrees with it, the browser changes.
+The steering grammar and the fit kernel are drowse's own: `@stdlogits/drowse/core`
+is drowse-core's wasm build (wasm-bindgen, `--target web`), the same Rust the
+Python engine calls as `drowse._core`. `src/hosted/runtime/drowseCore.ts` loads
+it once per context: the workers fetch the `.wasm` from beside the module (Vite
+emits it as an asset; the service worker precaches it), and Vite's SSR runner,
+which the script tests use, reads the bytes instead. The page itself never loads
+it. `steeringExpression.ts` awaits the load at the top level, so a runtime worker
+entry imports `src/hosted/runtime/workerInbox.ts` first: with that await in its
+graph the worker receives messages before the runtime listens, and the inbox
+holds them until it does. The fitting worker loads the core on its first job and
+calls the kernel exports drowse-core carries from the old browser kernel under
+their names. The core's errors carry drowse's Python error class as `name` and
+`code`. The core is the reference: where the browser disagrees with it, the
+browser changes.
 
 A Python check that imports drowse uses the installed drowse (CI installs the
 pinned package; a dev machine has its drowse checkout), never the package's
