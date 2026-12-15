@@ -512,9 +512,12 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
       // Native reads the head's write as the residual sees it (`head_write_matrix`): centred
       // under LayerNorm, then times the mixer's output-norm gain where a norm sits between o_proj
       // and the residual add (Gemma 3's post-attention norm, its effective `1 + w`).
-      const gain = sites.layers[unit.layer]?.attnProj === true
-        ? (await this.model.normWeights(`blocks.${unit.layer}.attn.post_norm`)).weight
+      // Behind a normed mixer output the gate also divides by that norm's RMS of the whole
+      // `attn.proj` row (native passes the norm's `[dim, eps]`; the wire reads `attn.proj`).
+      const mixerNorm = sites.layers[unit.layer]?.attnProj === true
+        ? await this.model.normWeights(`blocks.${unit.layer}.attn.post_norm`)
         : null;
+      const gain = mixerNorm?.weight ?? null;
       const weights = await this.model.headWeights(unit.layer, [unit.index]);
       const { headDim, dModel } = weights;
       const write = Float64Array.from(weights.o.subarray(0, headDim * dModel));
@@ -536,7 +539,7 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
           gram[j * headDim + i] = sum;
         }
       }
-      gates.set(name, new this.renderer.UnitGate("head", [...scale], gram, null));
+      gates.set(name, new this.renderer.UnitGate("head", [...scale], gram, mixerNorm === null ? null : [dModel, mixerNorm.eps]));
     }
     return gates;
   }
