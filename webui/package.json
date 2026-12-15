@@ -72,7 +72,7 @@
   "dependencies": {
     "@drowse/web-llm": "file:../browser-runtime/vendor/drowse-web-llm-0.2.84-drowse.50.tgz",
     "@noble/hashes": "2.3.0",
-    "@stdlogits/drowse": "https://codeload.github.com/stdlogits/drowse/tar.gz/ec2545b91eb32a87509b406436cd5018a009c44c",
+    "@stdlogits/drowse": "https://codeload.github.com/stdlogits/drowse/tar.gz/0dfe8d0fcb476776750eba195b407926761892f1",
     "@stdlogits/ledger": "https://codeload.github.com/stdlogits/ledger/tar.gz/refs/tags/v0.1.13",
     "@stdlogits/melatonin": "https://codeload.github.com/stdlogits/melatonin/tar.gz/refs/tags/v0.3.1",
     "fflate": "0.8.3",
