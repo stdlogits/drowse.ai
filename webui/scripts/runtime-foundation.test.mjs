@@ -3808,6 +3808,68 @@ try {
     transport.dispose();
   });
 
+  test("the retired WebLLM storage cleanup starts after a successful load, never blocks it, and retries after failure", async () => {
+    const worker = new FakeWorker();
+    const transport = new browser.WorkerRpcTransport(worker, { requestTimeoutMs: 0 });
+    const calls = [];
+    let release;
+    const outcomes = [
+      () => new Promise((_, reject) => { release = () => reject(new Error("blocked")); }),
+      async () => true,
+    ];
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => warnings.push(args);
+    try {
+      const controller = new hostedController.HostedControllerImpl(transport, {
+        requestTimeoutMs: 0,
+        ownershipFactory: () => ({
+          isOwner: true, acquire: async () => true, release() {}, close() {},
+        }),
+        retireLegacyRuntimeStorage: () => {
+          calls.push(worker.posted.length);
+          return outcomes[calls.length - 1]();
+        },
+      });
+      const respond = async (index, ok) => {
+        const request = await waitFor(() => worker.posted[index]);
+        worker.emit({ protocolVersion: contracts.RUNTIME_PROTOCOL_VERSION, kind: "response",
+          requestId: request.requestId, ...(ok ? { ok: true, result: undefined } : {
+            ok: false,
+            error: { code: "MODEL_LOAD_FAILED", message: "fixture load failed", recoverable: true, status: 500 },
+          }) });
+      };
+      // A failed load starts nothing.
+      const failed = controller.load("fixture-variant", 2048);
+      await respond(0, false);
+      await assert.rejects(failed, /fixture load failed/);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.deepEqual(calls, []);
+      // The first successful load resolves while the cleanup is still pending, then the cleanup fails.
+      const first = controller.load("fixture-variant", 2048);
+      await respond(1, true);
+      await first;
+      await waitFor(() => calls.length === 1);
+      assert.deepEqual(calls, [2]);
+      release();
+      await waitFor(() => warnings.length === 1);
+      assert.match(String(warnings[0][0]), /retired WebLLM model cache/);
+      // The next load retries it; after it succeeds, later loads in this page do not run it again.
+      const second = controller.load("fixture-variant", 2048);
+      await respond(2, true);
+      await second;
+      await waitFor(() => calls.length === 2);
+      const third = controller.load("fixture-variant", 2048);
+      await respond(3, true);
+      await third;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(calls.length, 2);
+    } finally {
+      console.warn = originalWarn;
+      transport.dispose();
+    }
+  });
+
   test("controller releases GPU ownership only after cleanup-fatal worker termination", async () => {
     const worker = new FakeWorker();
     const terminatedAtRelease = [];

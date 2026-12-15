@@ -101,7 +101,76 @@ try {
   assert.deepEqual(final.files.polythetic, []);
   assert.deepEqual(final.files.saklas, []);
   assert.deepEqual(final.files.unrelated, ["private.txt"]);
-  console.log("legacy conversation clear/reload and OPFS reuse passed in Chromium");
+
+  // The one-time cleanup in a fresh profile that holds the retired engine's storage beside the app's.
+  const retirement = await (await browser.newContext()).newPage();
+  await retirement.goto(server.resolvedUrls.local[0]);
+  const retired = await retirement.evaluate(async () => {
+    const { retireWebLlmStorageOnce, WEBLLM_STORAGE_RETIRED_KEY, LEGACY_WEBLLM_OPFS_DIRECTORY } =
+      await import("/src/hosted/runtime/legacyRuntimeStorage.ts");
+    async function seedDatabase(name) {
+      const database = await new Promise((resolve, reject) => {
+        const request = indexedDB.open(name, 1);
+        request.onupgradeneeded = () => request.result.createObjectStore("rows");
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      database.close();
+    }
+    async function writeFile(directory, name, text) {
+      const writer = await (await directory.getFileHandle(name, { create: true })).createWritable();
+      await writer.write(text);
+      await writer.close();
+    }
+    for (const name of ["webllm/model", "webllm/wasm", "tvmjs", "drowse-hosted-on-demand-wasm-v1", "unrelated-cache"]) {
+      await (await caches.open(name)).put(`/${encodeURIComponent(name)}`, new Response(name));
+    }
+    for (const name of ["webllm/model", "tvmjs", "drowse-hosted-runtime", "drowse-hosted-sessions", "unrelated-app"]) {
+      await seedDatabase(name);
+    }
+    const root = await navigator.storage.getDirectory();
+    const tvm = await (await (await root.getDirectoryHandle(LEGACY_WEBLLM_OPFS_DIRECTORY, { create: true }))
+      .getDirectoryHandle("webllm", { create: true })).getDirectoryHandle("model", { create: true });
+    await writeFile(tvm, "params_shard_0.bin", "retired copy");
+    const objects = await (await root.getDirectoryHandle("drowse", { create: true })).getDirectoryHandle("objects", { create: true });
+    await writeFile(objects, "ab".repeat(32), "verified shard");
+    localStorage.setItem("drowse.saved-data-test", "keep");
+
+    // A connection that does not yield (as another tab holding the database would) blocks the
+    // deletion: the call fails, the marker stays unset, and the next attempt finishes the job.
+    const holder = await new Promise((resolve, reject) => {
+      const request = indexedDB.open("webllm/model", 1);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const blocked = await retireWebLlmStorageOnce().then(() => "resolved", (error) => error.message);
+    const markerAfterBlock = localStorage.getItem(WEBLLM_STORAGE_RETIRED_KEY);
+    holder.close();
+    const first = await retireWebLlmStorageOnce();
+    const second = await retireWebLlmStorageOnce();
+    const rootNames = [];
+    for await (const name of root.keys()) rootNames.push(name);
+    return {
+      blocked, markerAfterBlock, first, second,
+      marker: localStorage.getItem(WEBLLM_STORAGE_RETIRED_KEY),
+      saved: localStorage.getItem("drowse.saved-data-test"),
+      caches: (await caches.keys()).sort(),
+      databases: (await indexedDB.databases()).map((row) => row.name).sort(),
+      rootNames: rootNames.sort(),
+      verified: await (await objects.getFileHandle("ab".repeat(32))).getFile().then((file) => file.text()),
+    };
+  });
+  assert.match(retired.blocked, /blocking deletion of legacy database webllm\/model/u);
+  assert.equal(retired.markerAfterBlock, null);
+  assert.equal(retired.first, true);
+  assert.equal(retired.second, false);
+  assert.match(retired.marker, /^\d{4}-\d{2}-\d{2}T/u);
+  assert.equal(retired.saved, "keep");
+  assert.deepEqual(retired.caches, ["drowse-hosted-on-demand-wasm-v1", "unrelated-cache"]);
+  assert.deepEqual(retired.databases, ["drowse-hosted-runtime", "drowse-hosted-sessions", "unrelated-app"]);
+  assert.deepEqual(retired.rootNames, ["drowse"]);
+  assert.equal(retired.verified, "verified shard");
+  console.log("legacy conversation clear/reload, OPFS reuse and the one-time WebLLM cleanup passed in Chromium");
 } finally {
   await browser?.close();
   await server.close();

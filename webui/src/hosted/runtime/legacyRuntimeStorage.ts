@@ -24,6 +24,12 @@ export const LEGACY_WEBLLM_INDEXED_DB_NAMES = Object.freeze([
   "tvmjs",
 ] as const);
 
+/** The OPFS root directory of TVM's ArtifactOPFSCache, in the same fork. */
+export const LEGACY_WEBLLM_OPFS_DIRECTORY = "tvmjs-opfs-store";
+
+/** Set once the retired WebLLM storage is gone; a `drowse.` key, so clearing local data resets it. */
+export const WEBLLM_STORAGE_RETIRED_KEY = "drowse.webllm-storage-retired.v1";
+
 interface RuntimeStorageCleanupDependencies {
   cacheStorage?: Pick<CacheStorage, "keys" | "delete"> | null;
   indexedDb?: Pick<IDBFactory, "deleteDatabase"> | null;
@@ -33,15 +39,7 @@ interface RuntimeStorageCleanupDependencies {
 export async function clearOwnedRuntimeStorage(
   dependencies: RuntimeStorageCleanupDependencies = {},
 ): Promise<void> {
-  const cacheStorage = dependencies.cacheStorage === undefined
-    ? typeof caches === "undefined" ? null : caches
-    : dependencies.cacheStorage;
-  const indexedDb = dependencies.indexedDb === undefined
-    ? typeof indexedDB === "undefined" ? null : indexedDB
-    : dependencies.indexedDb;
-  const storage = dependencies.storage === undefined
-    ? typeof navigator === "undefined" || typeof navigator.storage?.getDirectory !== "function" ? null : navigator.storage
-    : dependencies.storage;
+  const { cacheStorage, indexedDb, storage } = resolveDependencies(dependencies);
 
   if (cacheStorage !== null) {
     const legacyNames = new Set<string>(LEGACY_WEBLLM_CACHE_STORAGE_NAMES);
@@ -72,6 +70,93 @@ export async function clearOwnedRuntimeStorage(
       }
       await clearDirectoryFiles(directory);
     }
+    await removeRootEntry(root, LEGACY_WEBLLM_OPFS_DIRECTORY);
+  }
+}
+
+interface WebLlmStorageRetirementDependencies extends RuntimeStorageCleanupDependencies {
+  /** Where completion is recorded (localStorage by default; null when it is unavailable). */
+  marker?: Pick<Storage, "getItem" | "setItem"> | null;
+}
+
+/**
+ * Deletes what the retired MLC/WebLLM runtime could have stored under its own names: the exact
+ * WebLLM and TVM Cache Storage scopes and IndexedDB databases, and TVM's OPFS store. Nothing else
+ * is touched: the content store's verified model files (melatonin reads the q4 shards from them),
+ * the app's own caches and databases, and chats, sessions, fitted artifacts and settings stay.
+ *
+ * The drowse.ai builds handed WebLLM a read-only view of those verified files, so these names are
+ * usually absent and the call costs a few lookups. It runs once per browser profile: a marker in
+ * localStorage records success, and any failure (a blocked database included) leaves the marker
+ * unset, so the next model load retries. Returns whether it ran.
+ */
+export async function retireWebLlmStorageOnce(
+  dependencies: WebLlmStorageRetirementDependencies = {},
+): Promise<boolean> {
+  const { cacheStorage, indexedDb, storage } = resolveDependencies(dependencies);
+  if (cacheStorage === null && indexedDb === null && storage === null) return false;
+  let marker = dependencies.marker === undefined ? browserLocalStorage() : dependencies.marker;
+  try {
+    if (marker !== null && marker.getItem(WEBLLM_STORAGE_RETIRED_KEY) !== null) return false;
+  } catch {
+    // Unreadable storage cannot hold the marker; the deletions below are idempotent and cheap.
+    marker = null;
+  }
+
+  if (cacheStorage !== null) {
+    const retired = new Set<string>(LEGACY_WEBLLM_CACHE_STORAGE_NAMES);
+    for (const name of await cacheStorage.keys()) {
+      if (retired.has(name)) await cacheStorage.delete(name);
+    }
+  }
+  if (indexedDb !== null) {
+    for (const name of LEGACY_WEBLLM_INDEXED_DB_NAMES) {
+      await deleteIndexedDatabase(indexedDb, name);
+    }
+  }
+  if (storage !== null) {
+    await removeRootEntry(await storage.getDirectory(), LEGACY_WEBLLM_OPFS_DIRECTORY);
+  }
+  try {
+    marker?.setItem(WEBLLM_STORAGE_RETIRED_KEY, new Date().toISOString());
+  } catch {
+    // The storage is gone either way; without the marker the next load repeats the lookups.
+  }
+  return true;
+}
+
+function resolveDependencies(dependencies: RuntimeStorageCleanupDependencies): {
+  cacheStorage: Pick<CacheStorage, "keys" | "delete"> | null;
+  indexedDb: Pick<IDBFactory, "deleteDatabase"> | null;
+  storage: Pick<StorageManager, "getDirectory"> | null;
+} {
+  return {
+    cacheStorage: dependencies.cacheStorage === undefined
+      ? typeof caches === "undefined" ? null : caches
+      : dependencies.cacheStorage,
+    indexedDb: dependencies.indexedDb === undefined
+      ? typeof indexedDB === "undefined" ? null : indexedDB
+      : dependencies.indexedDb,
+    storage: dependencies.storage === undefined
+      ? typeof navigator === "undefined" || typeof navigator.storage?.getDirectory !== "function" ? null : navigator.storage
+      : dependencies.storage,
+  };
+}
+
+function browserLocalStorage(): Storage | null {
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function removeRootEntry(root: FileSystemDirectoryHandle, name: string): Promise<void> {
+  try {
+    await root.removeEntry(name, { recursive: true });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "NotFoundError") return;
+    throw error;
   }
 }
 

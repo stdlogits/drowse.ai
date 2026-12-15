@@ -17,6 +17,7 @@ import type {
 import { rankCatalogModels } from "../../lib/runtime/recommendation";
 import { ApiError } from "@stdlogits/drowse/webui/lib/runtime/errors";
 import { cacheOfflineRuntimeAssets } from "./offlineRuntimeAssets";
+import { retireWebLlmStorageOnce } from "./legacyRuntimeStorage";
 import { clearDrowseLocalData } from "@stdlogits/drowse/webui/lib/runtime/localData";
 import { initialRuntimeSnapshot, runtimeFailure } from "../../lib/runtime/state";
 import {
@@ -49,6 +50,8 @@ export interface HostedControllerOptions extends WorkerRpcOptions {
   ownershipFactory?: (options: RuntimeOwnershipOptions) => RuntimeOwnership;
   runDestructiveExclusive?: <T>(operation: () => Promise<T>) => Promise<T>;
   clearLocalData?: () => void;
+  /** The one-time removal of the retired WebLLM runtime's storage, started after a model loads. */
+  retireLegacyRuntimeStorage?: () => Promise<unknown>;
 }
 
 export class HostedControllerImpl implements HostedController {
@@ -67,6 +70,8 @@ export class HostedControllerImpl implements HostedController {
   private readonly runDestructiveExclusive:
     <T>(operation: () => Promise<T>) => Promise<T>;
   private readonly clearLocalData: () => void;
+  private readonly retireLegacyRuntimeStorage: () => Promise<unknown>;
+  private legacyRuntimeStorageRetirement: Promise<void> | null = null;
   private readonly unsubscribeEvents: () => void;
   private readonly unsubscribeFailures: () => void;
   private currentSnapshot = initialRuntimeSnapshot();
@@ -96,6 +101,8 @@ export class HostedControllerImpl implements HostedController {
     this.runDestructiveExclusive = options.runDestructiveExclusive ??
       withHostedDestructiveLock;
     this.clearLocalData = options.clearLocalData ?? clearDrowseLocalData;
+    this.retireLegacyRuntimeStorage = options.retireLegacyRuntimeStorage ??
+      (() => retireWebLlmStorageOnce());
     this.unsubscribeEvents = this.transport.subscribe((event) => this.onWorkerEvent(event));
     this.unsubscribeFailures = this.transport.subscribeFailure((reason) => {
       this.ownership?.release();
@@ -291,6 +298,7 @@ export class HostedControllerImpl implements HostedController {
           : {}),
         ...(options.resetSession ? { resetSession: true } : {}),
       });
+      this.startLegacyRuntimeStorageRetirement();
     } catch (error) {
       if (
         this.currentSnapshot.lifecycle !== "ready" &&
@@ -308,6 +316,19 @@ export class HostedControllerImpl implements HostedController {
       }
       throw error;
     }
+  }
+
+  /** Runs after a load succeeds, never before or awaited by it: this tab then holds the GPU
+   *  runtime lock, so no other Drowse tab has a model loaded. Failures are logged and retried on the
+   *  next load in this page (or the next page, which reads the unset marker). */
+  private startLegacyRuntimeStorageRetirement(): void {
+    if (this.legacyRuntimeStorageRetirement !== null) return;
+    this.legacyRuntimeStorageRetirement = Promise.resolve()
+      .then(() => this.retireLegacyRuntimeStorage())
+      .then(() => undefined, (error: unknown) => {
+        this.legacyRuntimeStorageRetirement = null;
+        console.warn("Drowse could not remove the retired WebLLM model cache; it will retry after the next model load.", error);
+      });
   }
 
   async unload(): Promise<void> {
