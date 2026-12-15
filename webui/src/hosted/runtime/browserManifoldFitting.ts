@@ -51,8 +51,8 @@ import {
   type CaptureRuntimePort,
 } from "./activationCapture";
 import type { CaptureMessage as DrowseCaptureMessage, CaptureRow as DrowseCaptureRow } from "./generationPlan";
-import { sharedTokenPrefix } from "./choiceScoring";
-import type { GenerationPlan } from "./generationPlan";
+import { choiceSequences } from "./choiceScoring";
+import type { GenerationInput, GenerationPlan } from "./generationPlan";
 import {
   type GeneratedToken,
   type GenerationResult,
@@ -86,6 +86,17 @@ export interface BrowserAuthoringRuntimePort<P = unknown> extends CaptureRuntime
     onToken: (token: GeneratedToken) => void | Promise<void>,
   ): Promise<GenerationResult>;
   tokenizeText?(text: string): Promise<number[]>;
+  /** A scoring context's render: the conversation with a generation prompt, thinking off (native
+   *  `choice_sequences`). */
+  renderScoringContext?(input: GenerationInput): Promise<number[]>;
+  /** Teacher-forced scoring (native `_score_choice_set`): each sequence's log-probabilities of its
+   *  tokens from its cut on, at temperature 1 under `hookProgram` at rest. */
+  scoreSequences?(request: {
+    sequences: readonly (readonly number[])[];
+    cuts: readonly number[];
+    hookProgram: P | null;
+    signal: AbortSignal;
+  }): Promise<number[][]>;
   exactSaeFitting?(selector: string): Promise<BrowserExactSaeFittingPort | null>;
 }
 
@@ -255,11 +266,11 @@ export class BrowserManifoldFitting {
       context.onProgress,
     ));
     validateTemplateForScoring(template, namespace, name);
-    const tokenizeText = context.runtime.tokenizeText?.bind(context.runtime);
-    if (tokenizeText === undefined) {
+    const runtime = context.runtime;
+    if (!runtime.tokenizeText || !runtime.renderScoringContext || !runtime.scoreSequences) {
       throw fittingError(
         "BROWSER_TEMPLATE_SCORING_UNAVAILABLE",
-        "Exact browser template scoring requires the runtime tokenizer port",
+        "Exact browser template scoring requires the runtime's teacher-forced scoring port",
         501,
       );
     }
@@ -269,92 +280,40 @@ export class BrowserManifoldFitting {
       const templateContext = template.contexts[contextIndex];
       const slotIndex = templateContext.assistant.indexOf(template.slot);
       const assistantPrefix = templateContext.assistant.slice(0, slotIndex);
-      const prefixTokenIds = await tokenizeText(assistantPrefix);
-      const choices: ChoiceScore[] = [];
-      for (let choiceIndex = 0; choiceIndex < template.values.length; choiceIndex += 1) {
-        context.signal.throwIfAborted();
-        const value = template.values[choiceIndex];
-        const fullTokenIds = await tokenizeText(
-          assistantPrefix + value,
-        );
-        const scoreStart = sharedTokenPrefix(prefixTokenIds, fullTokenIds);
-        const scoredTokenIds = fullTokenIds.slice(scoreStart);
-        let sumLogprob = 0;
-        if (scoredTokenIds.length > 0) {
-          const rows: Array<{ tokenId: number | null; replayScore?: {
-            requestedLogprobs: Array<{ tokenId: number; logprob: number }>;
-          } }> = [];
-          const uniqueScoreTokenIds = [...new Set(scoredTokenIds)];
-          await context.runtime.streamGeneration({
-            input: {
-              kind: "chat",
-              messages: templateContext.turns.map((turn) => ({
-                role: requireChatRole(turn.role),
-                content: turn.content,
-              })),
-            },
-            sampling: {
-              temperature: 1,
-              top_p: 1,
-              top_k: 0,
-              max_tokens: fullTokenIds.length,
-              presence_penalty: 0,
-              frequency_penalty: 0,
-            },
-            generationSeat: "assistant",
-            replay: {
-              forcedPrefixTokenIds: fullTokenIds,
-              scoreTokenIds: uniqueScoreTokenIds,
-            },
-            steeringExpression: steering,
-            hookProgram,
-            signal: context.signal,
-            onRawToken(token) {
-              rows.push(token);
-            },
-          }, () => undefined);
-          if (rows.length !== fullTokenIds.length) {
-            throw fittingError(
-              "INCOMPLETE_TEMPLATE_REPLAY",
-              "The browser model stopped before the forced template candidate was complete",
-              500,
-            );
-          }
-          for (let index = scoreStart; index < fullTokenIds.length; index += 1) {
-            const expectedTokenId = fullTokenIds[index];
-            const row = rows[index];
-            if (row.tokenId !== expectedTokenId || row.replayScore === undefined) {
-              throw fittingError(
-                "INVALID_TEMPLATE_REPLAY",
-                "The browser model did not return exact forced-replay metadata",
-                500,
-              );
-            }
-            const scored = row.replayScore.requestedLogprobs.find(
-              (entry) => entry.tokenId === expectedTokenId,
-            );
-            if (scored === undefined || Number.isNaN(scored.logprob)) {
-              throw fittingError(
-                "INVALID_TEMPLATE_REPLAY",
-                "The browser model omitted a forced token log-probability",
-                500,
-              );
-            }
-            sumLogprob += scored.logprob;
-          }
+      // Native `choice_sequences`: the render, then `prefix + choice` tokenized after it.
+      const renderIds = await runtime.renderScoringContext({
+        kind: "chat",
+        messages: templateContext.turns.map((turn) => ({
+          role: requireChatRole(turn.role),
+          content: turn.content,
+        })),
+      });
+      const encoded = new Map<string, readonly number[]>();
+      for (const text of [assistantPrefix, ...template.values.map((value) => assistantPrefix + value)]) {
+        if (text !== "" && !encoded.has(text)) encoded.set(text, await runtime.tokenizeText(text));
+      }
+      const { seqs, cuts } = choiceSequences(renderIds, (text) => encoded.get(text)!, assistantPrefix, template.values);
+      const scored = await runtime.scoreSequences({ sequences: seqs, cuts, hookProgram, signal: context.signal });
+      const choices: ChoiceScore[] = template.values.map((value, choiceIndex) => {
+        const logprobs = scored[choiceIndex];
+        if (logprobs.length !== Math.max(0, seqs[choiceIndex].length - cuts[choiceIndex]) || logprobs.some(Number.isNaN)) {
+          throw fittingError(
+            "INVALID_TEMPLATE_SCORE",
+            "The browser model returned an incomplete template candidate score",
+            500,
+          );
         }
-        choices.push({
+        const sumLogprob = logprobs.reduce((total, logprob) => total + logprob, 0);
+        return {
           text: value,
           label: template.labels[choiceIndex],
-          n_tokens: scoredTokenIds.length,
+          n_tokens: logprobs.length,
           sum_logprob: sumLogprob,
-          mean_logprob: scoredTokenIds.length === 0
-            ? sumLogprob
-            : sumLogprob / scoredTokenIds.length,
+          mean_logprob: logprobs.length === 0 ? sumLogprob : sumLogprob / logprobs.length,
           prob_sum: 0,
           prob_mean: 0,
-        });
-      }
+        };
+      });
       applyRestrictedChoiceProbabilities(choices);
       contexts.push({ steering, choices });
     }

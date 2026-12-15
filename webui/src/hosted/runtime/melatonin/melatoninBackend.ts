@@ -4,7 +4,8 @@
 // drowse-core (`compileMelatonin`) with its unit gates bound on the loaded model.
 //
 // Fitting (manifold authoring) runs through `authoringRequest` with this runtime as its port:
-// capture as melatonin `read` actions, generation through the host loop, steering bound here.
+// capture as melatonin `read` actions, generation through the host loop, template scoring
+// teacher-forced (`scoreSequences`), steering bound here.
 //
 // The session's instruments (profiles, probes, manifolds, instrument packs read on the CPU) serve
 // through a `BrowserInstrumentRuntime` over the same compiler. A lost device or an uncaptured
@@ -43,6 +44,7 @@ import {
 import { BlobWeightSource, MelatoninRuntime } from "./melatoninRuntime";
 import { streamMelatoninGeneration, type CompiledMelatoninSteering } from "./melatoninGeneration";
 import { melatoninUnitSource } from "./unitSource";
+import { scoreSequences, type SequenceScoringRequest } from "./sequenceScoring";
 import type { ProbeRequest } from "@stdlogits/drowse/webui/lib/types";
 
 /** The slice of a `MelatoninRuntime` the backend drives (a test hands in a scripted one). */
@@ -246,6 +248,13 @@ export class MelatoninBackend implements BrowserModelBackend {
         capturePreparedRow: (row) => runtime.capturePreparedRow(row),
         tokenizeText: async (text) => runtime.tokenize(text),
         streamGeneration: (plan, onToken) => generation.streamGeneration(plan, onToken),
+        renderScoringContext: async (input) => runtime.renderPrompt({ input, thinking: false }).ids,
+        ...(runtime.model === undefined
+          ? {}
+          : {
+              scoreSequences: (scoring: SequenceScoringRequest) =>
+                scoreSequences({ model: runtime.model!, prefillChunkSize: runtime.prefillChunkSize, vocabSize: runtime.vocabSize }, scoring),
+            }),
       },
       onProgress,
       signal,

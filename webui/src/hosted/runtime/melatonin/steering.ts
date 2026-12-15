@@ -222,6 +222,17 @@ export class PreparedSteering {
     return frame;
   }
 
+  /** Set the mask of a forward whose controls fire as `frame` (from `Program.frame`); an all-zero
+   *  frame is a forward outside the steering positions, whose reads still run. */
+  applyFrame(frame: Uint8Array): void {
+    const silent = frame.every((value) => value === 0);
+    const mask = silent ? this.silentMask : this.wire.mask(frame);
+    const full = new Uint8Array(mask.length + this.extraActions);
+    full.set(mask);
+    full.fill(1, mask.length);
+    this.hooks.setActive(full);
+  }
+
   /** Score the gates of the next forward from this forward's readbacks (a key whose probe is
    *  unbound, or whose reading lacks it, stays absent: its gate stays shut). */
   async score(reads: Readonly<Record<string, TensorReadPort>>): Promise<Map<string, number>> {

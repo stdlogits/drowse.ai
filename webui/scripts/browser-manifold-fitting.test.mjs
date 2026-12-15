@@ -700,7 +700,8 @@ async function exactTemplateScoringCheck(BrowserManifoldFitting) {
     [41, -0.3],
     [42, -0.4],
   ]);
-  const plans = [];
+  const scorings = [];
+  const renders = [];
   const compiled = [];
   const runtime = {
     async tokenizeText(text) {
@@ -708,46 +709,16 @@ async function exactTemplateScoringCheck(BrowserManifoldFitting) {
       assert.ok(ids, `unexpected tokenizer input ${JSON.stringify(text)}`);
       return [...ids];
     },
-    async streamGeneration(plan) {
-      plans.push(plan);
-      const forced = plan.replay.forcedPrefixTokenIds;
-      for (let index = 0; index < forced.length; index += 1) {
-        const tokenId = forced[index];
-        await plan.onRawToken({
-          text: `#${tokenId}`,
-          tokenId,
-          logprob: logprobs.get(tokenId) ?? -1,
-          rawIndex: index,
-          topAlts: null,
-          replayScore: {
-            emittedTokenId: tokenId,
-            sampledTokenId: 999,
-            forcedTokenId: tokenId,
-            requestedLogprobs: plan.replay.scoreTokenIds.map((requested) => ({
-              tokenId: requested,
-              logprob: logprobs.get(requested) ?? -10,
-            })),
-            argmax: { tokenId: 999, logprob: -0.01 },
-            topLogprobs: [{ tokenId: 999, logprob: -0.01 }],
-          },
-        });
-      }
-      return {
-        text: "",
-        thinkingText: null,
-        tokens: forced.length,
-        finishReason: "length",
-        usage: {
-          promptTokens: 1,
-          completionTokens: forced.length,
-          totalTokens: forced.length + 1,
-        },
-        meanLogprob: null,
-        meanSurprise: null,
-        prefillTokensPerSecond: null,
-        decodeTokensPerSecond: null,
-      };
+    async renderScoringContext(input) {
+      renders.push(input);
+      return [1, 2];
     },
+    async scoreSequences(request) {
+      scorings.push(request);
+      return request.sequences.map((sequence, index) =>
+        sequence.slice(request.cuts[index]).map((tokenId) => logprobs.get(tokenId) ?? -10));
+    },
+    async streamGeneration() { throw new Error("template scoring is teacher-forced, not generated"); },
     async prepareCaptureRows() { throw new Error("unexpected capture preparation"); },
     async capturePreparedRow() { throw new Error("unexpected capture"); },
   };
@@ -778,22 +749,14 @@ async function exactTemplateScoringCheck(BrowserManifoldFitting) {
   });
 
   assert.deepEqual(compiled, ["0.5 calm"]);
-  assert.deepEqual(plans.map((plan) => plan.replay.forcedPrefixTokenIds), [
-    [10, 21, 31],
-    [10, 22, 41, 42],
-  ]);
-  assert.deepEqual(plans.map((plan) => plan.replay.scoreTokenIds), [
-    [21, 31],
-    [22, 41, 42],
-  ]);
-  assert.equal(plans.every((plan) =>
-    plan.generationSeat === "assistant" &&
-    plan.sampling.temperature === 1 &&
-    plan.sampling.top_p === 1 &&
-    plan.sampling.top_k === 0 &&
-    plan.thinking === undefined &&
-    plan.steeringExpression === "0.5 calm"
-  ), true);
+  // Native `choice_sequences`: the context's render, then `prefix + choice` tokenized after it,
+  // each candidate's span from where it parts from the prefix; one scoring call per context under
+  // the compiled steering.
+  assert.deepEqual(renders, [{ kind: "chat", messages: [{ role: "user", content: "Complete the sentence." }] }]);
+  assert.equal(scorings.length, 1);
+  assert.deepEqual(scorings[0].sequences, [[1, 2, 10, 21, 31], [1, 2, 10, 22, 41, 42]]);
+  assert.deepEqual(scorings[0].cuts, [3, 3]);
+  assert.deepEqual(scorings[0].hookProgram, { hookAbi: "post-block-residual-v4" });
   const [monday, tuesday] = result.contexts[0].choices;
   assert.deepEqual(
     [monday.n_tokens, monday.sum_logprob, monday.mean_logprob],
