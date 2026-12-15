@@ -56,7 +56,9 @@ export class ForwardRows {
     readonly raw: Readonly<Record<string, TensorReadPort>>,
   ) {}
 
-  /** The rows of `layers` (copied: a readback's buffer belongs to its forward). */
+  /** The rows of `layers`, held as views of the readbacks: melatonin hands every forward fresh
+   *  arrays (its wasm copies each read out of the staging buffer), so no later forward reuses
+   *  them. */
   static from(reads: Readonly<Record<string, TensorReadPort>>, layers: Iterable<number>): ForwardRows {
     const rows = new Map<number, Float32Array>();
     for (const layer of layers) {
@@ -68,7 +70,7 @@ export class ForwardRows {
           recoverable: false,
         });
       }
-      rows.set(layer, Float32Array.from(lastRow(read)));
+      rows.set(layer, lastRow(read));
     }
     return new ForwardRows(rows, reads);
   }
