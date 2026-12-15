@@ -1,0 +1,243 @@
+"""Native drowse composing the app check's steering over a hosted core pack.
+
+    python browser-runtime/melatonin_app_compile_reference.py --repo MODEL_DIR --core CORE_PACK_DIR \
+        --context 2048 --fingerprint LEGACY_RUNTIME_IDENTITY --out OUT.json [--chat] EXPR...
+
+The app (webui/scripts/melatonin-app-check.mjs --compile) composes each expression with the
+browser's core-pack compiler; this script composes the same expressions with native drowse over
+the same inputs, so the two Program JSON documents can be compared:
+
+* the core pack's manifold archives for the context are extracted into a scratch DROWSE_HOME (their
+  fitted pairs are the ones the browser reads);
+* the pack's neutral whitener (low-rank factors) becomes native's resident whitener and neutral
+  means exactly as drowse-core's ``Whitener::from_low_rank`` builds it (pseudo rows
+  ``sqrt(rank * eigenvalue) * basis`` in fp32, the pack's ridge);
+* the model is the ``mlc_q4_torch`` fp32 oracle over the same q4 weights, its loaded-weights
+  fingerprint set to the lock's legacy runtime identity (the identity the pack's fits were
+  stamped with), so the fits load as current.
+
+Each expression is then composed (``session.steering``) and, unless ``--no-decode``, decoded
+greedily on the oracle, beside one unsteered decode. Nothing here writes outside --home.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import pathlib
+import sys
+import time
+import zipfile
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--repo", type=pathlib.Path, required=True)
+parser.add_argument("--core", type=pathlib.Path, required=True)
+parser.add_argument("--context", type=int, required=True)
+parser.add_argument("--fingerprint", required=True)
+parser.add_argument("--home", type=pathlib.Path, required=True)
+parser.add_argument("--out", type=pathlib.Path, required=True)
+parser.add_argument("--chat", action="store_true")
+parser.add_argument("--prompt", default="Write one sentence about the sea.")
+parser.add_argument("--max-tokens", type=int, default=24)
+parser.add_argument("--probe", default=None, help="SELECTOR:NAME attached before composing")
+parser.add_argument("--no-decode", action="store_true")
+parser.add_argument("expressions", nargs="+")
+args = parser.parse_args()
+
+args.home.mkdir(parents=True, exist_ok=True)
+os.environ["DROWSE_HOME"] = str(args.home.resolve())
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from safetensors.numpy import load_file  # noqa: E402
+
+import mlc_q4_torch  # noqa: E402
+from drowse import _core  # noqa: E402
+from drowse.generation.sampling import SamplingConfig  # noqa: E402
+from drowse.geometry.whitener import LayerWhitener  # noqa: E402
+from drowse.model import fingerprint as fingerprint_module  # noqa: E402
+from drowse.session.neutral import NeutralBaseline  # noqa: E402
+from drowse.session.session import DrowseSession  # noqa: E402
+from drowse.store.bundled import materialize_bundled_artifacts  # noqa: E402
+
+# The pack's manifolds, over whatever the bundle materialized under the same names.
+materialize_bundled_artifacts()
+model_ids = set()
+for archive in sorted((args.core / "manifolds" / str(args.context)).glob("*.drowse")):
+    with zipfile.ZipFile(archive) as bundle:
+        for name in bundle.namelist():
+            if not name.startswith("manifolds/"):
+                continue
+            target = args.home / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(bundle.read(name))
+            stem = pathlib.PurePosixPath(name).stem
+            if name.endswith(".safetensors") and stem.startswith("_z"):
+                encoded = stem[2:]
+                model_ids.add(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode())
+if len(model_ids) != 1:
+    raise SystemExit(f"the pack's fits name {sorted(model_ids)}, not one model")
+model_id = model_ids.pop()
+
+# The pack's whitener, as drowse-core's from_low_rank builds it.
+sidecar = json.loads((args.core / str(args.context) / "neutral-whitener.json").read_text())
+tensors = load_file(args.core / str(args.context) / "neutral-whitener.safetensors")
+centered, ridge, means = {}, {}, {}
+for layer in sidecar["layer_map"]:
+    eigenvalues = tensors[f"layer_{layer}.eigenvalues"].astype(np.float64)
+    basis = tensors[f"layer_{layer}.basis"].astype(np.float64)
+    if basis.shape[0] != eigenvalues.shape[0]:
+        basis = basis.T
+    centered[layer] = (np.sqrt(eigenvalues.shape[0] * eigenvalues)[:, None] * basis).astype(np.float32)
+    ridge[layer] = float(sidecar["ridge_per_layer"][str(layer)])
+    means[layer] = tensors[f"layer_{layer}.mean"].astype(np.float32).reshape(-1)
+whitener = LayerWhitener(_core.Whitener.from_factors(centered, ridge, means))
+neutral_means = {layer: torch.from_numpy(mean.copy()) for layer, mean in means.items()}
+
+started = time.time()
+model = mlc_q4_torch.build_transformers_model(args.repo).float().eval()
+for parent in list(model.modules()):
+    for child_name, child in list(parent.named_children()):
+        if isinstance(child, mlc_q4_torch.MlcLinear) and child.output_dtype is None:
+            linear = torch.nn.Linear(child.weight.shape[1], child.weight.shape[0], bias=child.bias is not None)
+            linear.weight, linear.bias = child.weight, child.bias
+            setattr(parent, child_name, linear)
+model.config._name_or_path = model_id
+base = getattr(model, "_orig_mod", model)
+fingerprint_module._MODEL_FINGERPRINT_CACHE[base] = (
+    fingerprint_module._model_state_signature(base), model_id, args.fingerprint,
+)
+from transformers import AutoTokenizer  # noqa: E402
+
+tokenizer = AutoTokenizer.from_pretrained(str(args.repo))
+session = DrowseSession(model, tokenizer, probes=[])
+
+
+# The pack's neutral unit statistics (neuron and head means and scales), as native's UnitStats.
+from drowse.units.stats import LayerUnitStats, UnitStats  # noqa: E402
+
+statistics_sidecar = json.loads((args.core / "neutral-statistics.json").read_text())
+statistics = load_file(args.core / statistics_sidecar["tensor_file"])
+n_layers = int(statistics_sidecar["model_layer_count"])
+head_shape = statistics_sidecar["shapes"]["head_mean"]  # [layers, heads, head_dim]
+unit_stats = UnitStats(
+    layers={
+        layer: LayerUnitStats(
+            neuron_mean=torch.from_numpy(statistics["neuron_mean"].reshape(n_layers, -1)[layer].copy()),
+            neuron_scale=torch.from_numpy(statistics["neuron_scale"].reshape(n_layers, 2, -1)[layer].copy()),
+            head_mean=torch.from_numpy(statistics["head_mean"].reshape(head_shape)[layer].copy()),
+            head_scale=torch.from_numpy(statistics["head_scale"].reshape(n_layers, -1)[layer].copy()),
+        )
+        for layer in range(n_layers)
+    },
+    n_documents=int(statistics_sidecar["n_documents"]),
+)
+
+report = {}
+
+
+class PackNeutral(NeutralBaseline):
+    """The pack's whitener and means in place of a neutral capture."""
+
+    def ensure(self, *_args, **_kwargs):
+        return None
+
+    def require_means(self):
+        return neutral_means
+
+    @property
+    def means(self):
+        return neutral_means
+
+    @property
+    def resident_whitener(self):
+        return whitener
+
+
+    def whitener(self, *_args, **_kwargs):
+        return whitener
+
+    @property
+    def unit_stats(self):
+        return unit_stats
+
+    @property
+    def units_unavailable(self):
+        return None
+
+
+session._neutral.__class__ = PackNeutral
+# The geometry instrument took the neutral's bound `whitener` at construction.
+session._geometry_instrument._ensure_whitener = lambda: whitener
+session._geometry_instrument.adopt_whitener(whitener)
+
+# The pack's fits were captured by the browser fitter, whose capture render (and so capture_sha256)
+# is its own; the composer is what is compared here, so a fit's recorded capture stands.
+import dataclasses  # noqa: E402
+
+import drowse.fit.pipeline as pipeline_module  # noqa: E402
+
+pack_captures = {}
+for pair in (args.home / "manifolds").glob("*/*/_z*.json"):
+    pack_captures[pair.parent.name] = json.loads(pair.read_text())["capture_sha256"]
+native_capture_identity = pipeline_module.prepare_manifold_capture_identity
+
+
+def pack_capture_identity(binding, folder, live_fingerprint, *rest, **kwargs):
+    native = native_capture_identity(binding, folder, live_fingerprint, *rest, **kwargs)
+    recorded = pack_captures.get(folder.name)
+    if recorded is not None and recorded != native.capture_sha256:
+        report.setdefault("capture_overrides", {})[folder.name] = native.capture_sha256
+        return dataclasses.replace(native, capture_sha256=recorded)
+    return native
+
+
+pipeline_module.prepare_manifold_capture_identity = pack_capture_identity
+report |= {"model_id": model_id, "fingerprint": args.fingerprint, "build_s": round(time.time() - started, 1), "cases": []}
+if args.probe:
+    selector, name = args.probe.split(":")
+    report["probe"] = session._roster.attach(selector, as_name=name)
+
+
+def decode():
+    """Greedy tokens, text, and each step's top-20 (id, logprob) from the model's own logits
+    (drowse reports a greedy token's logprob under the one-token support, 0), so a divergence from
+    the app can be told apart as a near tie or not."""
+    sampling = SamplingConfig(temperature=0, max_tokens=args.max_tokens)
+    kwargs = {"raw": not args.chat, "stateless": True, "sampling": sampling}
+    if args.chat:
+        kwargs["thinking"] = False
+    steps = []
+
+    def top(_module, _args, _kwargs, out):
+        logprobs = torch.log_softmax(out.logits[0, -1].detach().float(), dim=-1)
+        values, ids = logprobs.topk(20)
+        steps.append([[int(i), round(float(v), 4)] for i, v in zip(ids, values)])
+
+    handle = model.register_forward_hook(top, with_kwargs=True)
+    try:
+        result = session.generate(args.prompt, **kwargs)
+    finally:
+        handle.remove()
+    return [int(t) for t in result.first.tokens], result.first.text, steps
+
+
+if not args.no_decode:
+    tokens, text, steps = decode()
+    report["unsteered"] = {"tokens": tokens, "text": text, "steps": steps}
+for expression in args.expressions:
+    case = {"expr": expression}
+    try:
+        with session.steering(expression):
+            program = session._steering.plan.program
+            case["program_json"] = None if program is None else program.to_json()
+            if not args.no_decode:
+                case["tokens"], case["text"], case["steps"] = decode()
+    except Exception as error:  # noqa: BLE001 - recorded per case
+        case["error"] = f"{type(error).__name__}: {error}"[:600]
+    report["cases"].append(case)
+    print(json.dumps({key: value for key, value in case.items() if key not in ("program_json", "steps")})[:400], flush=True)
+args.out.write_text(json.dumps(report, indent=1))

@@ -37,6 +37,7 @@
     "test:chat-backups": "node ./scripts/base-model-ui.test.mjs && node ./scripts/persistence-lifecycle.test.mjs && node ./scripts/hosted-home.test.mjs && node --test ./scripts/legacy-chats.test.mjs",
     "test:lifecycles": "node ./scripts/rack-fitting.test.mjs",
     "check": "svelte-check --tsconfig ./tsconfig.json && node ./scripts/check-theme.mjs && node ./scripts/check-runtime-boundary.mjs && npm run test:entry && npm run test:theme && npm run test:interface-policy && npm run test:chat-backups && npm run test:lifecycles && npm run test:metadata && npm run test:webmcp",
+    "check:browser-app": "node ./scripts/melatonin-app-check.mjs",
     "check:hosted": "node ./scripts/check-runtime-lock.mjs && node ./scripts/hosted-tools.test.mjs && node ./scripts/prepare-hosted-candidate-lock.test.mjs && node ./scripts/capture-hosted-residuals.test.mjs && npm run test:preflight-tools && npm run test:release-tools && node ./scripts/hosted-dependency-cache.test.mjs",
     "check:theme": "node ./scripts/check-theme.mjs",
     "test:entry": "node ./scripts/build-error-lifecycle.test.mjs && node ./scripts/entry-experience.test.mjs && node ./scripts/update-reminder.test.mjs && node ./scripts/chunk-recovery.test.mjs && node ./scripts/recorded-demo.test.mjs && node ./scripts/not-found-recording.test.mjs && node ./scripts/landing-models.test.mjs && node ./scripts/format-bytes.test.mjs",

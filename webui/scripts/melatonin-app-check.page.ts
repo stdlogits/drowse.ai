@@ -1,0 +1,309 @@
+// The app-path check's page: one catalog model loaded through the app's own backend
+// (`createMelatoninBrowserModelBackend` over the lazily imported melatonin module), with the
+// variant's verified files, its required core pack and its R-lens pack as the worker would hand
+// them over, then driven through the requests the UI sends. Files are served by
+// melatonin-app-check.mjs; nothing here touches the network beyond that origin.
+
+import type {
+  CatalogFile,
+  CatalogInstrumentPack,
+  CatalogModel,
+  ModelVariant,
+  RuntimeProgressEvent,
+  RuntimeServiceRequest,
+} from "@stdlogits/drowse/webui/lib/runtime/contracts";
+import type { WSServerMessage, WSSubmitRequest } from "@stdlogits/drowse/webui/lib/types";
+import type { ActivationSpool } from "../src/hosted/fitting/activationSpool";
+import { createMelatoninBrowserModelBackend } from "../src/hosted/runtime/browserModelBackend";
+import type { BrowserManifoldArtifactPort } from "../src/hosted/runtime/browserManifoldFitting";
+import type { BrowserModelArtifact, BrowserModelLoadRequest } from "../src/hosted/runtime/modelBackend";
+import { packInstallFiles } from "../src/hosted/runtime/optionalPackCompatibility";
+
+export interface AppCheckSettings {
+  readonly model: CatalogModel;
+  readonly base: string;
+  readonly prefillChunkSize: number | null;
+  readonly legacyRuntimeIdentitySha256: string | null;
+  readonly maxTokens: number;
+  readonly prompt: string;
+  /** Extra expressions to try besides the ones picked from the core pack. */
+  readonly expressions: readonly string[];
+  /** Run only `expressions` (with `probe` attached), not the ones picked from the core pack. */
+  readonly onlyExpressions?: boolean;
+  readonly probe?: { selector: string; name: string } | null;
+}
+
+interface Outcome {
+  ok: boolean;
+  code?: string;
+  status?: number;
+  message?: string;
+}
+
+/** The local manifold repository: empty (no user-fitted manifolds). */
+const emptyRepository: BrowserManifoldArtifactPort = {
+  async request(request) {
+    if (request.service === "manifolds" && request.method === "drowseArchiveList") return { packs: [] };
+    throw Object.assign(new Error(`app check repository: ${request.service}.${request.method}`), {
+      code: "ARTIFACT_REPOSITORY_INVALID", status: 409, recoverable: true,
+    });
+  },
+};
+
+async function fetchArtifact(base: string, kind: string, manifest: CatalogFile): Promise<BrowserModelArtifact> {
+  const response = await fetch(`${base}/${kind}/${manifest.path}`);
+  if (!response.ok) throw new Error(`${kind}/${manifest.path}: HTTP ${response.status}`);
+  const blob = await response.blob();
+  if (blob.size !== manifest.bytes) throw new Error(`${manifest.path}: ${blob.size} bytes, catalog says ${manifest.bytes}`);
+  return { manifest, file: new File([blob], manifest.path.split("/").at(-1)!) };
+}
+
+function failure(error: unknown): Outcome {
+  const value = error as { code?: string; status?: number; message?: string };
+  return { ok: false, code: value?.code, status: value?.status, message: String(value?.message ?? error).slice(0, 300) };
+}
+
+export async function check(settings: AppCheckSettings): Promise<Record<string, unknown>> {
+  const report: Record<string, unknown> = { model: settings.model.id };
+  const variant: ModelVariant = settings.model.variants[0];
+  const contextTokens = variant.contextProfiles[0].contextTokens;
+  const core = variant.packs.find((pack) => pack.kind === "core" && pack.required)!;
+  const jlens = variant.packs.find((pack) => pack.kind === "jlens" &&
+    pack.compatibleContextBindingSha256.includes(variant.contextProfiles[0].bindingSha256));
+
+  const fetchStart = performance.now();
+  const artifacts: BrowserModelArtifact[] = [];
+  for (const manifest of variant.files) artifacts.push(await fetchArtifact(settings.base, "model", manifest));
+  for (const manifest of core.files) artifacts.push(await fetchArtifact(settings.base, "core", manifest));
+  const optionalPacks = [];
+  if (jlens !== undefined) {
+    const installed = [];
+    for (const manifest of packInstallFiles(jlens, variant)) installed.push(await fetchArtifact(settings.base, "jlens", manifest));
+    optionalPacks.push({
+      pack: jlens as CatalogInstrumentPack,
+      artifacts: installed,
+      fetchFile: async (manifest: CatalogFile) => (await fetchArtifact(settings.base, "jlens", manifest)).file,
+    });
+  }
+  report.fetchMs = Math.round(performance.now() - fetchStart);
+
+  const melatonin = await import("../src/hosted/runtime/melatonin/melatoninBackend");
+  const backend = createMelatoninBrowserModelBackend(melatonin, emptyRepository);
+  const progress: string[] = [];
+  const deviceLost: unknown[] = [];
+  const request: BrowserModelLoadRequest = {
+    model: settings.model,
+    variant,
+    requiredCorePack: core,
+    contextTokens,
+    adapter: null,
+    artifacts,
+    optionalPacks,
+    activationSpool: {} as ActivationSpool,
+    signal: new AbortController().signal,
+    prefillChunkSize: settings.prefillChunkSize,
+    legacyRuntimeIdentitySha256: settings.legacyRuntimeIdentitySha256,
+    onProgress: (event: RuntimeProgressEvent) => {
+      const phase = (event as { data?: { phase?: string } }).data?.phase;
+      if (phase && progress.at(-1) !== phase) progress.push(phase);
+    },
+    onDeviceLost: (failure) => deviceLost.push(failure),
+  };
+  const loadStart = performance.now();
+  await backend.load(request);
+  report.loadMs = Math.round(performance.now() - loadStart);
+  report.loadPhases = progress;
+
+  const signal = new AbortController().signal;
+  const ask = (service: string, method: string, args: unknown[] = []) =>
+    backend.request({ service, method, args } as RuntimeServiceRequest, () => undefined, signal);
+  const attempt = async (service: string, method: string, args: unknown[] = []): Promise<Outcome & { value?: unknown }> => {
+    try {
+      return { ok: true, value: await ask(service, method, args) };
+    } catch (error) {
+      return failure(error);
+    }
+  };
+
+  const session = await ask("sessions", "get", ["default"]) as Record<string, unknown>;
+  report.session = {
+    dtype: session.dtype, isBase: session.is_base_model, thinking: session.supports_thinking,
+    instruments: (session.instruments as { family: string; live?: { enabled: boolean }; capabilities?: Record<string, unknown> }[] | undefined)
+      ?.map((row) => `${row.family}${row.live?.enabled ? "+live" : ""}`),
+  };
+  const manifolds = (await ask("manifolds", "list") as {
+    manifolds: { namespace: string; name: string; node_labels: string[]; node_count: number; fit_mode: string; intrinsic_dim: number }[];
+  }).manifolds;
+  const profiles = (await ask("profiles", "list") as { profiles: { name: string }[] }).profiles;
+  report.manifolds = manifolds.length;
+  report.profiles = profiles.length;
+
+  // A two-pole manifold drives the vector, the pole and the probe; a one-node one the ablation.
+  const twoPole = manifolds.find((entry) => entry.node_count === 2) ?? manifolds[0];
+  const oneNode = manifolds.find((entry) => entry.node_count === 1);
+  const curved = manifolds.find((entry) => entry.fit_mode !== "pca" || entry.intrinsic_dim > 1 || entry.node_count > 2);
+  report.picked = {
+    twoPole: `${twoPole.namespace}/${twoPole.name}`, labels: twoPole.node_labels,
+    oneNode: oneNode?.node_labels ?? null, curved: curved === undefined ? null : `${curved.name} (${curved.fit_mode}, ${curved.node_count} nodes)`,
+  };
+
+  const probe = await attempt("probes", "attach", [{
+    selector: settings.probe?.selector ?? twoPole.name, name: settings.probe?.name ?? "app-check",
+  }]);
+  const geometry = probe.ok ? await attempt("probes", "geometry", ["app-check"]) : null;
+  report.probe = {
+    attach: probe.ok ? "ok" : probe,
+    geometry: geometry === null ? null : geometry.ok
+      ? Object.keys(geometry.value as Record<string, unknown>).slice(0, 8)
+      : geometry,
+  };
+
+  const base = session.is_base_model === true;
+  const submit = async (steering: string | null) => {
+    const events: WSServerMessage[] = [];
+    const body: WSSubmitRequest = {
+      type: "submit",
+      text: settings.prompt,
+      authored_role: "user",
+      generated_role: "assistant",
+      ...(base ? { raw: true } : {}),
+      steering,
+      thinking: false,
+      sampling: { temperature: 0, max_tokens: settings.maxTokens, return_top_k: 5 },
+    };
+    const started = performance.now();
+    try {
+      const performanceResult = await backend.generate(body, (event) => { events.push(event); });
+      const tokens = events.filter((event) => event.type === "token");
+      const done = events.findLast((event) => event.type === "done") as Record<string, unknown> | undefined;
+      const error = events.find((event) => event.type === "error") as Record<string, unknown> | undefined;
+      const text = tokens.map((event) => {
+        const value = event as unknown as { text?: string; data?: { text?: string } };
+        return value.data?.text ?? value.text ?? "";
+      }).join("");
+      const measurementKeys = [
+        ...Object.keys(done ?? {}),
+        ...Object.keys((tokens.at(-1) as unknown as { data?: object })?.data ?? tokens.at(-1) ?? {}).map((key) => `token.${key}`),
+      ];
+      return {
+        ok: error === undefined,
+        steering,
+        text,
+        tokens: tokens.length,
+        ids: tokens.map((event) => (event as unknown as { token_id: number }).token_id),
+        // Each token's logprob and its runners-up, to tell a near-tie flip from a real divergence.
+        alts: tokens.map((event) => {
+          const value = event as unknown as { logprob: number; top_alts: { token_id?: number; id?: number; logprob: number }[] | null };
+          return [value.logprob, ...(value.top_alts ?? []).slice(0, 5).map((alt) => [alt.token_id ?? alt.id, alt.logprob])];
+        }),
+        ms: Math.round(performance.now() - started),
+        decodeTokPerS: performanceResult?.decodeTokensPerSecond ?? null,
+        prefillTokPerS: performanceResult?.prefillTokensPerSecond ?? null,
+        measurementKeys,
+        usage: (done as { result?: { usage?: unknown } } | undefined)?.result?.usage ?? null,
+        probeScore: probeScore(tokens.at(-1) as unknown as Record<string, unknown> | undefined),
+        ...(error === undefined ? {} : { error: JSON.stringify(error).slice(0, 300) }),
+      };
+    } catch (error) {
+      return { steering, ...failure(error) };
+    }
+  };
+
+  const unsteered = await submit(null);
+  report.unsteered = unsteered;
+  const tree = await ask("tree", "get") as { nodes: { id: string }[] };
+  // The rendered prompt as the loom recorded it (its usage) beside the last reply's token ids.
+  report.promptUsage = (unsteered as { usage?: unknown }).usage ?? null;
+  report.treeNodes = (tree.nodes as unknown as Record<string, unknown>[]).map((node) =>
+    Object.fromEntries(Object.entries(node).filter(([key]) => /role|token|prompt|text/u.test(key)).map(([key, value]) => [key, JSON.stringify(value).slice(0, 400)])));
+  const lastNode = tree.nodes.at(-1)!.id;
+  const [pole0, pole1] = twoPole.node_labels;
+  const expressions = settings.onlyExpressions ? [...settings.expressions] : [
+    `0.8 ${twoPole.name}`,
+    `0.8 ${pole1}`,
+    ...(oneNode === undefined ? [] : [`!${oneNode.node_labels[0]}`]),
+    `0.8 ${pole0}@when:neuron/L4n10>0.05`,
+    `0.8 ${pole1}@when:head/L2h0>0.5`,
+    `0.8 ${pole0}@first:8`,
+    ...(jlens === undefined ? [] : ["0.5 jlens/ocean"]),
+    ...(curved === undefined ? [] : [`0.6 ${curved.name}`]),
+    ...settings.expressions,
+  ];
+  const steered = [];
+  for (const expression of expressions) {
+    const result = await submit(expression);
+    // The program the backend runs for it (its private compile: unit writes and jlens directions
+    // read off the loaded model first), for compile parity against native.
+    let program: Record<string, unknown> = {};
+    if (settings.onlyExpressions) {
+      try {
+        const compiled = await (backend as unknown as {
+          compile(expression: string): Promise<{ program: { toJson(): string } | null; unitGates: Map<string, unknown> }>;
+        }).compile(expression);
+        program = { program_json: compiled.program?.toJson() ?? null, unitGates: [...compiled.unitGates.keys()] };
+      } catch (error) {
+        program = { compileError: failure(error) };
+      }
+    }
+    steered.push({ ...result, ...program, differs: "text" in result ? result.text !== unsteered.text : null });
+  }
+  report.steered = steered;
+
+  report.refusals = {
+    units: await attempt("instruments", "unitTop", ["neuron/L0n0"]),
+    lensLive: await attempt("instruments", "setLive", ["lens", { enabled: true }]),
+    lensReadout: await attempt("instruments", "tokenReadout", ["lens", lastNode, 0, { topK: 1, layers: "all" }]),
+  };
+  report.deviceLost = deviceLost;
+  await backend.unload();
+  report.afterUnload = await attempt("sessions", "get", ["default"]);
+  return report;
+}
+
+/** The attached probe's reading on the last generated token, if the done event carries one. */
+function probeScore(done: Record<string, unknown> | undefined): unknown {
+  if (done === undefined) return null;
+  const text = JSON.stringify(done);
+  const at = text.indexOf("app-check");
+  return at < 0 ? null : text.slice(Math.max(0, at - 40), at + 160);
+}
+
+/** The core-pack compiler alone (no model, no device): each expression composed for melatonin as
+ *  the backend composes it, with `probe` attached first, as drowse-core Program JSON. */
+export async function compile(settings: AppCheckSettings & { probe: { selector: string; name: string } | null }) {
+  const variant: ModelVariant = settings.model.variants[0];
+  const core = variant.packs.find((pack) => pack.kind === "core" && pack.required)!;
+  const artifacts: BrowserModelArtifact[] = [];
+  for (const manifest of core.files) artifacts.push(await fetchArtifact(settings.base, "core", manifest));
+  const { BrowserFeasibilityCorePackCompiler } = await import("../src/hosted/runtime/browserCorePack");
+  const compiler = await BrowserFeasibilityCorePackCompiler.load({
+    model: settings.model,
+    variant,
+    requiredCorePack: core,
+    contextTokens: variant.contextProfiles[0].contextTokens,
+    adapter: null,
+    artifacts,
+    optionalPacks: [],
+    activationSpool: {} as ActivationSpool,
+    signal: new AbortController().signal,
+    prefillChunkSize: settings.prefillChunkSize,
+    legacyRuntimeIdentitySha256: settings.legacyRuntimeIdentitySha256,
+    onDeviceLost: () => undefined,
+  });
+  if (settings.probe !== null) compiler.attachProbe({ selector: settings.probe.selector, name: settings.probe.name });
+  const cases = [];
+  for (const expression of settings.expressions) {
+    try {
+      const steering = compiler.compileMelatonin(expression);
+      cases.push({
+        expr: expression,
+        program_json: steering.program?.toJson() ?? null,
+        residualGates: [...steering.residualGates.keys()],
+        unitGates: [...steering.unitGates.keys()],
+      });
+    } catch (error) {
+      cases.push({ expr: expression, error: failure(error) });
+    }
+  }
+  return { model: settings.model.id, cases };
+}
