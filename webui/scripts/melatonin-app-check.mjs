@@ -10,8 +10,10 @@
 // (createMelatoninBrowserModelBackend: melatonin, the core pack compiler, the instrument runtime)
 // with the verified files, the required core pack and the R-lens pack, and drives the requests
 // the UI sends: session, manifolds, profiles, a geometry probe, unsteered and steered greedy
-// submits, and the requests melatonin refuses (units, live lens). Needs the models on disk and a
-// WebGPU adapter; it is not part of CI.
+// submits, a token fork, a position-spanned submit, the units room (token anatomy unsteered and
+// steered, unit top and read), and the requests melatonin refuses (unit activity until drowse's
+// replay reducers land, live lens). Needs the models on disk and a WebGPU adapter; it is not
+// part of CI.
 
 import { generateKeyPairSync, sign } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -174,6 +176,14 @@ try {
     report.models.push(result);
     print(result);
     if (result.error || !result.unsteered?.ok || !result.steered?.some((item) => item.ok && item.differs)) failed = true;
+    // A fork keeps its prefix and lands on its alternative; the spanned submit runs; on a model
+    // with unit sites the units room answers (a model without them refuses as native does, and
+    // a unit read without an S-lens pack asks for one).
+    if (result.fork && !(result.fork.ok && result.fork.prefixKept && result.fork.altAt)) failed = true;
+    if (result.spanned && !result.spanned.ok) failed = true;
+    const unitsRefused = (outcome) => !outcome.ok && (
+      (outcome.status === 422 && outcome.code === "UnsupportedBlockError") || outcome.code === "SLENS_PACK_UNAVAILABLE");
+    if (result.units && Object.values(result.units).some((outcome) => outcome !== null && !outcome.ok && !unitsRefused(outcome))) failed = true;
   }
 } finally {
   await browser.close();
@@ -202,6 +212,25 @@ function print(result) {
     console.log(
       `  ${item.steering}: ${item.ok ? `${rate(item.decodeTokPerS)} tok/s, ${item.differs ? "differs" : "SAME"}: ${JSON.stringify(item.text)}` : `${item.code}: ${item.message}`}`,
     );
+  }
+  if (result.fork) {
+    const fork = result.fork;
+    console.log(
+      `  fork at ${fork.at} onto ${fork.alt}: ${fork.ok ? `prefix ${fork.prefixKept ? "kept" : "LOST"}, alternative ${fork.altAt ? "placed" : "MISSING"}: ${JSON.stringify(fork.text)}` : `${fork.code}: ${fork.message}`}`,
+    );
+  }
+  if (result.spanned) {
+    const item = result.spanned;
+    console.log(`  ${item.steering} over [0, 4): ${item.ok ? JSON.stringify(item.text) : `${item.code}: ${item.message}`}`);
+  }
+  for (const [name, outcome] of Object.entries(result.units ?? {})) {
+    if (outcome === null) continue;
+    if (!outcome.ok) {
+      console.log(`  units ${name}: ${outcome.status} ${outcome.code}: ${outcome.message}`);
+      continue;
+    }
+    const value = outcome.value === undefined ? outcome : outcome.value;
+    console.log(`  units ${name}: ${JSON.stringify(value).slice(0, 360)}`);
   }
   for (const [name, outcome] of Object.entries(result.refusals)) {
     console.log(`  refusal ${name}: ${outcome.ok ? "ANSWERED" : `${outcome.status} ${outcome.code}: ${outcome.message}`}`);

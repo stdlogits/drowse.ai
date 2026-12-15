@@ -1,7 +1,8 @@
 // The app-path check's page: one catalog model loaded through the app's own backend
 // (`createMelatoninBrowserModelBackend` over the lazily imported melatonin module), with the
 // variant's verified files, its required core pack and its R-lens pack as the worker would hand
-// them over, then driven through the requests the UI sends. Files are served by
+// them over, then driven through the requests the UI sends (submits steered and spanned, a token
+// fork, the units room). Files are served by
 // melatonin-app-check.mjs; nothing here touches the network beyond that origin.
 
 import type {
@@ -12,7 +13,7 @@ import type {
   RuntimeProgressEvent,
   RuntimeServiceRequest,
 } from "@stdlogits/drowse/webui/lib/runtime/contracts";
-import type { WSServerMessage, WSSubmitRequest } from "@stdlogits/drowse/webui/lib/types";
+import type { WSGenerateRequest, WSServerMessage, WSSubmitRequest } from "@stdlogits/drowse/webui/lib/types";
 import type { ActivationSpool } from "../src/hosted/fitting/activationSpool";
 import { createMelatoninBrowserModelBackend } from "../src/hosted/runtime/browserModelBackend";
 import type { BrowserManifoldArtifactPort } from "../src/hosted/runtime/browserManifoldFitting";
@@ -162,9 +163,9 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
   // Every case starts its own conversation under the tree's root: a submit continues the active
   // node otherwise, and case k's prompt would carry the k earlier exchanges.
   const rootId = (await ask("tree", "get") as { root_id: string }).root_id;
-  const submit = async (steering: string | null) => {
+  const submit = async (steering: string | null, extra: Partial<WSSubmitRequest> | WSGenerateRequest = {}) => {
     const events: WSServerMessage[] = [];
-    const body: WSSubmitRequest = {
+    const body: WSSubmitRequest | WSGenerateRequest = (extra as WSGenerateRequest).type === "generate" ? extra as WSGenerateRequest : {
       type: "submit",
       parent_node_id: rootId,
       text: settings.prompt,
@@ -174,6 +175,7 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
       steering,
       thinking: false,
       sampling: { temperature: 0, max_tokens: settings.maxTokens, return_top_k: 5 },
+      ...extra,
     };
     const started = performance.now();
     try {
@@ -206,6 +208,7 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
         measurementKeys,
         usage: (done as { result?: { usage?: unknown } } | undefined)?.result?.usage ?? null,
         probeScore: probeScore(tokens.at(-1) as unknown as Record<string, unknown> | undefined),
+        nodeId: (await ask("tree", "get") as { nodes: { id: string }[] }).nodes.at(-1)?.id ?? null,
         ...(error === undefined ? {} : { error: JSON.stringify(error).slice(0, 300) }),
       };
     } catch (error) {
@@ -253,8 +256,70 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
   }
   report.steered = steered;
 
+  // A token fork at the fourth generated token onto another token (a greedy reply carries no
+  // runner-up: the first steered reply's token there, or the unsteered reply's next one), which
+  // replays the kept prefix forced, and the first steered expression spanned over the prompt's
+  // first tokens.
+  const unsteeredIds = (unsteered as { ids?: number[] }).ids ?? [];
+  const forkAt = Math.min(3, Math.max(0, unsteeredIds.length - 2));
+  const steeredIds = steered.map((item) => (item as { ids?: number[] }).ids ?? []);
+  const runnerUp = steeredIds.map((ids) => ids[forkAt]).find((id) => id !== undefined && id !== unsteeredIds[forkAt]) ??
+    unsteeredIds[forkAt + 1] ?? null;
+  if (runnerUp !== null && unsteeredIds.length > forkAt) {
+    const fork = await submit(null, {
+      type: "generate",
+      fork_node_id: lastNode,
+      fork_raw_index: forkAt,
+      fork_alt_token_id: runnerUp,
+      input: null,
+      thinking: false,
+      ...(base ? { raw: true } : {}),
+      sampling: { temperature: 0, max_tokens: settings.maxTokens, return_top_k: 5 },
+    });
+    // The fork streams from its alternative on; its node holds the kept prefix, the alternative,
+    // then its own continuation.
+    const nodes = (await ask("tree", "get") as { nodes: { id: string; raw_token_ids?: number[] | null }[] }).nodes;
+    const raw = (id: string | null) => nodes.find((node) => node.id === id)?.raw_token_ids ?? [];
+    const forked = raw((fork as { nodeId?: string | null }).nodeId ?? null);
+    const source = raw(lastNode);
+    report.fork = {
+      ...fork,
+      at: forkAt,
+      alt: runnerUp,
+      prefixKept: forked.length > forkAt && JSON.stringify(forked.slice(0, forkAt)) === JSON.stringify(source.slice(0, forkAt)),
+      altAt: forked[forkAt] === runnerUp && (fork as { ids?: number[] }).ids?.[0] === runnerUp,
+    };
+  }
+  report.spanned = await submit(expressions[1] ?? expressions[0], { position_spans: [[0, 4]] });
+
+  // The units room on the unsteered reply and on the first steered one (token anatomy with its
+  // attention patterns, the unit reads; a unit read needs an S-lens pack, which a catalog may not
+  // carry); unit activity refuses until drowse's replay reducers land.
+  const firstSteered = steered.find((item) => (item as { ok?: boolean }).ok && (item as { nodeId?: string }).nodeId);
+  const anatomyIndex = Math.min(2, Math.max(0, unsteeredIds.length - 1));
+  const anatomy = async (nodeId: string, steeredReplay: boolean) => {
+    const outcome = await attempt("instruments", "tokenAnatomy", [nodeId, anatomyIndex, { k: 4, units: 4, patterns: 2, steered: steeredReplay }]);
+    if (!outcome.ok) return outcome;
+    const record = (outcome.value as { measurements: { anatomy: Record<string, unknown> } }).measurements.anatomy;
+    const layers = record.layers as { reads_as: { tokens?: { token: string }[] } | null; neurons: unknown[]; heads: unknown[] }[];
+    const patterns = (record.patterns as { unit: string; weights: number[] }[] | null) ?? [];
+    return {
+      ok: true,
+      token: record.token,
+      layers: layers.length,
+      units: (record.units as { unit?: string; name?: string; value?: number; contribution?: number }[] | null)?.slice(0, 4) ?? null,
+      patterns: patterns.map((row) => ({ unit: row.unit, argmax: row.weights.indexOf(Math.max(...row.weights)), length: row.weights.length })),
+      lastReadsAs: JSON.stringify(layers.at(-1)?.reads_as ?? null).slice(0, 160),
+    };
+  };
+  report.units = {
+    anatomy: await anatomy(lastNode, false),
+    anatomySteered: firstSteered === undefined ? null : await anatomy((firstSteered as { nodeId: string }).nodeId, true),
+    top: await attempt("instruments", "unitTop", ["sea", { k: 4 }]),
+    read: await attempt("instruments", "unitRead", ["neuron/L0n0", { k: 4 }]),
+  };
   report.refusals = {
-    units: await attempt("instruments", "unitTop", ["neuron/L0n0"]),
+    activity: await attempt("instruments", "unitActivity", [lastNode, { units: ["neuron/L0n0"], top: 4 }]),
     lensLive: await attempt("instruments", "setLive", ["lens", { enabled: true }]),
     lensReadout: await attempt("instruments", "tokenReadout", ["lens", lastNode, 0, { topK: 1, layers: "all" }]),
   };
