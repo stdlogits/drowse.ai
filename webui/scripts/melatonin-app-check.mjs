@@ -219,12 +219,14 @@ try {
     print(result);
     if (result.error || !result.unsteered?.ok || !result.steered?.some((item) => item.ok && item.differs)) failed = true;
     // A fork keeps its prefix and lands on its alternative; the spanned submit runs; on a model
-    // with unit sites the units room answers (a model without them refuses as native does, and
-    // a unit read without an S-lens pack asks for one).
+    // with unit sites the units room answers (a model without them refuses as native does; a
+    // unit read without an installed S-lens pack asks for one, and on a model whose catalog
+    // ships none it says so).
     if (result.fork && !(result.fork.ok && result.fork.prefixKept && result.fork.altAt)) failed = true;
     if (result.spanned && !result.spanned.ok) failed = true;
     const unitsRefused = (outcome) => !outcome.ok && (
-      (outcome.status === 422 && outcome.code === "UnsupportedBlockError") || outcome.code === "SLENS_PACK_UNAVAILABLE");
+      (outcome.status === 422 && ["UnsupportedBlockError", "UNIT_READS_UNPUBLISHED"].includes(outcome.code))
+      || outcome.code === "SLENS_PACK_UNAVAILABLE");
     if (result.units && Object.values(result.units).some((outcome) => outcome !== null && !outcome.ok && !unitsRefused(outcome))) failed = true;
   }
 } finally {

@@ -125,6 +125,8 @@ export interface UnitsReadContext {
   readonly s: UnitsLens | null;
   /** The absent texts when no lens of a family is selected (native's instrument wording). */
   readonly noLens: { readonly R: string; readonly S: string };
+  /** False for a family whose pack the model's catalog entry does not ship (absent: both are). */
+  readonly lensPublished?: { readonly R: boolean; readonly S: boolean };
   /** The S embedding statistics, resident (loads with the S lens). */
   embeddings(): Promise<UnitsEmbeddings>;
   /** The neutral means a residual's S half centres on: `out` and `mid`, `[L, d]`. */

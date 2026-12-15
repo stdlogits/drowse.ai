@@ -681,7 +681,7 @@ export class BrowserInstrumentRuntime {
     if (family === "lens") readoutTopK(options.topK, BROWSER_EXACT_READOUT_TOP_K_CAPACITY);
     if (family === "sae" && options.layers !== undefined) replayLayersForFamily(family, options, []);
     if (family === "lens" && descriptor.jlens === null) {
-      throw new LensNotFittedError(noLensText("R", this.compiler.sessionModelId()));
+      throw new LensNotFittedError(noLensText("R", this.compiler.sessionModelId(), this.compiler.instrumentRegistry().offersPack("jlens")));
     }
     if (family === "sae" && descriptor.sae === null) throw saeNotLoaded(this.compiler.sessionModelId());
     if (family === "sae") {

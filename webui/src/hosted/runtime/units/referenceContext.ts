@@ -5,8 +5,10 @@ import type { DenseModelWeights } from "./denseModel";
 import type { LensBand, LensFamilyName, UnitsEmbeddings, UnitsLens, UnitsReadContext } from "./lensReads";
 
 /** The absent text for a lens family with no lens installed. Native's names CLI commands
- *  (`drowse lens fetch …`); the browser names the pack to install, in its own copy rules. */
-export function noLensText(family: LensFamilyName, modelId: string): string {
+ *  (`drowse lens fetch …`); the browser names the pack to install, in its own copy rules, or,
+ *  where the model's catalog entry ships no such pack (`published` false: GPT-2, Pythia), says so. */
+export function noLensText(family: LensFamilyName, modelId: string, published = true): string {
+  if (!published) return `${modelId} ships no ${family}-lens pack`;
   return family === "S"
     ? `no S-lens is installed for ${modelId} (install the model's S lens pack)`
     : `no R-family lens is selected for ${modelId} (install the model's R lens pack)`;

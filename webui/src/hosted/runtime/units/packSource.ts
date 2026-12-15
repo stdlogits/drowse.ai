@@ -32,6 +32,24 @@ function packError(code: string, message: string): Error & { code: string; statu
 }
 
 /**
+ * A unit's writes and reads on a model whose catalog entry ships none of the S-lens or units
+ * pack they read (GPT-2, Pythia): a 422 the dashboard shows as written, in place of "install
+ * the pack", which would send a person looking for a pack that does not exist. Null when both
+ * are offered (a missing install refuses as `packError`).
+ */
+export function unpublishedPacksError(packs: Pick<BrowserInstrumentRegistry, "offersPack" | "modelName">): Error | null {
+  const lens = packs.offersPack("slens") ? null : packs.offersPack("jlens") ? "S-lens" : "lens";
+  const units = packs.offersPack("units") ? null : "units";
+  const missing = [lens, units].filter((name) => name !== null);
+  if (missing.length === 0) return null;
+  const noun = missing.length === 2 ? `${missing[0]} or ${missing[1]} packs` : `${missing[0]} pack`;
+  return Object.assign(
+    new Error(`${packs.modelName} ships no ${noun}, so a unit's writes and reads aren't available on it. Its units' activity and steering still work.`),
+    { code: "UNIT_READS_UNPUBLISHED", status: 422, recoverable: false },
+  );
+}
+
+/**
  * `UnitsPackSource` over the session's compiler (`compiler()` is the current one: a manifold
  * refresh replaces it, the registry and core pack stay). `signal` aborts every read when the
  * model unloads.
@@ -44,7 +62,11 @@ export function compilerUnitsPackSource(
 ): UnitsPackSource {
   const registry = () => compiler().instrumentRegistry();
   let kept: { mask: Uint32Array; ids: Promise<Int32Array> } | null = null;
-  const embeddingStatistics = () => registry().embeddingStatistics(signal);
+  const embeddingStatistics = () => {
+    const packs = registry();
+    if (packs.lensIdentity("S") === null && !packs.offersPack("slens")) throw unpublishedPacksError(packs)!;
+    return packs.embeddingStatistics(signal);
+  };
   const neutral = async (): Promise<BrowserNeutralStatistics | null> => compiler().neutralStatistics(signal);
   const tensor = (stats: BrowserNeutralStatistics, name: string): Float32Array => {
     const value = stats.tensors.get(name);
@@ -73,8 +95,10 @@ export function compilerUnitsPackSource(
     };
   };
   const units = () => {
-    const descriptor = registry().unitsPack();
+    const packs = registry();
+    const descriptor = packs.unitsPack();
     if (descriptor === null) {
+      if (!packs.offersPack("units")) throw unpublishedPacksError(packs)!;
       throw packError("UNITS_PACK_UNAVAILABLE", "Install the units pack for this model to read neurons and heads");
     }
     return descriptor;
@@ -118,6 +142,7 @@ export function compilerUnitsPackSource(
       };
     },
     async layerArtifacts(layer, part): Promise<UnitLayerArtifacts> {
+      units();
       const tensors = await registry().unitsLayer(part, layer, signal);
       return new Map([...tensors].map(([name, value]) => [name, value.data]));
     },
@@ -131,6 +156,9 @@ export function compilerUnitsPackSource(
         energy += coordinate * coordinate;
       }
       return energy;
+    },
+    offersPack(kind) {
+      return registry().offersPack(kind);
     },
     async headKeptIds() {
       const descriptor = units();

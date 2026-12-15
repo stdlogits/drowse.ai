@@ -109,7 +109,9 @@ export async function tokenAnatomy(
   const headC = new Map<number, Float32Array>();
   const lens = context.r;
   if (lens === null) {
-    absent = "no R-family lens is selected: the units that pushed the token are read through it (fetch or fit one)";
+    absent = context.lensPublished?.R === false
+      ? `${context.noLens.R}, and the units that pushed the token are read through an R lens`
+      : "no R-family lens is selected: the units that pushed the token are read through it (fetch or fit one)";
   } else {
     const u = (await backend.unembedCotangent(f32Tensor(finalOut, [1, d]), Int32Array.of(tokenId))).data;
     const cotangents = async (site: "out" | "mid"): Promise<Map<number, Float32Array>> => {

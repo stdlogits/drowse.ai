@@ -84,6 +84,9 @@ export interface UnitsPackSource {
   /** `‖Nᵀ w‖²` over the null basis. */
   nullProjection(w: Float32Array): Promise<number>;
   headKeptIds(): Promise<Int32Array>;
+  /** Whether the model's catalog entry offers a `kind` pack, installed or not (absent: a source
+   *  with no catalog behind it, read as offered). */
+  offersPack?(kind: "jlens" | "slens" | "units"): boolean;
   whitener(layer: number): Promise<SerializedMahalanobisWhitener | null>;
 }
 
@@ -249,6 +252,7 @@ export class BrowserUnitsService {
       const lens = packs.lens(family);
       return lens === null ? null : residentLens(backend, family, lens, d, track);
     };
+    const published = { R: packs.offersPack?.("jlens") ?? true, S: packs.offersPack?.("slens") ?? true };
     let embeddings: Promise<UnitsEmbeddings> | null = null;
     const context: UnitsReadContext = {
       backend,
@@ -259,7 +263,8 @@ export class BrowserUnitsService {
       band: packs.band ?? DEFAULT_LENS_BAND,
       r: lensOf("R"),
       s: lensOf("S"),
-      noLens: { R: noLensText("R", this.options.modelId), S: noLensText("S", this.options.modelId) },
+      noLens: { R: noLensText("R", this.options.modelId, published.R), S: noLensText("S", this.options.modelId, published.S) },
+      lensPublished: published,
       means,
       tokenTexts: this.options.tokenTexts,
       embeddings() {
