@@ -114,6 +114,9 @@ export interface BrowserUnitsServiceOptions {
   /** A steerable selector to its per-layer directions (`find`'s selector). */
   readonly resolveSelector?: (selector: string) => Promise<ReadonlyMap<number, Float32Array>>;
   readonly replay: () => UnitsNodeReplayPort | null;
+  /** The compiler's unit source on a model without unit sites (its unit atoms compile from the
+   *  core pack and the weights alone); absent, such a model's unit atoms refuse. */
+  readonly fallbackUnitSource?: () => Promise<BrowserUnitProgramSource>;
 }
 
 function badRequest(message: string): UnitRequestError {
@@ -330,6 +333,7 @@ export class BrowserUnitsService {
     const backend = this.options.blockSites();
     const capabilities = backend.capabilities();
     if (capabilities === null || capabilities.blockSpec === null) {
+      if (this.options.fallbackUnitSource) return this.options.fallbackUnitSource();
       return {
         spec: null,
         refusal: capabilities?.unitRefusal ?? "the loaded model's engine does not serve unit sites",

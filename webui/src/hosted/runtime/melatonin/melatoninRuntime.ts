@@ -234,6 +234,8 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     readonly context: MelatoninContext,
     private readonly renderer: PromptRenderer & Pick<DrowseCore, "UnitGate">,
     baseModel: boolean,
+    /** The checkpoint's config (`config.json`, or an MLC repository's `mlc-chat-config.json`). */
+    readonly modelConfig: Readonly<Record<string, unknown>> = {},
   ) {
     this.vocabSize = model.info.vocab_size;
     this.stopTokenIds = new Set(settings.eosTokenIds);
@@ -313,6 +315,7 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
         context,
         core,
         options.baseModel ?? settings.baseModel,
+        JSON.parse(config) as Record<string, unknown>,
       );
     } catch (error) {
       model.free();

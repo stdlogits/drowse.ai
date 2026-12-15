@@ -11,8 +11,14 @@
 // through a `BrowserInstrumentRuntime` over the same compiler. A lost device or an uncaptured
 // out-of-memory error reaches the worker through the load request's `onDeviceLost`.
 //
-// Not served yet, and refused in their own words: the block-sites surface (unit members'
-// replays), live lens and SAE readouts, and measurement envelopes.
+// The units members (anatomy, activity, attention patterns, unit reads) run on the block-sites
+// surface over the loaded model (`melatoninBlockSitesBackend`), through a units service whose
+// program source also gives the compiler its unit atoms; a model without unit sites keeps the
+// core pack's unit source for steering. Unit activity needs drowse's replay reducers
+// (`replayActivity`).
+//
+// Not served yet, and refused in their own words: live lens and SAE readouts and measurement
+// envelopes.
 
 import type { RuntimeProgressEvent, RuntimeServiceRequest } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import type { WSGenerateRequest, WSServerMessage, WSSubmitRequest } from "@stdlogits/drowse/webui/lib/types";
@@ -44,6 +50,14 @@ import {
 import { BlobWeightSource, MelatoninRuntime } from "./melatoninRuntime";
 import { streamMelatoninGeneration, type CompiledMelatoninSteering } from "./melatoninGeneration";
 import { melatoninUnitSource } from "./unitSource";
+import {
+  melatoninBlockSitesBackend,
+  melatoninBlockSpec,
+  melatoninReplayProgram,
+  type ReplayActivityReducerFactory,
+} from "./blockSites";
+import { BrowserUnitsService, type UnitsNodeReplayPort } from "../units/unitsService";
+import { sTokenResolver } from "../units/packSource";
 import { scoreSequences, type SequenceScoringRequest } from "./sequenceScoring";
 import type { ProbeRequest } from "@stdlogits/drowse/webui/lib/types";
 
@@ -54,7 +68,7 @@ export type MelatoninBackendRuntime = Pick<
   | "renderPrompt" | "stopStrings" | "decode" | "tokenize" | "resetSession" | "forward" | "prepareSteering"
   | "capabilities" | "thinkingProfile" | "unitGates" | "prepareCaptureRows" | "capturePreparedRow" | "free"
   | "unembeddingRows"
-> & Partial<Pick<MelatoninRuntime, "context" | "model">>;
+> & Partial<Pick<MelatoninRuntime, "context" | "model" | "modelConfig">>;
 
 /** A fitting request's context on melatonin. */
 export type MelatoninAuthoringContext = BrowserManifoldFittingContext<CompiledMelatoninSteering>;
@@ -79,6 +93,8 @@ export interface MelatoninBackendOptions {
   authoringRequest?(context: MelatoninAuthoringContext): Promise<unknown>;
   /** After a fitting request: reinstall what it changed (the new compiler, when it did). */
   refreshAfterAuthoring?(context: MelatoninAuthoringContext): Promise<BrowserFeasibilityCorePackCompiler | void>;
+  /** drowse's on-device replay reductions for unit activity; without them activity refuses. */
+  replayActivity?: ReplayActivityReducerFactory | null;
   onUnload?(): void;
   now?: () => number;
   createId?: (kind: "generation" | "node") => string;
@@ -95,8 +111,10 @@ export class MelatoninBackend implements BrowserModelBackend {
   private performance: BrowserGenerationPerformance = { prefillTokensPerSecond: null, decodeTokensPerSecond: null };
   private readonly bound = new WeakMap<BrowserMelatoninSteering, Promise<CompiledMelatoninSteering>>();
   private readonly unavailableBlockSites = rejectingBlockSitesBackend(
-    () => new UnsupportedBlockError("the block-sites surface does not run on melatonin yet"),
+    () => new UnsupportedBlockError("the loaded model's engine does not serve unit sites"),
   );
+  private blockSitesBackend: BrowserBlockSitesBackend | null = null;
+  private unitsAbort: AbortController | null = null;
 
   constructor(private readonly options: MelatoninBackendOptions) {
     if (!options.drowseVersion) throw new TypeError("Drowse browser source version is required");
@@ -121,8 +139,14 @@ export class MelatoninBackend implements BrowserModelBackend {
         unembeddingRows: (tokenIds) => runtime.unembeddingRows(tokenIds),
       };
       const instruments = this.options.instrumentsFor?.(request, compiler, resolver);
+      const blockSites = runtime.model !== undefined && runtime.context !== undefined
+        ? await melatoninBlockSites(runtime as MelatoninBackendRuntime & Pick<MelatoninRuntime, "model" | "context">, this.options.replayActivity ?? null)
+        : null;
+      throwIfAborted(request.signal);
+      this.blockSitesBackend = blockSites;
       // Unit atoms compile from the core pack's neutral unit statistics and the loaded weights
-      // (the compiler carries the source across manifold refreshes).
+      // (the compiler carries the source across manifold refreshes); the units service replaces
+      // it below on a model with unit sites.
       if (instruments !== undefined && runtime.model !== undefined) {
         compiler.setUnitSource(
           await melatoninUnitSource(runtime.model, instruments.unitsPackSource(request.model.id, request.signal)),
@@ -143,6 +167,10 @@ export class MelatoninBackend implements BrowserModelBackend {
         steeringManifolds: () => this.requireCompiler().steeringManifolds(),
         ...(instruments === undefined ? {} : { instruments }),
       });
+      if (instruments !== undefined && blockSites !== null) {
+        await this.configureUnits(request, runtime, instruments, this.loom);
+        throwIfAborted(request.signal);
+      }
       this.runtime = runtime;
       this.compiler = compiler;
       this.loadRequest = request;
@@ -227,7 +255,48 @@ export class MelatoninBackend implements BrowserModelBackend {
   }
 
   blockSites(): BrowserBlockSitesBackend {
-    return this.unavailableBlockSites;
+    return this.blockSitesBackend ?? this.unavailableBlockSites;
+  }
+
+  /** The units members over the loaded model (the units room): its block sites, the session's
+   *  packs through the instrument runtime's compiler, the tokenizer and the loom's node replays,
+   *  whose compiled steering a replay prepares. The instrument runtime hands the compiler the
+   *  service's unit source (`slens/` atoms included); a model without unit sites keeps the core
+   *  pack's (`melatoninUnitSource`) and its units members answer the model's refusal. */
+  private async configureUnits(
+    request: BrowserModelLoadRequest,
+    runtime: MelatoninBackendRuntime,
+    instruments: BrowserInstrumentRuntime,
+    loom: BrowserLoomRuntime<CompiledMelatoninSteering>,
+  ): Promise<void> {
+    this.unitsAbort = new AbortController();
+    const packs = instruments.unitsPackSource(request.model.id, this.unitsAbort.signal);
+    const tokenizer = {
+      tokenizeText: async (text: string) => runtime.tokenize(text),
+      tokenTexts: async (tokenIds: readonly number[]) => tokenIds.map((id) => runtime.decode([id])),
+    };
+    const replay = (): UnitsNodeReplayPort | null => {
+      const port = loom.unitsNodeReplay();
+      if (port === null) return null;
+      return {
+        nodeForward: async (nodeId, rawIndex, options) => {
+          const node = await port.nodeForward(nodeId, rawIndex, options);
+          return { ...node, program: melatoninReplayProgram(node.program) };
+        },
+      };
+    };
+    await instruments.configureUnits(new BrowserUnitsService({
+      modelId: request.model.id,
+      blockSites: () => this.blockSites(),
+      packs: () => packs,
+      tokenTexts: tokenizer.tokenTexts,
+      resolveToken: sTokenResolver(tokenizer, () => this.blockSites().capabilities()?.vocabSize ?? 0),
+      resolveSelector: (selector) => instruments.selectorDirections(selector),
+      replay,
+      ...(runtime.model === undefined
+        ? {}
+        : { fallbackUnitSource: () => melatoninUnitSource(runtime.model!, packs) }),
+    }));
   }
 
   /** Fitting's port: capture rows read through melatonin `read` actions, generations through the
@@ -323,6 +392,9 @@ export class MelatoninBackend implements BrowserModelBackend {
   }
 
   private clearLoadedState(): void {
+    this.unitsAbort?.abort(new DOMException("The browser model was unloaded", "AbortError"));
+    this.unitsAbort = null;
+    this.blockSitesBackend = null;
     this.releaseDevice = null;
     this.resolver = null;
     this.runtime = null;
@@ -372,6 +444,24 @@ function watchDevice(runtime: MelatoninBackendRuntime, request: BrowserModelLoad
     offLost();
     offOom();
   };
+}
+
+/** The block-sites surface over the loaded model: its block spec from the checkpoint's config
+ *  and melatonin's sites, or the refusal of a model without unit sites. */
+async function melatoninBlockSites(
+  runtime: MelatoninBackendRuntime & Pick<MelatoninRuntime, "model" | "context">,
+  activity: ReplayActivityReducerFactory | null,
+): Promise<BrowserBlockSitesBackend> {
+  const { spec, refusal } = await melatoninBlockSpec(runtime.model, runtime.modelConfig ?? {});
+  return melatoninBlockSitesBackend({
+    model: runtime.model,
+    context: runtime.context,
+    spec,
+    unitRefusal: refusal,
+    contextTokens: runtime.maxSequence,
+    prefillChunkSize: runtime.prefillChunkSize,
+    activity,
+  });
 }
 
 /** The request's verified files, by catalog path, as melatonin's weight source. */

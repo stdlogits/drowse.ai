@@ -23,6 +23,8 @@ import type {
 /** The slice of a drowse-core `Program` a generation drives. */
 export interface SteeringProgramPort {
   readonly isEmpty: boolean;
+  /** `controls[0]` is the always-on control (a replay segments on the rest). */
+  readonly controls: readonly import("@stdlogits/drowse/core").Control[];
   frame(prefill: boolean, thinking: boolean, genStep: number, scores?: Map<string, number> | null): Uint8Array;
   gateSources(): GateSource[];
   reads(): ReadOp[];
@@ -106,6 +108,18 @@ export function melatoninSites(
   };
 }
 
+/** A read-only melatonin wire action a forward runs beside the program's (`op` `read` or
+ *  `read_units`, wire v1 field names). */
+export interface ExtraReadAction {
+  readonly op: "read" | "read_units";
+  readonly site: string;
+  readonly tag: string;
+  readonly positions: { readonly kind: string; readonly [key: string]: unknown };
+  readonly before_writes?: boolean;
+  readonly indices?: readonly number[];
+  readonly unit_width?: number;
+}
+
 /** What one forward ran under, for a parity check or a trace. */
 export interface SteeringForwardRecord {
   prefill: boolean;
@@ -122,7 +136,8 @@ export class PreparedSteering {
   private readonly probeNames: string[];
   private readonly sources: GateSource[];
   private scores: Map<string, number> | null = null;
-  /** The mask of a forward outside the steering positions: every read on, every write off. */
+  /** The mask of a forward outside the steering positions: every read (and reducer) on, every
+   *  write off. */
   private readonly silentMask: Uint8Array;
   /** Each forward's frame and scores since the last `reset`, when recording. */
   readonly records: SteeringForwardRecord[] | null;
@@ -137,7 +152,10 @@ export class PreparedSteering {
   ) {
     this.wire = wire;
     this.hooks = hooks;
-    this.silentMask = readMask(wire.json);
+    // Every read on, and whatever else the wire keeps on with no control firing (an activity
+    // wire's reducers); every write off.
+    const quiet = wire.mask(new Uint8Array(program.controls.length));
+    this.silentMask = readMask(wire.json).map((on, index) => on | quiet[index]);
     this.wireReads = wire.reads();
     this.probeNames = program.reads().map((read) => read.probe);
     this.sources = program.gateSources();
@@ -145,15 +163,22 @@ export class PreparedSteering {
   }
 
   /**
-   * Emit and prepare `program` on `model`. `extraReads` names sites read back at every position
-   * of every forward under their own names (a parity check's `resid_post`s), appended after the
-   * program's actions so its action ids and mask are unchanged.
+   * Emit and prepare `program` on `model`. `extraReads` are reads every forward runs, appended
+   * after the program's actions so its action ids and mask are unchanged: a site name reads it at
+   * every position under its own name (a parity check's `resid_post`s), a wire action as given
+   * (a replay's anatomy and pattern taps).
    */
   static async prepare(
     model: SteeringModelPort,
     program: SteeringProgramPort,
     bindings: SteeringGateBindings = {},
-    options: { extraReads?: readonly string[]; record?: boolean } = {},
+    options: {
+      extraReads?: readonly (string | ExtraReadAction)[];
+      record?: boolean;
+      /** Emit the wire in place of `toMelatoninWire` (a replay's activity wire, whose reducers
+       *  run before the program's writes). */
+      wire?: (program: SteeringProgramPort, sites: MelatoninSites, down: SparseDown) => SteeringWirePort;
+    } = {},
   ): Promise<PreparedSteering> {
     const down: Record<number, Record<number, Float32Array>> = {};
     for (const [layerKey, neurons] of Object.entries(program.melatoninDownNeeded())) {
@@ -165,21 +190,19 @@ export class PreparedSteering {
         weights.down.slice(index * width, (index + 1) * width),
       ]));
     }
-    const wire = program.toMelatoninWire(
-      melatoninSites(model, bindings.residual ?? new Map()),
-      down,
-    );
+    const sites = melatoninSites(model, bindings.residual ?? new Map());
+    const wire = options.wire ? options.wire(program, sites, down) : program.toMelatoninWire(sites, down);
     try {
       let json = wire.json;
       const extra = options.extraReads ?? [];
       if (extra.length > 0) {
         const body = JSON.parse(json) as { actions: unknown[] };
-        body.actions.push(...extra.map((site) => ({
+        body.actions.push(...extra.map((site) => (typeof site === "string" ? {
           op: "read",
           site,
           tag: site,
           positions: { kind: "all" },
-        })));
+        } : site)));
         json = JSON.stringify(body);
       }
       const hooks = model.prepareHooksFromWire(json, wire.buffers);
@@ -222,8 +245,9 @@ export class PreparedSteering {
     return frame;
   }
 
-  /** Set the mask of a forward whose controls fire as `frame` (from `Program.frame`); an all-zero
-   *  frame is a forward outside the steering positions, whose reads still run. */
+  /** Set the mask of a forward whose controls fire as `frame` (a replay segment's, from
+   *  `Program.frame`); an all-zero frame is a forward outside the steering positions, whose reads
+   *  still run. */
   applyFrame(frame: Uint8Array): void {
     const silent = frame.every((value) => value === 0);
     const mask = silent ? this.silentMask : this.wire.mask(frame);

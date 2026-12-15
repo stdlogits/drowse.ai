@@ -210,7 +210,8 @@ try {
   ).catch(() => undefined);
   assert.ok(stopping.forwards.length < 8, "the stop ends the decode");
 
-  // What melatonin does not serve yet refuses.
+  // What melatonin does not serve yet refuses; a runtime with no model to read serves no unit
+  // sites.
   await assert.rejects(
     backend.request(service("manifolds", "fit", []), () => {}, new AbortController().signal),
     (error) => error.code === "FITTING_UNAVAILABLE" && error.status === 422,
@@ -218,7 +219,7 @@ try {
   assert.equal(backend.blockSites().capabilities(), null);
   await assert.rejects(
     backend.blockSites().residentHeadGrams({}),
-    (error) => error.status === 422 && /block-sites surface does not run on melatonin yet/u.test(error.message),
+    (error) => error.status === 422 && /does not serve unit sites/u.test(error.message),
   );
 
   // Unloading frees the runtime; the session is gone.

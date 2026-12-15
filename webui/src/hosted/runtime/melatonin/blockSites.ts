@@ -1,0 +1,1213 @@
+// The block-sites surface (`BrowserBlockSitesBackend`, B1 §2-§6) on melatonin: the replays,
+// static reads and vocabulary products the units room (anatomy, activity, attention patterns,
+// unit reads) runs on, over the model melatonin holds.
+//
+// - Replay: one fresh melatonin session per replay, fed segment by segment in prefill-sized
+//   chunks under the node's steering (the drowse-core wire `PreparedSteering` emits, each
+//   segment's frame applied as its mask), with read actions appended for the anatomy taps at one
+//   absolute position and the post-RoPE keys and query the attention rows read. A segment outside
+//   the steering positions runs every write off and every read on. Gates score from the last
+//   chunk's reads, as generation scores them.
+// - Unit activity (the per-unit peaks, traces and population over a node) needs on-device
+//   reductions, drowse's replay reducers; they plug in through `ReplayActivityReducerFactory`.
+//   Without one, an activity replay refuses.
+// - Static reads are host fp32/f64 over melatonin's weight reads (`neuronWeights`,
+//   `headWeights`, `normWeights`, `embedRows`, `unembedRows`), with the large products on the
+//   GPU through a tiled custom-WGSL product (`ctx.runCustomWgsl`).
+// - Full-vocabulary logits run a forward over placeholder tokens whose final norm output is
+//   patched (alpha 1, exact) with the rows: `lm_head` itself, so `W_U · x` for every token.
+//   This needs tied embeddings for the `E`-side products (every model with unit sites has them).
+import type { MelatoninContext, MelatoninModel, MelatoninSession, PreparedHookProgram, TensorRead } from "@stdlogits/melatonin";
+import {
+  activityStateLayout,
+  anatomyTapLayout,
+  f32Tensor,
+  i32Tensor,
+  requireTensorShape,
+  STANDARD_BLOCK_SITES_LIMITS,
+  UnsupportedBlockError,
+  validateBlockSitesCapabilities,
+  validateReplayRequest,
+  type BlockSitesActivityRequest,
+  type BlockSitesCapabilities,
+  type BlockSitesEmbeddingStatistics,
+  type BlockSitesForwardReadback,
+  type BlockSitesLensLayer,
+  type BlockSitesReplayRequest,
+  type BlockSitesReplayResult,
+  type BlockSitesReplaySegment,
+  type BlockSitesResident,
+  type BlockSitesResidentKind,
+  type BlockSitesUnitRef,
+  type BrowserBlockSitesBackend,
+  type BrowserBlockSitesReplay,
+  type F32Tensor,
+  type LensFamily,
+  type LensSite,
+  type UnitWeightRowsKind,
+} from "../modelBackend";
+import { isLocalAttentionLayer, type BlockSpec } from "../units/blockSpec";
+import type { ReplayProgram } from "../units/replayProgram";
+import type { CompiledMelatoninSteering } from "./melatoninGeneration";
+import { melatoninFailure } from "./errors";
+import type { MelatoninSites, SparseDown } from "@stdlogits/drowse/core";
+import {
+  PreparedSteering,
+  type ExtraReadAction,
+  type SteeringModelPort,
+  type SteeringProgramPort,
+  type SteeringWirePort,
+} from "./steering";
+
+/** The slice of a loaded `MelatoninModel` the surface reads. */
+export type BlockSitesModelPort = Pick<
+  MelatoninModel,
+  | "info" | "sites" | "normSites" | "normWeights" | "neuronWeights" | "headWeights" | "embedRows"
+  | "unembedRows" | "forward" | "newSession" | "prepareHooksFromWire" | "lensRead"
+>;
+
+/** A replay's program as the melatonin loom compiled it: the controls a replay segments on,
+ *  and the compiled steering the replay prepares on the model. */
+export interface MelatoninReplayProgram extends ReplayProgram {
+  readonly compiled: CompiledMelatoninSteering;
+}
+
+/** The replay program of a compiled steering (null: nothing to steer). */
+export function melatoninReplayProgram(compiled: CompiledMelatoninSteering | null): MelatoninReplayProgram | null {
+  const program = compiled?.program ?? null;
+  if (compiled === null || program === null) return null;
+  return {
+    controls: program.controls,
+    frame: (prefill, thinking, genStep, scores) => program.frame(prefill, thinking, genStep, scores ?? null),
+    compiled,
+  };
+}
+
+// ------------------------------------------------------------------ activity seam ---
+
+/** drowse-core's activity wire (`Program.toActivityWire`, `buildActivityWire`): the replay
+ *  reducers' actions first, so they read each site before the program writes it, then the
+ *  program's writes and gate reads; its reductions accumulate in one session state slot.
+ *  `mask(frame)` keeps the reducers and gate reads on whatever the frame. */
+export interface ActivityWirePort extends SteeringWirePort {
+  readonly stateSlot: string;
+}
+
+/** One replay's unit activity (native `_activity`) on drowse's replay reducers. */
+export interface ReplayActivityReducer {
+  /** The steered replay's wire over `program`, on melatonin's sites. */
+  steered(program: SteeringProgramPort, sites: MelatoninSites, down: SparseDown): ActivityWirePort;
+  /** The unsteered replay's wire. */
+  unsteered(): ActivityWirePort;
+  /** The B1 result (`activityStateLayout`, the traces, the population) from the state slot. */
+  decode(state: Float32Array): { state: Float32Array; traces: Float32Array; population: Float32Array | null };
+}
+
+export interface ReplayActivityInput {
+  readonly spec: BlockSpec;
+  readonly layerCount: number;
+  readonly hiddenSize: number;
+  readonly request: BlockSitesActivityRequest;
+  /** `[L, 2·dFF + H]` (`unitScalesLayout`). */
+  readonly scales: Float32Array;
+  /** Every head's write gram `[L, H, hd, hd]` (`γ_ao` applied on a sandwich block). */
+  grams(): Promise<Float32Array>;
+}
+
+export type ReplayActivityReducerFactory = (input: ReplayActivityInput) => ReplayActivityReducer | Promise<ReplayActivityReducer>;
+
+const ACTIVITY_REFUSAL =
+  "unit activity needs drowse's on-device replay reductions, which this build of the melatonin engine does not carry yet";
+
+// ------------------------------------------------------------------ block spec ---
+
+/** The block spec units read on `model` (gemma3_text and qwen3: RMSNorm, gated MLP, softmax
+ *  attention), or the refusal native gives a model without unit sites. */
+export async function melatoninBlockSpec(
+  model: Pick<MelatoninModel, "info" | "sites" | "normSites" | "normWeights">,
+  config: Record<string, unknown>,
+): Promise<{ spec: BlockSpec | null; refusal: string | null }> {
+  const family = model.info.model_type;
+  if (family !== "gemma3_text" && family !== "gemma3" && family !== "qwen3") {
+    return { spec: null, refusal: UNIT_REFUSALS[family] ?? `${family} blocks are not described: units read RoPE softmax-attention blocks with a gated MLP` };
+  }
+  const c = flatConfig(config);
+  if (c.tie_word_embeddings === false) {
+    return { spec: null, refusal: `unit reads need tied embeddings; this ${family} checkpoint unties them` };
+  }
+  const sites = new Map(model.sites().map((site) => [site.name, site]));
+  const z = sites.get("blocks.0.attn.z");
+  const act = sites.get("blocks.0.mlp.act");
+  const kRot = sites.get("blocks.0.attn.k_rot") ?? sites.get("blocks.0.attn.k");
+  const headDim = z?.unit_width ?? 0;
+  const width = (shape: readonly number[] | undefined) => (shape ?? []).reduce((a, b) => a * b, 1);
+  if (!z || !act || !kRot || headDim < 1) {
+    return { spec: null, refusal: `melatonin describes no head and neuron sites on this ${family} model` };
+  }
+  const norms = new Set(model.normSites());
+  const gemma = family !== "qwen3";
+  const d = model.info.hidden_size;
+  const eps = (await model.normWeights("blocks.0.ln2")).eps;
+  const windowSize = numberOr(c.sliding_window ?? c.sliding_window_size, null);
+  const layerTypes = Array.isArray(c.layer_types) ? c.layer_types as string[] : null;
+  const pattern = layerTypes !== null
+    ? (layerTypes.indexOf("full_attention") + 1 || null)
+    : numberOr(c.sliding_window_pattern, null);
+  const spec: BlockSpec = {
+    dFF: width(act.shape),
+    nHeads: width(z.shape) / headDim,
+    nKvHeads: width(kRot.shape) / headDim,
+    headDim,
+    sandwich: norms.has("blocks.0.attn.post_norm") && norms.has("blocks.0.mlp.post_norm"),
+    normOffset: gemma ? 1 : 0,
+    activation: gemma ? "gelu_tanh" : "silu",
+    embedScale: gemma ? Math.sqrt(d) : 1,
+    rmsEps: eps,
+    qkNorm: norms.has("blocks.0.attn.q_norm"),
+    attnScaling: gemma ? numberOr(c.query_pre_attn_scalar, headDim)! ** -0.5 : headDim ** -0.5,
+    attnLogitSoftcap: numberOr(c.attn_logit_softcapping, null),
+    finalLogitSoftcap: numberOr(c.final_logit_softcapping, null),
+    ropeTheta: numberOr(c.rope_theta ?? c.position_embedding_base, 10000)!,
+    ropeLocalTheta: gemma ? numberOr(c.rope_local_base_freq, null) : null,
+    ropeGlobalScale: 1 / numberOr((c.rope_scaling as { factor?: unknown } | null)?.factor, 1)!,
+    ropeInGraph: gemma,
+    slidingWindow: gemma && windowSize !== null && windowSize > 0 ? windowSize : null,
+    slidingPattern: gemma && windowSize !== null && windowSize > 0 ? pattern : null,
+  };
+  if (!Number.isSafeInteger(spec.nHeads) || !Number.isSafeInteger(spec.nKvHeads) || spec.nHeads % spec.nKvHeads !== 0) {
+    return { spec: null, refusal: `melatonin's head sites on this ${family} model do not describe whole heads` };
+  }
+  return { spec, refusal: null };
+}
+
+/** Native `model_spec`'s refusal of each family without unit sites (the runtime lock's text on
+ *  main). */
+const UNIT_REFUSALS: Readonly<Record<string, string>> = {
+  gpt2: "no rotary embedding beside the block list ('rotary_emb'); a dense block here is RoPE attention",
+  gpt_neox: "layer 0: block has no softmax self-attention ('self_attn'; found attention, input_layernorm, mlp, post_attention_dropout, post_attention_layernorm, post_mlp_dropout)",
+  qwen3_5: "layer 0: linear-attention layer ('linear_attn') in a hybrid stack; only softmax self-attention blocks are described",
+  qwen3_5_text: "layer 0: linear-attention layer ('linear_attn') in a hybrid stack; only softmax self-attention blocks are described",
+};
+
+/** An HF config, or an MLC chat config's `model_config` (and its `text_config` and `kwargs`),
+ *  as one flat record. */
+function flatConfig(config: Record<string, unknown>): Record<string, unknown> {
+  const layers: Record<string, unknown>[] = [];
+  const visit = (value: unknown) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return;
+    const record = value as Record<string, unknown>;
+    layers.push(record);
+    for (const key of ["model_config", "text_config", "kwargs"]) visit(record[key]);
+  };
+  visit(config);
+  // Depth-first, so a nested record (MLC's `text_config`, its `kwargs`) overrides its parent's
+  // placeholders (MLC's top-level `sliding_window_size: -1`).
+  const out: Record<string, unknown> = {};
+  for (const layer of layers) Object.assign(out, layer);
+  return out;
+}
+
+function numberOr(value: unknown, fallback: number | null): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+// ------------------------------------------------------------------ GPU product ---
+
+/** `out[r, j] = Σ_i rows[r, i] · factor[i, j]` for one row per workgroup: the row is staged in
+ *  workgroup memory (the site buffer is the output too, `max(k, m)` wide), each thread sums its
+ *  columns in order. `u0 = k`, `u1 = m`, `u2` the row stride. */
+const PRODUCT_WGSL = /* wgsl */ `
+struct HookContext {
+  batch: u32, seq_len: u32, dim: u32, pos_offset: u32,
+  phase: u32, step: u32, pos_start: u32, pos_end: u32,
+  n_pos: u32, n_rows: u32, grid_x: u32, flags: u32,
+  u0: u32, u1: u32, u2: u32, u3: u32, u4: u32, u5: u32, u6: u32, u7: u32,
+};
+@group(0) @binding(0) var<storage, read_write> site_data: array<f32>;
+@group(0) @binding(1) var<uniform> ctx: HookContext;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> state: array<f32>;
+@group(0) @binding(4) var<storage, read> positions: array<u32>;
+var<workgroup> row: array<f32, 4096>;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let r = wid.x + wid.y * ctx.grid_x;
+  let k = ctx.u0;
+  let m = ctx.u1;
+  let stride = ctx.u2;
+  let live = r < ctx.n_rows;
+  let base = r * stride;
+  for (var i = lid; i < k; i = i + 256u) {
+    if (live) { row[i] = site_data[base + i]; }
+  }
+  workgroupBarrier();
+  if (!live) { return; }
+  for (var j = lid; j < m; j = j + 256u) {
+    var acc = 0.0;
+    for (var i = 0u; i < k; i = i + 1u) {
+      acc = acc + row[i] * params[i * m + j];
+    }
+    site_data[base + j] = acc;
+  }
+}
+`;
+const PRODUCT_MAX_INNER = 4096;
+/** Row-block size of one product dispatch (bounds the staged buffer). */
+const PRODUCT_ROWS = 8192;
+
+// ------------------------------------------------------------------ residents ---
+
+interface StoredLens {
+  readonly family: LensFamily;
+  readonly site: LensSite;
+  readonly layer: number;
+  readonly matrix: Float32Array;
+}
+
+interface StoredStatistics {
+  readonly meanE: Float32Array;
+  readonly sigmaE: Float32Array;
+  readonly keep: Uint8Array;
+}
+
+interface StoredPatterns {
+  readonly layers: readonly number[];
+  /** Per layer `[p + 1, KV, hd]`. */
+  readonly keys: Float32Array[];
+  /** Per layer `[H, hd]` at the anatomy position. */
+  readonly queries: Float32Array[];
+  readonly position: number;
+}
+
+export interface MelatoninBlockSitesOptions {
+  readonly model: BlockSitesModelPort;
+  readonly context: Pick<MelatoninContext, "runCustomWgsl">;
+  readonly spec: BlockSpec | null;
+  readonly unitRefusal: string | null;
+  readonly contextTokens: number;
+  readonly prefillChunkSize: number;
+  /** drowse's replay reducers; absent, unit activity refuses. */
+  readonly activity?: ReplayActivityReducerFactory | null;
+}
+
+/** Rows per placeholder forward of a full-vocabulary product (`[rows, V]` logits each). */
+const VOCAB_FORWARD_ROWS = 64;
+/** Neurons per weight read (bounds `[n, d]` host copies of gate, up and down). */
+const NEURON_CHUNK = 2048;
+const SCALE_EPS = 1e-30;
+
+export function melatoninBlockSitesBackend(options: MelatoninBlockSitesOptions): BrowserBlockSitesBackend {
+  const { model, spec } = options;
+  const L = model.info.num_layers;
+  const d = model.info.hidden_size;
+  const V = model.info.vocab_size;
+  const units = spec !== null;
+  const limits = STANDARD_BLOCK_SITES_LIMITS;
+  const capabilities = validateBlockSitesCapabilities({
+    limits,
+    layerCount: L,
+    hiddenSize: d,
+    vocabSize: V,
+    contextTokens: options.contextTokens,
+    prefillChunkSize: options.prefillChunkSize,
+    blockSpec: spec,
+    unitRefusal: units ? null : options.unitRefusal ?? "the loaded model has no unit sites",
+  });
+  const requireUnits = (): BlockSpec => {
+    if (spec === null) throw new UnsupportedBlockError(capabilities.unitRefusal!);
+    return spec;
+  };
+  const siteNames = new Set(model.sites().map((site) => site.name));
+  const normNames = new Set(model.normSites());
+
+  // ---- residents (host-held: each is a few d×d matrices at most)
+  const residents = new Map<string, { handle: BlockSitesResident; data: unknown }>();
+  let serial = 0;
+  const resident = <K extends BlockSitesResidentKind>(kind: K, shape: readonly number[], data: unknown, extra: object = {}): BlockSitesResident<K> => {
+    const elements = shape.reduce((a, b) => a * b, 1);
+    const handle = Object.freeze({ kind, id: `melatonin-${kind}-${(serial += 1)}`, bytes: 4 * elements, shape: Object.freeze([...shape]), ...extra });
+    residents.set(handle.id, { handle, data });
+    return handle as BlockSitesResident<K>;
+  };
+  const stored = <T>(handle: BlockSitesResident, kind: BlockSitesResidentKind): T => {
+    const entry = residents.get(handle.id);
+    if (!entry || entry.handle.kind !== kind) throw new TypeError(`${handle.id} is not a resident ${kind}`);
+    return entry.data as T;
+  };
+  const statistics = (handle: BlockSitesResident<"embedding_statistics">) => stored<StoredStatistics>(handle, "embedding_statistics");
+  const lens = (handle: BlockSitesLensLayer) => stored<StoredLens>(handle, "lens_layer");
+
+  // ---- weights
+  const gains = new Map<string, Promise<{ weight: Float32Array; eps: number } | null>>();
+  const gain = (site: string) => {
+    let entry = gains.get(site);
+    if (!entry) {
+      entry = normNames.has(site)
+        ? model.normWeights(site).then((norm) => ({ weight: norm.weight, eps: norm.eps }))
+        : Promise.resolve(null);
+      gains.set(site, entry);
+    }
+    return entry;
+  };
+  const checkLayer = (layer: number) => {
+    if (!Number.isSafeInteger(layer) || layer < 0 || layer >= L) throw new RangeError(`layer ${layer} is outside the model`);
+  };
+  /** `γ_ao`, `γ_mo` (sandwich post norms), `γ_ai`, `γ_mi` (input norms), `γ_f`. */
+  const attnOutGain = (layer: number) => gain(`blocks.${layer}.attn.post_norm`);
+  const mlpOutGain = (layer: number) => gain(`blocks.${layer}.mlp.post_norm`);
+  const attnInGain = (layer: number) => gain(`blocks.${layer}.ln1`);
+  const mlpInGain = (layer: number) => gain(`blocks.${layer}.ln2`);
+  const finalGain = async () => {
+    const norm = await gain("norm_final");
+    if (norm === null) throw new Error("melatonin reports no final norm on this model");
+    return norm;
+  };
+  const allIds = (n: number) => Uint32Array.from({ length: n }, (_, i) => i);
+  /** Each neuron's rows at `layer` in chunks: `(first, {gate, up, down})`, `[n, d]` each. */
+  async function* neuronChunks(layer: number) {
+    const F = requireUnits().dFF;
+    for (let first = 0; first < F; first += NEURON_CHUNK) {
+      const ids = Uint32Array.from({ length: Math.min(NEURON_CHUNK, F - first) }, (_, i) => first + i);
+      yield { first, weights: await model.neuronWeights(layer, ids) };
+    }
+  }
+  /** `γ_ao ⊙ W_O` of every head at `layer` as `[H·hd, d]` rows (row `h·hd + j` is column
+   *  `h·hd + j` of `W_O`). */
+  const headWrites = async (layer: number): Promise<Float32Array> => {
+    const s = requireUnits();
+    checkLayer(layer);
+    const o = Float32Array.from((await model.headWeights(layer, allIds(s.nHeads))).o);
+    const g = s.sandwich ? (await attnOutGain(layer))?.weight ?? null : null;
+    if (g !== null) for (let r = 0; r < s.nHeads * s.headDim; r += 1) for (let i = 0; i < d; i += 1) o[r * d + i] *= g[i];
+    return o;
+  };
+  const gramCache = new Map<number, Promise<Float32Array>>();
+  /** Every head's write gram at `layer`, `[H, hd, hd]`. */
+  const layerGrams = (layer: number): Promise<Float32Array> => {
+    let entry = gramCache.get(layer);
+    if (!entry) {
+      entry = (async () => {
+        const s = requireUnits();
+        const hd = s.headDim;
+        const writes = await headWrites(layer);
+        const out = new Float32Array(s.nHeads * hd * hd);
+        for (let h = 0; h < s.nHeads; h += 1) {
+          const w = writes.subarray(h * hd * d, (h + 1) * hd * d);
+          out.set(await product(w, hd, d, transpose(w, hd, d), hd), h * hd * hd);
+        }
+        return out;
+      })();
+      entry.catch(() => gramCache.delete(layer));
+      gramCache.set(layer, entry);
+    }
+    return entry;
+  };
+
+  // ---- products
+  /** `rows [n, k] · factor [k, m]` → `[n, m]`, on the GPU. */
+  async function product(rows: Float32Array, n: number, k: number, factor: Float32Array, m: number): Promise<Float32Array> {
+    const out = new Float32Array(n * m);
+    if (n === 0 || m === 0) return out;
+    if (k > PRODUCT_MAX_INNER) throw new RangeError(`a product's inner width ${k} exceeds ${PRODUCT_MAX_INNER}`);
+    const width = Math.max(k, m);
+    for (let first = 0; first < n; first += PRODUCT_ROWS) {
+      const count = Math.min(PRODUCT_ROWS, n - first);
+      const data = new Float32Array(count * width);
+      for (let r = 0; r < count; r += 1) data.set(rows.subarray((first + r) * k, (first + r + 1) * k), r * width);
+      let result;
+      try {
+        result = await options.context.runCustomWgsl(PRODUCT_WGSL, data, {
+          shape: [count, width],
+          params: factor,
+          uniforms: [k, m, width],
+          workgroups: "per_row",
+        });
+      } catch (error) {
+        throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+      }
+      for (let r = 0; r < count; r += 1) out.set(result.data.subarray(r * width, r * width + m), (first + r) * m);
+    }
+    return out;
+  }
+  /** `W_U · x` of every token for each row of `rows [n, d]`, the rows taken as the final norm's
+   *  output (`normed`) or as residuals it normalizes first → `[n, V]`. */
+  async function vocabLogits(rows: Float32Array, n: number, normed: boolean): Promise<Float32Array> {
+    const x = normed ? rows : await finalNormRows(rows, n);
+    const out = new Float32Array(n * V);
+    for (let first = 0; first < n; first += VOCAB_FORWARD_ROWS) {
+      const count = Math.min(VOCAB_FORWARD_ROWS, n - first);
+      const values = x.slice(first * d, (first + count) * d);
+      const json = JSON.stringify({
+        format: 1,
+        actions: [{ op: "patch", site: "norm_final", buf_idx: 0, shape: [count, d], alpha: 1, positions: { kind: "all" } }],
+      });
+      const hooks = model.prepareHooksFromWire(json, [values]);
+      try {
+        const forward = await model.forward(new Uint32Array(count), { hooks, logits: "all" });
+        out.set(forward.logits.subarray(0, count * V), first * V);
+      } catch (error) {
+        throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+      } finally {
+        hooks.free();
+      }
+    }
+    return out;
+  }
+  /** `N_f(rows)`: the final RMSNorm with its effective gain. */
+  async function finalNormRows(rows: Float32Array, n: number): Promise<Float32Array> {
+    const { weight, eps } = await finalGain();
+    const out = new Float32Array(n * d);
+    for (let r = 0; r < n; r += 1) {
+      const scale = rmsScale(rows, r * d, d, eps);
+      for (let i = 0; i < d; i += 1) out[r * d + i] = rows[r * d + i] * scale * weight[i];
+    }
+    return out;
+  }
+  const logSumExpRow = (values: Float32Array, offset: number, width: number): number => {
+    let max = -Infinity;
+    for (let j = 0; j < width; j += 1) max = Math.max(max, values[offset + j]);
+    let total = 0;
+    for (let j = 0; j < width; j += 1) total += Math.exp(values[offset + j] - max);
+    return max + Math.log(total);
+  };
+  /** Vocabulary rows `[n, d]`: `s_E·E[v] − mean_E` or `γ_f ⊙ W_U[v]`. */
+  const vocabRows = async (kind: "embed" | "unembed", ids: Int32Array, stats: StoredStatistics | null): Promise<Float32Array> => {
+    const n = ids.length;
+    const u32 = Uint32Array.from(ids);
+    if (kind === "embed") {
+      if (stats === null) throw new TypeError("embedding rows need the embedding statistics");
+      const s = embedScale();
+      const raw = await model.embedRows(u32);
+      const out = new Float32Array(n * d);
+      for (let r = 0; r < n; r += 1) for (let i = 0; i < d; i += 1) out[r * d + i] = raw[r * d + i] * s - stats.meanE[i];
+      return out;
+    }
+    const { weight } = await finalGain();
+    const raw = await model.unembedRows(u32);
+    const out = new Float32Array(n * d);
+    for (let r = 0; r < n; r += 1) for (let i = 0; i < d; i += 1) out[r * d + i] = raw[r * d + i] * weight[i];
+    return out;
+  };
+  const embedScale = () => spec?.embedScale ?? 1;
+  /** `uᵀ Σ_E u`. */
+  const variance = (stats: StoredStatistics, u: ArrayLike<number>, offset: number): number => {
+    let s = 0;
+    for (let i = 0; i < d; i += 1) {
+      let row = 0;
+      for (let j = 0; j < d; j += 1) row += stats.sigmaE[i * d + j] * u[offset + j];
+      s += u[offset + i] * row;
+    }
+    return s;
+  };
+  const checkK = (k: number) => {
+    if (!Number.isSafeInteger(k) || k < 1 || k > limits.maxLensReadTopK) throw new RangeError(`k must be in [1, ${limits.maxLensReadTopK}]`);
+  };
+
+  // ------------------------------------------------------------------ replay ---
+  let replayOpen = false;
+  const openReplay = async (request: BlockSitesReplayRequest, signal?: AbortSignal): Promise<BrowserBlockSitesReplay> => {
+    const s = requireUnits();
+    validateReplayRequest(capabilities, request);
+    signal?.throwIfAborted();
+    if (replayOpen) {
+      throw Object.assign(new Error("The browser model is already replaying a node"), { code: "REPLAY_BUSY", status: 409, recoverable: true });
+    }
+    if (request.activity !== null && !options.activity) throw new UnsupportedBlockError(ACTIVITY_REFUSAL);
+    replayOpen = true;
+    const tokenCount = request.tokenCount ?? capabilities.contextTokens;
+    const controls = request.program?.controls.length ?? 0;
+    const p = request.anatomyPosition;
+    const layout = anatomyTapLayout(d, s);
+    const H = s.nHeads;
+    const KV = s.nKvHeads;
+    const hd = s.headDim;
+    const actions: ExtraReadAction[] = [];
+    const at = (position: number) => ({ kind: "absolute", indices: [position] });
+    const all = { kind: "all" };
+    const site = (layer: number, name: string) => `blocks.${layer}.${name}`;
+    const mlpOutSite = (layer: number) => s.sandwich ? site(layer, "mlp.proj") : site(layer, "mlp.out");
+    const attnOutSite = (layer: number) => s.sandwich ? site(layer, "attn.proj") : site(layer, "attn.out");
+    if (p !== null) {
+      actions.push({ op: "read", site: site(0, "resid_pre"), tag: "anatomy.in", positions: at(p) });
+      for (let layer = 0; layer < L; layer += 1) {
+        actions.push(
+          { op: "read", site: site(layer, "resid_mid"), tag: `anatomy.${layer}.mid`, positions: at(p) },
+          { op: "read", site: site(layer, "resid_post"), tag: `anatomy.${layer}.out_pre`, positions: at(p), before_writes: true },
+          { op: "read", site: site(layer, "resid_post"), tag: `anatomy.${layer}.out`, positions: at(p) },
+          { op: "read", site: site(layer, "mlp.act"), tag: `anatomy.${layer}.act`, positions: at(p) },
+          { op: "read", site: mlpOutSite(layer), tag: `anatomy.${layer}.mlp_o`, positions: at(p) },
+          { op: "read", site: site(layer, "attn.z"), tag: `anatomy.${layer}.z`, positions: at(p) },
+          { op: "read", site: attnOutSite(layer), tag: `anatomy.${layer}.attn_o`, positions: at(p) },
+        );
+      }
+    }
+    const patternLayers = request.patternLayers ?? [];
+    const rotated = (layer: number, name: "q" | "k") => siteNames.has(site(layer, `attn.${name}_rot`)) ? site(layer, `attn.${name}_rot`) : site(layer, `attn.${name}`);
+    for (const layer of patternLayers) {
+      actions.push(
+        { op: "read", site: rotated(layer, "k"), tag: `pattern.${layer}.k`, positions: all },
+        { op: "read", site: rotated(layer, "q"), tag: `pattern.${layer}.q`, positions: at(p!) },
+      );
+    }
+    let reducer: ReplayActivityReducer | null = null;
+    /** The unsteered replay's activity wire (a steered replay's belongs to its steering). */
+    let activityWire: ActivityWirePort | null = null;
+    let stateSlot: string | null = null;
+    let steering: PreparedSteering | null = null;
+    let hooks: PreparedHookProgram | null = null;
+    let session: MelatoninSession | null = null;
+    const release = () => {
+      if (steering !== null) steering.free();
+      else {
+        hooks?.free();
+        activityWire?.free();
+      }
+      session?.free();
+      steering = null;
+      hooks = null;
+      activityWire = null;
+      session = null;
+      replayOpen = false;
+    };
+    /** The unsteered activity wire's mask, with the appended reads on. */
+    let unsteeredMask: Uint8Array | null = null;
+    try {
+      if (request.activity !== null) {
+        reducer = await options.activity!({
+          spec: s,
+          layerCount: L,
+          hiddenSize: d,
+          request: request.activity,
+          scales: stored<Float32Array>(request.activity.scales, "unit_scales"),
+          grams: async () => stored<Float32Array>(await backend.residentHeadGrams(), "head_grams"),
+        });
+      }
+      const compiled = (request.program as MelatoninReplayProgram | null)?.compiled ?? null;
+      if (compiled?.program) {
+        const active = reducer;
+        steering = await PreparedSteering.prepare(model as unknown as SteeringModelPort, compiled.program, compiled.gates, {
+          extraReads: actions,
+          ...(active === null ? {} : {
+            wire: (program: SteeringProgramPort, sites: MelatoninSites, down: SparseDown) => {
+              const wire = active.steered(program, sites, down);
+              stateSlot = wire.stateSlot;
+              return wire;
+            },
+          }),
+        });
+        hooks = steering.hooks as unknown as PreparedHookProgram;
+      } else if (reducer !== null) {
+        activityWire = reducer.unsteered();
+        stateSlot = activityWire.stateSlot;
+        const body = JSON.parse(activityWire.json) as { actions: unknown[] };
+        const wireActions = body.actions.length;
+        body.actions.push(...actions);
+        hooks = model.prepareHooksFromWire(JSON.stringify(body), activityWire.buffers);
+        unsteeredMask = new Uint8Array(wireActions + actions.length).fill(1);
+        unsteeredMask.set(activityWire.mask(new Uint8Array(0)));
+      } else if (actions.length > 0) {
+        hooks = model.prepareHooksFromWire(JSON.stringify({ format: 1, actions }), []);
+      }
+      session = model.newSession(tokenCount);
+    } catch (error) {
+      release();
+      throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+    }
+    const anatomy = p === null ? null : new Float32Array(L * layout.stride);
+    const keys = new Map<number, Float32Array>(patternLayers.map((layer) => [layer, new Float32Array((p! + 1) * KV * hd)]));
+    const queries = new Map<number, Float32Array>();
+    let fed = 0;
+    let open = true;
+    const take = (reads: Record<string, TensorRead>, tag: string, width: number): Float32Array | null => {
+      const read = reads[tag];
+      if (read === undefined || read.data.length < width) return null;
+      return read.data.subarray(read.data.length - width);
+    };
+    const collect = (reads: Record<string, TensorRead>, first: number, count: number) => {
+      if (anatomy !== null && p! >= first && p! < first + count) {
+        const put = (layer: number, offset: number, tag: string, width: number) => {
+          const value = take(reads, tag, width);
+          if (value === null) throw new Error(`melatonin returned no ${tag} readback`);
+          anatomy.set(value, layer * layout.stride + offset);
+        };
+        put(0, layout.blockIn, "anatomy.in", d);
+        for (let layer = 0; layer < L; layer += 1) {
+          if (layer > 0) anatomy.set(take(reads, `anatomy.${layer - 1}.out`, d)!, layer * layout.stride + layout.blockIn);
+          put(layer, layout.mid, `anatomy.${layer}.mid`, d);
+          put(layer, layout.outPre, `anatomy.${layer}.out_pre`, d);
+          put(layer, layout.out, `anatomy.${layer}.out`, d);
+          put(layer, layout.act, `anatomy.${layer}.act`, s.dFF);
+          put(layer, layout.mlpO, `anatomy.${layer}.mlp_o`, d);
+          put(layer, layout.z, `anatomy.${layer}.z`, H * hd);
+          put(layer, layout.attnO, `anatomy.${layer}.attn_o`, d);
+        }
+        for (const layer of patternLayers) {
+          const q = take(reads, `pattern.${layer}.q`, H * hd);
+          if (q === null) throw new Error(`melatonin returned no pattern query at layer ${layer}`);
+          queries.set(layer, Float32Array.from(q));
+        }
+      }
+      for (const layer of patternLayers) {
+        const stop = Math.min(first + count, p! + 1);
+        if (stop <= first) continue;
+        const read = reads[`pattern.${layer}.k`];
+        if (read === undefined || read.data.length < count * KV * hd) throw new Error(`melatonin returned no pattern keys at layer ${layer}`);
+        keys.get(layer)!.set(read.data.subarray(0, (stop - first) * KV * hd), first * KV * hd);
+      }
+    };
+    const forward = async (segment: BlockSitesReplaySegment): Promise<BlockSitesForwardReadback> => {
+      if (!open) throw new Error("The replay is closed");
+      if (segment.frame.length !== controls) {
+        throw new TypeError(`A replay frame has one byte per control (${controls}), got ${segment.frame.length}`);
+      }
+      const T = segment.tokenIds.length;
+      if (fed + T > tokenCount) throw new RangeError(`The replay was sized to ${tokenCount} positions`);
+      if (steering !== null) steering.applyFrame(segment.frame);
+      else if (unsteeredMask !== null) hooks!.setActive(unsteeredMask);
+      let last: Record<string, TensorRead> = {};
+      for (let start = 0; start < T; start += capabilities.prefillChunkSize) {
+        signal?.throwIfAborted();
+        const chunk = segment.tokenIds.subarray(start, Math.min(T, start + capabilities.prefillChunkSize));
+        try {
+          const out = await model.forward(Uint32Array.from(chunk), { session: session!, ...(hooks ? { hooks } : {}), logits: "none" });
+          last = out.reads;
+        } catch (error) {
+          throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+        }
+        collect(last, fed, chunk.length);
+        fed += chunk.length;
+      }
+      if (steering === null || !steering.hasGates) return { gateScores: null };
+      return { gateScores: Object.fromEntries(await steering.score(last)) };
+    };
+    return {
+      forward,
+      async finish(): Promise<BlockSitesReplayResult> {
+        if (!open) throw new Error("The replay is closed");
+        open = false;
+        try {
+          if (fed !== tokenCount) throw new Error(`REPLAY_INCOMPLETE: ${fed} of ${tokenCount} positions were fed`);
+          const activity = reducer === null ? null : reducer.decode(await session!.getState(stateSlot!));
+          let patterns: BlockSitesResident<"pattern_capture"> | null = null;
+          if (patternLayers.length > 0 && p !== null) {
+            patterns = resident("pattern_capture", [patternLayers.length, KV, p + 1, hd], {
+              layers: [...patternLayers],
+              keys: patternLayers.map((layer) => keys.get(layer)!),
+              queries: patternLayers.map((layer) => queries.get(layer)!),
+              position: p,
+            } satisfies StoredPatterns);
+          }
+          return {
+            anatomyTaps: anatomy === null ? null : f32Tensor(anatomy, [L, layout.stride]),
+            activity: activity === null || request.activity === null
+              ? null
+              : {
+                  state: f32Tensor(activity.state, [L, activityStateLayout(s).stride]),
+                  traces: f32Tensor(activity.traces, [request.activity.traces.length, request.activity.rowCount]),
+                  population: activity.population === null ? null : f32Tensor(activity.population, [L, s.dFF + H]),
+                },
+            patterns,
+          };
+        } finally {
+          release();
+        }
+      },
+      async cancel() {
+        if (!open) return;
+        open = false;
+        release();
+      },
+    };
+  };
+
+  // ------------------------------------------------------------------ surface ---
+  let grams: BlockSitesResident<"head_grams"> | null = null;
+  const backend: BrowserBlockSitesBackend = {
+    capabilities: () => capabilities,
+
+    async residentHeadGrams() {
+      const s = requireUnits();
+      if (grams === null) {
+        const hd = s.headDim;
+        const all = new Float32Array(L * s.nHeads * hd * hd);
+        for (let layer = 0; layer < L; layer += 1) all.set(await layerGrams(layer), layer * s.nHeads * hd * hd);
+        grams = resident("head_grams", [L, s.nHeads, hd, hd], all);
+      }
+      return grams;
+    },
+    async uploadUnitScales(scales: F32Tensor) {
+      const s = requireUnits();
+      requireTensorShape(scales, "f32", [L, 2 * s.dFF + s.nHeads], "unit scales");
+      return resident("unit_scales", scales.shape, Float32Array.from(scales.data));
+    },
+    async uploadLensLayer(family, lensSite, layer, matrix) {
+      requireTensorShape(matrix, "f32", [d, d], "lens matrix");
+      if (lensSite === "mid") requireUnits();
+      return resident("lens_layer", [1, d, d], { family, site: lensSite, layer, matrix: Float32Array.from(matrix.data) } satisfies StoredLens, { family, site: lensSite, layer }) as BlockSitesLensLayer;
+    },
+    async uploadEmbeddingStatistics(value: BlockSitesEmbeddingStatistics) {
+      requireTensorShape(value.meanE, "f32", [d], "mean_E");
+      requireTensorShape(value.sigmaE, "f32", [d, d], "Σ_E");
+      requireTensorShape(value.mask, "u32", [Math.ceil(V / 32)], "token mask");
+      const keep = Uint8Array.from({ length: V }, (_, v) => (value.mask.data[v >>> 5] >>> (v & 31)) & 1);
+      return resident("embedding_statistics", [d + d * d], { meanE: Float32Array.from(value.meanE.data), sigmaE: Float32Array.from(value.sigmaE.data), keep } satisfies StoredStatistics);
+    },
+    async release(handle) {
+      if (handle.kind !== "head_grams") residents.delete(handle.id);
+    },
+
+    openReplay,
+    async attentionRows(capture, heads) {
+      const s = requireUnits();
+      const data = stored<StoredPatterns>(capture, "pattern_capture");
+      const pos = data.position;
+      const H = s.nHeads;
+      const KV = s.nKvHeads;
+      const hd = s.headDim;
+      const out = new Float32Array(heads.length * (pos + 1));
+      heads.forEach(({ layer, head }, n) => {
+        const index = data.layers.indexOf(layer);
+        if (index < 0) throw new RangeError(`layer ${layer} was not captured`);
+        if (!(Number.isSafeInteger(head) && head >= 0 && head < H)) throw new RangeError(`head ${head} is outside the layer`);
+        const g = Math.floor(head / (H / KV));
+        const local = isLocalAttentionLayer(s, layer) && s.slidingWindow !== null;
+        const lo = local ? Math.max(0, pos - s.slidingWindow! + 1) : 0;
+        const q = data.queries[index];
+        const k = data.keys[index];
+        const scores = new Float64Array(pos + 1).fill(-Infinity);
+        let max = -Infinity;
+        for (let j = lo; j <= pos; j += 1) {
+          let dot = 0;
+          for (let i = 0; i < hd; i += 1) dot += q[head * hd + i] * k[(j * KV + g) * hd + i];
+          let score = dot * s.attnScaling;
+          if (s.attnLogitSoftcap !== null) score = Math.tanh(score / s.attnLogitSoftcap) * s.attnLogitSoftcap;
+          scores[j] = score;
+          max = Math.max(max, score);
+        }
+        let total = 0;
+        for (let j = lo; j <= pos; j += 1) total += Math.exp(scores[j] - max);
+        for (let j = 0; j <= pos; j += 1) out[n * (pos + 1) + j] = scores[j] === -Infinity ? 0 : Math.exp(scores[j] - max) / total;
+      });
+      return f32Tensor(out, [heads.length, pos + 1]);
+    },
+
+    async unitWeightRows(kind: UnitWeightRowsKind, list: readonly BlockSitesUnitRef[]) {
+      const s = requireUnits();
+      const hd = s.headDim;
+      const width = kind === "neuron_write" ? d : kind === "neuron_read" ? 2 * d : kind === "head_write" ? d * hd : 3 * hd * d;
+      const out = new Float32Array(list.length * width);
+      for (const [n, unit] of list.entries()) {
+        checkLayer(unit.layer);
+        const base = n * width;
+        if (kind === "neuron_write" || kind === "neuron_read") {
+          if (!(Number.isSafeInteger(unit.index) && unit.index >= 0 && unit.index < s.dFF)) throw new RangeError(`neuron ${unit.index} is outside the layer`);
+          const weights = await model.neuronWeights(unit.layer, Uint32Array.of(unit.index));
+          if (kind === "neuron_write") {
+            const g = s.sandwich ? (await mlpOutGain(unit.layer))?.weight ?? null : null;
+            for (let i = 0; i < d; i += 1) out[base + i] = weights.down[i] * (g === null ? 1 : g[i]);
+          } else {
+            const g = (await mlpInGain(unit.layer))!.weight;
+            [weights.gate!, weights.up].forEach((row, part) => {
+              let norm = 0;
+              for (let i = 0; i < d; i += 1) norm += (g[i] * row[i]) ** 2;
+              norm = Math.max(Math.sqrt(norm), 1e-12);
+              for (let i = 0; i < d; i += 1) out[base + part * d + i] = (g[i] * row[i]) / norm;
+            });
+          }
+          continue;
+        }
+        if (!(Number.isSafeInteger(unit.index) && unit.index >= 0 && unit.index < s.nHeads)) throw new RangeError(`head ${unit.index} is outside the layer`);
+        const weights = await model.headWeights(unit.layer, Uint32Array.of(unit.index));
+        if (kind === "head_write") {
+          const g = s.sandwich ? (await attnOutGain(unit.layer))?.weight ?? null : null;
+          for (let i = 0; i < d; i += 1) {
+            for (let j = 0; j < hd; j += 1) out[base + i * hd + j] = (g === null ? 1 : g[i]) * weights.o[j * d + i];
+          }
+        } else {
+          const g = (await attnInGain(unit.layer))!.weight;
+          [weights.q, weights.k, weights.v].forEach((rows, role) => {
+            for (let r = 0; r < hd; r += 1) {
+              for (let i = 0; i < d; i += 1) out[base + (role * hd + r) * d + i] = g[i] * rows[r * d + i];
+            }
+          });
+        }
+      }
+      const shape = kind === "neuron_write" ? [list.length, d] : kind === "neuron_read" ? [list.length, 2, d] : kind === "head_write" ? [list.length, d, hd] : [list.length, 3, hd, d];
+      return f32Tensor(out, shape);
+    },
+    async headWriteGrams(heads) {
+      const s = requireUnits();
+      const hd = s.headDim;
+      const out = new Float32Array(heads.length * hd * hd);
+      for (const [n, { layer, head }] of heads.entries()) {
+        checkLayer(layer);
+        out.set((await layerGrams(layer)).subarray(head * hd * hd, (head + 1) * hd * hd), n * hd * hd);
+      }
+      return f32Tensor(out, [heads.length, hd, hd]);
+    },
+    async layerWriteScores(x, layers) {
+      const s = requireUnits();
+      requireTensorShape(x, "f32", [layers.length, null, d], "write-score rows");
+      const [c, m] = [x.shape[0], x.shape[1]];
+      const F = s.dFF;
+      const out = new Float32Array(c * m * F);
+      for (let l = 0; l < c; l += 1) {
+        checkLayer(layers[l]);
+        const g = s.sandwich ? (await mlpOutGain(layers[l]))?.weight ?? null : null;
+        // factor [d, m]: γ_mo ⊙ x_r as column r.
+        const factor = new Float32Array(d * m);
+        for (let r = 0; r < m; r += 1) for (let i = 0; i < d; i += 1) factor[i * m + r] = x.data[(l * m + r) * d + i] * (g === null ? 1 : g[i]);
+        for await (const { first, weights } of neuronChunks(layers[l])) {
+          const count = weights.down.length / d;
+          const scores = await product(weights.down, count, d, factor, m);
+          for (let n = 0; n < count; n += 1) for (let r = 0; r < m; r += 1) out[(l * m + r) * F + first + n] = scores[n * m + r];
+        }
+      }
+      return f32Tensor(out, [c, m, F]);
+    },
+    async layerReadScores(x, layers) {
+      const s = requireUnits();
+      requireTensorShape(x, "f32", [layers.length, null, d], "read-score rows");
+      const [c, m] = [x.shape[0], x.shape[1]];
+      const F = s.dFF;
+      const out = new Float32Array(c * 2 * m * F);
+      for (let l = 0; l < c; l += 1) {
+        checkLayer(layers[l]);
+        const g = (await mlpInGain(layers[l]))!.weight;
+        const factor = new Float32Array(d * m);
+        for (let r = 0; r < m; r += 1) for (let i = 0; i < d; i += 1) factor[i * m + r] = x.data[(l * m + r) * d + i];
+        for await (const { first, weights } of neuronChunks(layers[l])) {
+          const count = weights.up.length / d;
+          for (const [part, rows] of [weights.gate!, weights.up].entries()) {
+            const unit = new Float32Array(count * d);
+            for (let n = 0; n < count; n += 1) {
+              let norm = 0;
+              for (let i = 0; i < d; i += 1) norm += (g[i] * rows[n * d + i]) ** 2;
+              norm = Math.max(Math.sqrt(norm), 1e-12);
+              for (let i = 0; i < d; i += 1) unit[n * d + i] = (g[i] * rows[n * d + i]) / norm;
+            }
+            const scores = await product(unit, count, d, factor, m);
+            for (let n = 0; n < count; n += 1) for (let r = 0; r < m; r += 1) out[((l * 2 + part) * m + r) * F + first + n] = scores[n * m + r];
+          }
+        }
+      }
+      return f32Tensor(out, [c, 2, m, F]);
+    },
+    async neuronContributions(g, act, mlpO, layers) {
+      const s = requireUnits();
+      const c = layers.length;
+      const F = s.dFF;
+      const out = new Float32Array(c * F);
+      for (let l = 0; l < c; l += 1) {
+        checkLayer(layers[l]);
+        const gm = s.sandwich ? (await mlpOutGain(layers[l]))?.weight ?? null : null;
+        const r = s.sandwich ? rmsScale(mlpO.data, l * d, d, s.rmsEps) : 1;
+        const factor = Float32Array.from({ length: d }, (_, i) => g.data[l * d + i] * (gm === null ? 1 : gm[i]));
+        for await (const { first, weights } of neuronChunks(layers[l])) {
+          const count = weights.down.length / d;
+          const dots = await product(weights.down, count, d, factor, 1);
+          for (let n = 0; n < count; n += 1) out[l * F + first + n] = act.data[l * F + first + n] * dots[n] * r;
+        }
+      }
+      return f32Tensor(out, [c, F]);
+    },
+    async headContributions(g, z, attnO, layers) {
+      const s = requireUnits();
+      const c = layers.length;
+      const H = s.nHeads;
+      const hd = s.headDim;
+      const out = new Float32Array(c * H);
+      for (let l = 0; l < c; l += 1) {
+        const writes = await headWrites(layers[l]);
+        const r = s.sandwich ? rmsScale(attnO.data, l * d, d, s.rmsEps) : 1;
+        for (let h = 0; h < H; h += 1) {
+          let total = 0;
+          for (let j = 0; j < hd; j += 1) {
+            const col = h * hd + j;
+            let dot = 0;
+            for (let i = 0; i < d; i += 1) dot += g.data[l * d + i] * writes[col * d + i];
+            total += dot * z.data[l * H * hd + col];
+          }
+          out[l * H + h] = r * total;
+        }
+      }
+      return f32Tensor(out, [c, H]);
+    },
+    async headWriteNorms(z, attnO, layers) {
+      const s = requireUnits();
+      const c = layers.length;
+      const H = s.nHeads;
+      const hd = s.headDim;
+      const out = new Float32Array(c * H);
+      for (let l = 0; l < c; l += 1) {
+        checkLayer(layers[l]);
+        const G = await layerGrams(layers[l]);
+        const r = s.sandwich ? rmsScale(attnO.data, l * d, d, s.rmsEps) : 1;
+        for (let h = 0; h < H; h += 1) {
+          let q = 0;
+          for (let a = 0; a < hd; a += 1) {
+            let row = 0;
+            for (let b = 0; b < hd; b += 1) row += G[(h * hd + a) * hd + b] * z.data[l * H * hd + h * hd + b];
+            q += z.data[l * H * hd + h * hd + a] * row;
+          }
+          out[l * H + h] = Math.sqrt(Math.max(0, q)) * r;
+        }
+      }
+      return f32Tensor(out, [c, H]);
+    },
+    async vocabRowsTimes(request) {
+      const n = request.ids.length;
+      const stats = request.kind === "embed" ? statistics(request.statistics!) : null;
+      const rows = await vocabRows(request.kind, request.ids, stats);
+      let factor: Float32Array;
+      let m: number;
+      if ("lens" in request.factor) {
+        const matrix = lens(request.factor.lens).matrix;
+        m = d;
+        factor = request.factor.transpose ? transpose(matrix, d, d) : matrix;
+      } else {
+        requireTensorShape(request.factor, "f32", [d, null], "vocabulary factor");
+        m = request.factor.shape[1];
+        factor = request.factor.data;
+      }
+      return f32Tensor(await product(rows, n, d, factor, m), [n, m]);
+    },
+    async vocabReadoutTopK(rows, k) {
+      checkK(k);
+      const n = rows.shape[0];
+      requireTensorShape(rows, "f32", [n, d], "readout rows");
+      let read;
+      try {
+        read = await model.lensRead(rows.data, { nRows: n, topK: k });
+      } catch (error) {
+        throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+      }
+      const width = read.topK;
+      const ids = new Int32Array(n * k);
+      const logits = new Float32Array(n * k).fill(-Infinity);
+      for (let r = 0; r < n; r += 1) {
+        for (let j = 0; j < Math.min(k, width); j += 1) {
+          ids[r * k + j] = read.topIds[r * width + j];
+          logits[r * k + j] = Math.log(read.topProbs[r * width + j]) + read.logsumexp[r];
+        }
+      }
+      return { ids: i32Tensor(ids, [n, k]), logits: f32Tensor(logits, [n, k]), logSumExp: f32Tensor(Float32Array.from(read.logsumexp.subarray(0, n)), [n]) };
+    },
+    async vocabTokenLogits(rows, ids) {
+      const n = rows.shape[0];
+      const j = ids.shape[1];
+      const all = await vocabLogits(rows.data, n, false);
+      const out = new Float32Array(n * j);
+      const lse = new Float32Array(n);
+      for (let r = 0; r < n; r += 1) {
+        lse[r] = logSumExpRow(all, r * V, V);
+        for (let c = 0; c < j; c += 1) out[r * j + c] = all[r * V + ids.data[r * j + c]];
+      }
+      return { logits: f32Tensor(out, [n, j]), logSumExp: f32Tensor(lse, [n]) };
+    },
+    async vocabLogitMoments(rows, statsHandle) {
+      const n = rows.shape[0];
+      const keep = statsHandle ? statistics(statsHandle).keep : null;
+      const all = await vocabLogits(rows.data, n, false);
+      const out = new Float32Array(2 * n);
+      for (let r = 0; r < n; r += 1) {
+        let count = 0;
+        let mean = 0;
+        for (let v = 0; v < V; v += 1) if (!keep || keep[v]) { mean += all[r * V + v]; count += 1; }
+        mean /= count;
+        let m2 = 0;
+        let m3 = 0;
+        let m4 = 0;
+        for (let v = 0; v < V; v += 1) {
+          if (keep && !keep[v]) continue;
+          const c = all[r * V + v] - mean;
+          m2 += c * c;
+          m3 += c * c * c;
+          m4 += c * c * c * c;
+        }
+        const variance = Math.max(m2 / count, SCALE_EPS);
+        out[2 * r] = m3 / count / variance ** 1.5;
+        out[2 * r + 1] = m4 / count / variance ** 2;
+      }
+      return f32Tensor(out, [n, 2]);
+    },
+    async footprintTopK(u, k, handle) {
+      checkK(k);
+      const stats = statistics(handle);
+      const n = u.shape[0];
+      const kept = stats.keep.reduce((a, b) => a + b, 0);
+      const width = Math.min(k, kept);
+      // `u · E[v]` for every token: `W_U = E` (tied), so lm_head over `u` as the normed row.
+      const raw = await vocabLogits(u.data, n, true);
+      const s = embedScale();
+      const ids = new Int32Array(n * width);
+      const z = new Float32Array(n * width);
+      for (let r = 0; r < n; r += 1) {
+        const scale = Math.sqrt(Math.max(variance(stats, u.data, r * d), SCALE_EPS));
+        let offset = 0;
+        for (let i = 0; i < d; i += 1) offset += u.data[r * d + i] * stats.meanE[i];
+        const all = new Float64Array(V);
+        for (let v = 0; v < V; v += 1) all[v] = stats.keep[v] ? (raw[r * V + v] * s - offset) / scale : -Infinity;
+        topIndices(all, width).forEach((v, j) => {
+          ids[r * width + j] = v;
+          z[r * width + j] = all[v];
+        });
+      }
+      return { ids: i32Tensor(ids, [n, width]), z: f32Tensor(z, [n, width]) };
+    },
+    async unembedCotangent(hFinal, ids) {
+      const n = ids.length;
+      const { weight, eps } = await finalGain();
+      const rows = await model.unembedRows(Uint32Array.from(ids));
+      const out = new Float32Array(n * d);
+      for (let r = 0; r < n; r += 1) {
+        const scale = rmsScale(hFinal.data, r * d, d, eps);
+        for (let i = 0; i < d; i += 1) out[r * d + i] = scale * weight[i] * rows[r * d + i];
+      }
+      return f32Tensor(out, [n, d]);
+    },
+    async slensProbes(request) {
+      const stats = statistics(request.statistics);
+      const P = request.eTilde.shape[0];
+      const out = new Float32Array(request.lens.length * P);
+      request.lens.forEach((handle, c) => {
+        const { layer, matrix } = lens(handle);
+        const x = Float32Array.from({ length: d }, (_, i) => request.hidden.data[layer * d + i] - request.meansOut.data[layer * d + i]);
+        const u = new Float32Array(d);
+        for (let i = 0; i < d; i += 1) for (let j = 0; j < d; j += 1) u[j] += x[i] * matrix[i * d + j];
+        const scale = Math.sqrt(Math.max(variance(stats, u, 0), SCALE_EPS));
+        for (let q = 0; q < P; q += 1) {
+          let dot = 0;
+          for (let i = 0; i < d; i += 1) dot += u[i] * request.eTilde.data[q * d + i];
+          out[c * P + q] = dot / scale;
+        }
+      });
+      return f32Tensor(out, [request.lens.length, P]);
+    },
+    async footprintDirections(handles, ids, statsHandle) {
+      const stats = statistics(statsHandle);
+      const e = await vocabRows("embed", ids, stats);
+      const out = new Float32Array(handles.length * ids.length * d);
+      for (const [c, handle] of handles.entries()) {
+        // M e_v for every v: rows e [n, d] times Mᵀ.
+        const part = await product(e, ids.length, d, transpose(lens(handle).matrix, d, d), d);
+        out.set(part, c * ids.length * d);
+      }
+      return f32Tensor(out, [handles.length, ids.length, d]);
+    },
+    async lensTransport(rows, handles, transposed) {
+      requireTensorShape(rows, "f32", [handles.length, null, d], "transport rows");
+      const m = rows.shape[1];
+      const out = new Float32Array(rows.data.length);
+      for (const [c, handle] of handles.entries()) {
+        const { matrix } = lens(handle);
+        const part = await product(rows.data.subarray(c * m * d, (c + 1) * m * d), m, d, transposed ? transpose(matrix, d, d) : matrix, d);
+        out.set(part, c * m * d);
+      }
+      return f32Tensor(out, rows.shape);
+    },
+    async batchedMatmul(a, b) {
+      const [B, m, k] = a.shape;
+      const n = b.shape[2];
+      requireTensorShape(b, "f32", [B, k, null], "matmul right");
+      const out = new Float32Array(B * m * n);
+      for (let z = 0; z < B; z += 1) {
+        out.set(await product(a.data.subarray(z * m * k, (z + 1) * m * k), m, k, b.data.subarray(z * k * n, (z + 1) * k * n), n), z * m * n);
+      }
+      return f32Tensor(out, [B, m, n]);
+    },
+    async batchedQuadraticForm(x, matrix) {
+      const [B, n] = x.shape;
+      const data = "data" in matrix ? matrix : null;
+      const sigma = data ? null : statistics(matrix as BlockSitesResident<"embedding_statistics">).sigmaE;
+      const shared = data ? data.shape.length === 2 : true;
+      const out = new Float32Array(B);
+      for (let z = 0; z < B; z += 1) {
+        const M = sigma ?? data!.data;
+        const base = shared ? 0 : z * n * n;
+        let total = 0;
+        for (let i = 0; i < n; i += 1) {
+          let row = 0;
+          for (let j = 0; j < n; j += 1) row += M[base + i * n + j] * x.data[z * n + j];
+          total += x.data[z * n + i] * row;
+        }
+        out[z] = total;
+      }
+      return f32Tensor(out, [B]);
+    },
+    async groupedRowNorms(x, width) {
+      const [n, total] = x.shape;
+      const g = total / width;
+      const out = new Float32Array(n * g);
+      for (let r = 0; r < n; r += 1) {
+        for (let c = 0; c < g; c += 1) {
+          let sum = 0;
+          for (let i = 0; i < width; i += 1) sum += x.data[r * total + c * width + i] ** 2;
+          out[r * g + c] = Math.sqrt(sum);
+        }
+      }
+      return f32Tensor(out, [n, g]);
+    },
+    async chanMerge(state, rows) {
+      const [r, dim] = rows.shape;
+      if (r === 0) return state;
+      const mean = new Float32Array(dim);
+      const m2 = new Float32Array(dim);
+      for (let i = 0; i < dim; i += 1) {
+        let chunkMean = 0;
+        for (let t = 0; t < r; t += 1) chunkMean += rows.data[t * dim + i];
+        chunkMean /= r;
+        let chunkM2 = 0;
+        for (let t = 0; t < r; t += 1) chunkM2 += (rows.data[t * dim + i] - chunkMean) ** 2;
+        const total = state.count + r;
+        const delta = chunkMean - state.mean.data[i];
+        mean[i] = state.mean.data[i] + (delta * r) / total;
+        m2[i] = state.m2.data[i] + chunkM2 + (delta * delta * state.count * r) / total;
+      }
+      return { count: state.count + r, mean: f32Tensor(mean, [dim]), m2: f32Tensor(m2, [dim]) };
+    },
+    async logSumExp(x) {
+      const [n, m] = x.shape;
+      const out = new Float32Array(n);
+      for (let r = 0; r < n; r += 1) out[r] = logSumExpRow(x.data, r * m, m);
+      return f32Tensor(out, [n]);
+    },
+    async topK(x, k) {
+      const [n, m] = x.shape;
+      if (!Number.isSafeInteger(k) || k < 1 || k > 1024) throw new RangeError("top-k takes 1 to 1024");
+      const width = Math.min(k, m);
+      const values = new Float32Array(n * width);
+      const indices = new Int32Array(n * width);
+      for (let r = 0; r < n; r += 1) {
+        topIndices(x.data.subarray(r * m, (r + 1) * m), width).forEach((i, j) => {
+          values[r * width + j] = x.data[r * m + i];
+          indices[r * width + j] = i;
+        });
+      }
+      return { values: f32Tensor(values, [n, width]), indices: i32Tensor(indices, [n, width]) };
+    },
+  };
+  return backend;
+}
+
+/** `[rows, cols]` → `[cols, rows]`. */
+function transpose(matrix: Float32Array, rows: number, cols: number): Float32Array {
+  const out = new Float32Array(rows * cols);
+  for (let r = 0; r < rows; r += 1) for (let c = 0; c < cols; c += 1) out[c * rows + r] = matrix[r * cols + c];
+  return out;
+}
+
+/** `1 / sqrt(mean(x²) + ε)` of the row at `offset`. */
+function rmsScale(x: ArrayLike<number>, offset: number, width: number, eps: number): number {
+  let sum = 0;
+  for (let i = 0; i < width; i += 1) sum += x[offset + i] ** 2;
+  return 1 / Math.sqrt(sum / width + eps);
+}
+
+/** Top `k` of `values` by value desc, index asc, skipping `−∞`. */
+function topIndices(values: ArrayLike<number>, k: number): number[] {
+  const order: number[] = [];
+  for (let i = 0; i < values.length; i += 1) if (values[i] !== -Infinity) order.push(i);
+  order.sort((a, b) => (values[b] - values[a]) || a - b);
+  return order.slice(0, k);
+}
