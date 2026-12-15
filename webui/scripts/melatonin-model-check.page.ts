@@ -1,0 +1,315 @@
+// The page half of melatonin-model-check.mjs: runs drowse.ai's melatonin runtime and host loop on
+// a real checkpoint in Chromium's WebGPU, against native drowse's references (parity), and times
+// prefill and decode (perf).
+
+import { HttpRangeWeightSource } from "@stdlogits/melatonin";
+import { loadDrowseCore, type DrowseCore } from "../src/hosted/runtime/drowseCore";
+import type { Program, Whitener } from "@stdlogits/drowse/core";
+import {
+  streamMelatoninGeneration,
+  type CompiledMelatoninSteering,
+  type MelatoninGenerationEngine,
+  type MelatoninGenerationPlan,
+} from "../src/hosted/runtime/melatonin/melatoninGeneration";
+import { MelatoninRuntime } from "../src/hosted/runtime/melatonin/melatoninRuntime";
+import { PreparedSteering, type SteeringModelPort, type UnitGatePort } from "../src/hosted/runtime/melatonin/steering";
+
+type Control = {
+  prompt: boolean; generated: boolean; thinking: boolean; response: boolean;
+  first_n: number | null; after_n: number | null;
+  gate: { probe: string; op: ">" | ">=" | "<" | "<="; threshold: number } | null;
+};
+type Call =
+  | { op: "init"; n_layers: number; means: Record<string, number[]>; whitener: number[] | null }
+  | { op: "vector" | "ablation"; name: string; alpha?: number; coeff?: number; directions: Record<string, number[]>; control: Control; layers: number[] | "workspace" | null }
+  | { op: "unit"; name: string; coeff: number; control: Control; unit: { layer: number; point: "mlp.act" | "attn.z" | "mlp.experts"; start: number; stop: number; width: number; mean: number[]; expert: boolean } };
+
+interface ReferenceCase {
+  id: string;
+  expr: string;
+  calls: Call[];
+  unit_gates: Record<string, { kind: string; scale: number[]; gram: number[] | null; norm: [number, number] | null }>;
+  tokens: number[];
+  ids: number[][];
+  frames: boolean[][];
+  scores: (Record<string, number> | null)[];
+  controls: number | null;
+  forwards: number;
+}
+
+interface Reference {
+  model: string;
+  prompt: string;
+  prompt_ids: number[];
+  vocab: number;
+  neutral: Record<string, { rows: number; dim: number }>;
+  cases: ReferenceCase[];
+}
+
+/** An engine over `runtime` that captures each forward's last-position logits and prepares
+ *  steering with recording on. */
+function recordingEngine(runtime: MelatoninRuntime, overrides: Partial<MelatoninGenerationEngine> = {}) {
+  const logits: Float32Array[] = [];
+  let prepared: PreparedSteering | null = null;
+  const engine: MelatoninGenerationEngine = Object.create(runtime, {
+    forward: {
+      value: async (...args: Parameters<MelatoninRuntime["forward"]>) => {
+        const out = await runtime.forward(...args);
+        if (out.logits !== null) logits.push(out.logits.slice());
+        return out;
+      },
+    },
+    prepareSteering: {
+      value: async (compiled: CompiledMelatoninSteering) => {
+        if (compiled.program === null) return null;
+        prepared?.free();
+        prepared = await PreparedSteering.prepare(
+          runtime.model as unknown as SteeringModelPort,
+          compiled.program,
+          compiled.gates,
+          { record: true },
+        );
+        return prepared;
+      },
+    },
+    ...Object.fromEntries(Object.entries(overrides).map(([key, value]) => [key, { value }])),
+  });
+  return {
+    engine,
+    logits,
+    get prepared() { return prepared; },
+  };
+}
+
+async function fetchF32(url: string): Promise<Float32Array> {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: ${response.status}`);
+  return new Float32Array(await response.arrayBuffer());
+}
+
+function buildProgram(core: DrowseCore, calls: Call[], whitener: Whitener | null) {
+  const init = calls[0];
+  if (init?.op !== "init") throw new Error("a case's calls start with init");
+  const composer = new core.Composer(init.n_layers, init.means, init.whitener === null ? null : whitener);
+  for (const call of calls.slice(1)) {
+    if (call.op === "vector") {
+      composer.addVector(call.name, call.directions, call.alpha!, { control: call.control, layers: call.layers });
+    } else if (call.op === "ablation") {
+      composer.addAblation(call.name, call.directions, call.coeff!, { control: call.control, layers: call.layers });
+    } else if (call.op === "unit") {
+      composer.addUnit(call.name, call.unit, call.coeff, { control: call.control });
+    }
+  }
+  return composer.finish();
+}
+
+const rel = (a: ArrayLike<number>, b: ArrayLike<number>, n = b.length) => {
+  let diff = 0;
+  let scale = 0;
+  for (let i = 0; i < n; i += 1) {
+    diff = Math.max(diff, Math.abs(a[i] - b[i]));
+    scale = Math.max(scale, Math.abs(b[i]));
+  }
+  return diff / Math.max(scale, 1e-12);
+};
+
+export async function parity(base: string, options: { prefillChunk: number; contextTokens: number }) {
+  const core = await loadDrowseCore();
+  const reference = await (await fetch(`${base}/reference.json`)).json() as Reference;
+  const runtime = await MelatoninRuntime.load(new HttpRangeWeightSource(base), {
+    maxSequence: options.contextTokens,
+    prefillChunkSize: options.prefillChunk,
+  });
+  try {
+    const promptIds = runtime.promptTokenIds({ kind: "raw", prompt: reference.prompt });
+    const fit = new core.WhitenerFit();
+    const init = reference.cases.flatMap((entry) => entry.calls).find((call) => call.op === "init") as
+      | Extract<Call, { op: "init" }>
+      | undefined;
+    let whitener: Whitener | null = null;
+    if (init !== undefined) {
+      for (const [layer, shape] of Object.entries(reference.neutral)) {
+        const acts = await fetchF32(`${base}/neutral-${layer}.bin`);
+        if (acts.length !== shape.rows * shape.dim) throw new Error(`neutral-${layer}.bin has ${acts.length} values`);
+        fit.addLayer(Number(layer), acts, init.means[layer]);
+      }
+      whitener = fit.finish(1);
+    }
+    const cases = [];
+    for (const entry of reference.cases) {
+      const program = entry.calls.length === 0 ? null : buildProgram(core, entry.calls, whitener);
+      const units = new Map<string, UnitGatePort>(Object.entries(entry.unit_gates).map(([probe, gate]) => [
+        probe,
+        new core.UnitGate(gate.kind, gate.scale, gate.gram, gate.norm),
+      ]));
+      const compiled: CompiledMelatoninSteering = { program, gates: { units } };
+      const run = recordingEngine(runtime);
+      const tokens: number[] = [];
+      const plan: MelatoninGenerationPlan = {
+        input: { kind: "raw", prompt: reference.prompt },
+        sampling: { temperature: 0, max_tokens: entry.tokens.length },
+        hookProgram: program === null ? null : compiled,
+        onRawToken: (row) => { if (row.tokenId !== null) tokens.push(row.tokenId); },
+      };
+      const result = await streamMelatoninGeneration(run.engine, plan, () => {});
+      const nativeLogits = await fetchF32(`${base}/logits-${entry.id}.bin`);
+      const vocab = reference.vocab;
+      const logitErr = run.logits.slice(0, entry.forwards).map((row, index) =>
+        rel(row, nativeLogits.subarray(index * vocab, (index + 1) * vocab), Math.min(vocab, row.length)));
+      const records = run.prepared?.records ?? [];
+      const frames = records.map((record) => record.frame);
+      const nativeFrames = entry.controls !== null && entry.controls > 1 ? entry.frames : frames;
+      let scoreErr = 0;
+      let scoresCompared = 0;
+      records.forEach((record, index) => {
+        for (const [key, value] of Object.entries(record.scores ?? {})) {
+          const native = entry.scores[index]?.[key];
+          if (native === undefined) {
+            scoreErr = Infinity;
+            continue;
+          }
+          scoresCompared += 1;
+          scoreErr = Math.max(scoreErr, Math.abs(value - native) / Math.max(1, Math.abs(native)));
+        }
+      });
+      const firstDivergence = entry.tokens.findIndex((token, index) => tokens[index] !== token);
+      cases.push({
+        id: entry.id,
+        expr: entry.expr,
+        tokensMatch: firstDivergence === -1 && tokens.length === entry.tokens.length,
+        firstDivergence,
+        tokens: tokens.length,
+        forwards: run.logits.length,
+        nativeForwards: entry.forwards,
+        maxLogitRel: Math.max(...logitErr),
+        firstLogitRel: logitErr[0],
+        framesMatch: JSON.stringify(frames) === JSON.stringify(nativeFrames),
+        gatesFired: entry.controls !== null && entry.controls > 1
+          ? frames.slice(1).map((frame) => frame.slice(1).map(Number).join("")).join(" ")
+          : null,
+        scoresCompared,
+        maxScoreErr: scoreErr,
+        text: result.text,
+      });
+      run.prepared?.free();
+      program?.free();
+    }
+    return {
+      model: reference.model,
+      adapter: runtime.context.adapterName,
+      promptIdsMatch: JSON.stringify(promptIds) === JSON.stringify(reference.prompt_ids),
+      cases,
+    };
+  } finally {
+    runtime.free();
+  }
+}
+
+/** A steering program of an `alpha` push along one random unit direction and a half ablation of
+ *  another, on every layer (the same work a real vector and ablation do; synthetic geometry). */
+function syntheticSteering(core: DrowseCore, layers: number, width: number): CompiledMelatoninSteering & { program: Program } {
+  let seed = 12345;
+  const random = () => {
+    seed = (seed * 48271) % 2147483647;
+    return seed / 2147483647 - 0.5;
+  };
+  const unit = () => {
+    const v = Float32Array.from({ length: width }, random);
+    const norm = Math.hypot(...v);
+    return v.map((x) => x / norm);
+  };
+  const factors = new core.WhitenerFactors();
+  const rank = 16;
+  const identity = new Float64Array(rank * width);
+  for (let i = 0; i < rank; i += 1) identity[i * width + i] = 1;
+  const means: Record<number, Float32Array> = {};
+  const a: Record<number, Float32Array> = {};
+  const b: Record<number, Float32Array> = {};
+  for (let layer = 0; layer < layers; layer += 1) {
+    means[layer] = new Float32Array(width);
+    factors.addLayer(layer, means[layer], identity, new Float64Array(rank).fill(1), 1e-3);
+    a[layer] = unit();
+    b[layer] = unit();
+  }
+  const composer = new core.Composer(layers, means, factors.finish());
+  composer.addVector("a", a, 4, {});
+  composer.addAblation("b", b, 0.5, {});
+  return { program: composer.finish(), gates: {} };
+}
+
+export async function perf(base: string, options: {
+  prefillChunk: number;
+  contextTokens: number;
+  decodeTokens: number;
+  prefillTokens: number;
+  repeats: number;
+}) {
+  const core = await loadDrowseCore();
+  const loadStart = performance.now();
+  const runtime = await MelatoninRuntime.load(new HttpRangeWeightSource(base), {
+    maxSequence: options.contextTokens,
+    prefillChunkSize: options.prefillChunk,
+  });
+  const loadMs = performance.now() - loadStart;
+  try {
+    const info = runtime.model.info;
+    const steered = syntheticSteering(core, info.num_layers, info.hidden_size);
+    const text = "The history of the city begins with a small settlement on the river, where traders met to exchange grain, salt and cloth. ";
+    let ids = runtime.tokenize(text);
+    while (ids.length < options.prefillTokens) ids = ids.concat(ids);
+    const longPrompt = ids.slice(0, options.prefillTokens);
+    const shortPrompt = runtime.tokenize("Once upon a time,");
+    const noStop = Object.fromEntries([...runtime.stopTokenIds].map((id) => [id, -100]));
+    const median = (values: number[]) => [...values].sort((x, y) => x - y)[Math.floor(values.length / 2)];
+    const measure = async (hookProgram: CompiledMelatoninSteering | null) => {
+      const decode: number[] = [];
+      const prefill: number[] = [];
+      runtime.resetPoolPeak();
+      for (let repeat = 0; repeat < options.repeats + 1; repeat += 1) {
+        const longRun = recordingEngine(runtime, { promptTokenIds: () => longPrompt });
+        const pre = await streamMelatoninGeneration(longRun.engine, {
+          input: { kind: "raw", prompt: "" },
+          sampling: { temperature: 0, max_tokens: 1 },
+          hookProgram,
+        }, () => {});
+        const shortRun = recordingEngine(runtime, { promptTokenIds: () => shortPrompt });
+        const dec = await streamMelatoninGeneration(shortRun.engine, {
+          input: { kind: "raw", prompt: "" },
+          sampling: { temperature: 0, max_tokens: options.decodeTokens, logit_bias: noStop },
+          hookProgram,
+        }, () => {});
+        longRun.prepared?.free();
+        shortRun.prepared?.free();
+        if (repeat === 0) continue; // warm-up: pipelines compile on first use
+        prefill.push(pre.prefillTokensPerSecond ?? 0);
+        decode.push(dec.decodeTokensPerSecond ?? 0);
+        if (dec.tokens !== options.decodeTokens) throw new Error(`decode ran ${dec.tokens} tokens`);
+      }
+      const memory = runtime.memoryStats();
+      return {
+        prefillTokPerS: median(prefill),
+        decodeTokPerS: median(decode),
+        prefillSamples: prefill,
+        decodeSamples: decode,
+        peakGpuMiB: memory.total_peak_gpu_bytes / 2 ** 20,
+        weightsMiB: memory.weight_bytes / 2 ** 20,
+        sessionCacheMiB: memory.session_cache_bytes / 2 ** 20,
+        poolPeakMiB: memory.pool_peak_allocated_bytes / 2 ** 20,
+      };
+    };
+    const unsteered = await measure(null);
+    const steeredResult = await measure(steered);
+    steered.program.free();
+    return {
+      model: info.model_type,
+      layers: info.num_layers,
+      hidden: info.hidden_size,
+      adapter: runtime.context.adapterName,
+      loadMs,
+      unsteered,
+      steered: steeredResult,
+    };
+  } finally {
+    runtime.free();
+  }
+}
