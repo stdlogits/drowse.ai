@@ -55,6 +55,7 @@ import {
   type WebLlmCaptureRuntimePort,
 } from "./webLlmActivationCapture";
 import type { CaptureMessage as DrowseCaptureMessage, CaptureRow as DrowseCaptureRow } from "./generationPlan";
+import { sharedTokenPrefix } from "./choiceScoring";
 import {
   type GeneratedToken,
   type GenerationResult,
@@ -1768,13 +1769,6 @@ function validateTemplateForScoring(
       );
     }
   }
-}
-
-function sharedTokenPrefix(left: readonly number[], right: readonly number[]): number {
-  const length = Math.min(left.length, right.length);
-  let index = 0;
-  while (index < length && left[index] === right[index]) index += 1;
-  return index;
 }
 
 function requireChatRole(value: string): "system" | "user" | "assistant" {
