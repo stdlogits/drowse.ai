@@ -80,10 +80,24 @@ import {
   resolveUnitAtom,
   unitMean,
   unitTap,
+  unitTapScale,
   type BrowserUnitProgramSource,
 } from "./units/unitProgram";
 import { slensProbeDigest, unitProbeDigest } from "./units/probeDigest";
 import { servedUnit, unitName, type UnitRef } from "./units/unitReader";
+import type {
+  Control as CoreControl,
+  GeometryProbe as CoreGeometryProbe,
+  LayerScope as CoreLayerScope,
+  Manifold as CoreManifoldObject,
+  Program as CoreProgram,
+  UnitSpec as CoreUnitSpec,
+  Whitener as CoreWhitener,
+} from "@stdlogits/drowse/core";
+import { loadDrowseCore } from "./drowseCore";
+import type { ResidualGatePort } from "./melatonin/steering";
+
+const drowseCore = await loadDrowseCore();
 
 interface CoreManifold {
   key: string;
@@ -169,6 +183,31 @@ export type BrowserCompiledSteering = StructuredHookProgramBuffers & {
   steeringDepth?: number;
 };
 
+/** A unit gate's reading as the generation binds it on the loaded model: a neuron's tap over its
+ *  pole scales, a head's write norm over its scale (which needs the head's write matrix). */
+export interface MelatoninUnitGateSpec {
+  readonly unit: UnitRef;
+  /** `[+, −]` for a neuron, `[scale]` for a head (native `UnitsInstrument._scale`). */
+  readonly scale: readonly number[];
+}
+
+/** A steering expression as drowse-core composes it for melatonin (native
+ *  `SteeringComposer.compose` over the browser's resolved atoms), with what steering validation
+ *  answers about it. `program` is null for an empty expression. The program and its residual
+ *  gates are drowse-core objects the compiler owns: a caller frees neither. */
+export interface BrowserMelatoninSteering {
+  readonly program: CoreProgram | null;
+  /** The gates on unit taps, by the probe name the program reads. */
+  readonly unitGates: ReadonlyMap<string, MelatoninUnitGateSpec>;
+  /** The gates on attached residual (geometry) probes, by probe name. */
+  readonly residualGates: ReadonlyMap<string, ResidualGatePort>;
+  readonly activeRole: string | null;
+  readonly steeringExpression: string;
+  readonly steeringParts: SteeringPartJSON[];
+  readonly steeringTerms: readonly BrowserSteeringTermLayers[];
+  readonly steeringDepth: number;
+}
+
 interface InstalledProbeProgram {
   slots: readonly StructuredMeasurementSlot[];
   geometry: StructuredGeometryMeasurementProbe | null;
@@ -200,6 +239,9 @@ export class BrowserFeasibilityCorePackCompiler {
   private lensLiveLayers: readonly number[] | null = null;
   private saeLive = false;
   private compiledProgram: { key: string; program: StructuredHookProgramBuffers } | null = null;
+  private melatoninProgram: { key: string; steering: BrowserMelatoninSteering } | null = null;
+  private coreWhitenerValue: CoreWhitener | null = null;
+  private readonly coreManifoldObjects = new Map<CoreManifold, CoreManifoldObject>();
   private unitSource: BrowserUnitProgramSource | null = null;
   private unitSourceVersion = 0;
   private readonly attachedProbes = new Map<string, ProbeInfo>();
@@ -1038,6 +1080,288 @@ export class BrowserFeasibilityCorePackCompiler {
     this.unitSource = source;
     this.unitSourceVersion += 1;
     this.compiledProgram = null;
+    this.melatoninProgram = null;
+  }
+
+  /** `expression` composed by drowse-core for melatonin, with `probeRequests` attached for the
+   *  compile (else the session's attached probes). The last result is kept: the same expression,
+   *  probes and unit source answer the same objects. */
+  compileMelatonin(
+    expression: string,
+    probeRequests?: readonly ProbeRequest[],
+  ): BrowserMelatoninSteering {
+    const key = JSON.stringify([expression, probeRequests ?? this.listProbes(), this.unitSourceVersion]);
+    if (this.melatoninProgram?.key === key) return this.melatoninProgram.steering;
+    let steering: BrowserMelatoninSteering;
+    if (probeRequests === undefined) {
+      steering = this.composeMelatonin(expression);
+    } else {
+      const previous = [...this.attachedProbes.entries()];
+      this.attachedProbes.clear();
+      try {
+        for (const request of probeRequests) this.attachProbe(request);
+        steering = this.composeMelatonin(expression);
+      } finally {
+        this.attachedProbes.clear();
+        for (const [name, probe] of previous) this.attachedProbes.set(name, probe);
+        this.syncPinnedJlensWords();
+      }
+    }
+    this.melatoninProgram = { key, steering };
+    return steering;
+  }
+
+  /** Native `SteeringComposer.compose`: each IR term, in order, onto drowse-core's `Composer`
+   *  (`PlanBuilder`) with the neutral means and whitener: a vector with its atom's profile
+   *  (a 2-node manifold folded to `basis · share`, an instrument atom's directions), a projection
+   *  with the LEACE-projected profile, an ablation with its target's profile, a unit ablation at
+   *  its site and a `%` term with the fitted manifold itself. drowse-core does the rest (gains,
+   *  grouping by control, curved-before-affine, the wire). */
+  private composeMelatonin(expression: string): BrowserMelatoninSteering {
+    const parsed = expression.trim()
+      ? parseSteeringExpression(expression, { manifolds: this.steeringManifolds() })
+      : null;
+    const resolved = this.foldResolvedTerms(
+      (parsed?.terms ?? []).map((term) => this.resolveTerm(term)),
+    );
+    const steeringTerms = this.placeTerms(resolved);
+    const metadata = {
+      activeRole: this.activeRole(resolved),
+      steeringExpression: parsed === null ? "" : formatSteering(parsed.ir),
+      steeringParts: parsed === null ? [] : steeringParts(parsed.ir),
+      steeringTerms,
+      steeringDepth: this.layerMap.length,
+    };
+    if (parsed === null || parsed.ir.terms.length === 0) {
+      return { program: null, unitGates: new Map(), residualGates: new Map(), ...metadata };
+    }
+    const byKey = new Map(resolved.map((term) => [term.irKey, term]));
+    const whitener = this.coreWhitener();
+    const means = new Map(this.layerMap.map((layer) => [layer, Float32Array.from(this.whiteners.get(layer)!.mean)]));
+    const composer = new drowseCore.Composer(this.layerMap.length, means, whitener);
+    let program: CoreProgram;
+    try {
+      for (const { key, term } of parsed.ir.terms) {
+        const control: CoreControl = term.control ?? parsed.ir.control;
+        const entry = byKey.get(key);
+        if (entry === undefined) throw coreError("CORE_PACK_EXPRESSION_UNAVAILABLE", `${key} did not resolve`);
+        switch (term.kind) {
+          case "vector":
+            composer.addVector(key, this.melatoninProfile(entry.base), term.coeff, {
+              control, layers: drowseCore.splitLayerClause(key)[1] as CoreLayerScope,
+            });
+            break;
+          case "projected":
+            composer.addVector(key, this.melatoninProjected(entry), term.coeff, { control, layers: term.layers });
+            break;
+          case "ablation":
+            composer.addAblation(key, this.melatoninProfile(entry.base), term.coeff, { control, layers: term.layers });
+            break;
+          case "unit_ablation": {
+            const unit = entry.base.kind === "instrument" ? entry.base.unit : undefined;
+            if (unit === undefined) throw coreError("CORE_PACK_EXPRESSION_UNAVAILABLE", `${key} names no unit`);
+            composer.addUnit(key, this.melatoninUnitSpec(unit), term.coeff, { control });
+            break;
+          }
+          case "manifold": {
+            if (entry.base.kind !== "manifold") {
+              throw coreError("CORE_PACK_EXPRESSION_UNAVAILABLE", `${key} names no fitted manifold`);
+            }
+            composer.addManifold(term.manifold, this.coreManifoldObject(entry.base.manifold), term.position, term.along, {
+              onto: term.onto, control, layers: term.layers, term: key,
+            });
+            break;
+          }
+        }
+      }
+      program = composer.finish();
+    } catch (error) {
+      composer.free();
+      throw error;
+    }
+    try {
+      const { unitGates, residualGates } = this.melatoninGates(program);
+      return { program, unitGates, residualGates, ...metadata };
+    } catch (error) {
+      program.free();
+      throw error;
+    }
+  }
+
+  /** The program's gates by the probe each reads (native `resolve_gates`): a unit tap for any
+   *  unit, attached or not; an attached geometry probe through drowse-core's `GeometryProbe`. A
+   *  probe nothing attached never fires. Gates on lens and SAE probes are not served yet. */
+  private melatoninGates(program: CoreProgram): {
+    unitGates: Map<string, MelatoninUnitGateSpec>;
+    residualGates: Map<string, ResidualGatePort>;
+  } {
+    const unitGates = new Map<string, MelatoninUnitGateSpec>();
+    const residualGates = new Map<string, ResidualGatePort>();
+    for (const read of program.reads()) {
+      const name = read.probe;
+      const attached = this.attachedProbes.get(name);
+      const namespace = unitNamespaceOf(name);
+      if (attached?.family === "units" || (attached === undefined && namespace !== null)) {
+        const source = this.unitSource;
+        if (source === null || source.scales === null || source.spec === null) {
+          throw instrumentAtomUnavailable(namespace ?? "neuron");
+        }
+        const unit = attached?.family === "units"
+          ? servedUnit(attached)
+          : resolveUnitAtom(source, namespace!, name.slice(namespace!.length + 1));
+        const value = unitTapScale(source.scales, source.spec, unit).value;
+        unitGates.set(name, { unit, scale: typeof value === "number" ? [value] : [...value] });
+        continue;
+      }
+      if (attached === undefined) continue;
+      if (attached.family !== "geometry") {
+        throw Object.assign(
+          coreError("STEERING_GATE_UNAVAILABLE", `Gates on ${attached.family} probes are not available on melatonin yet (${name})`),
+          { status: 422, recoverable: true },
+        );
+      }
+      const manifold = this.manifolds.find((candidate) => candidate.selectorKey === attached.manifold);
+      if (manifold === undefined) throw coreError("CORE_PACK_SELECTOR_NOT_FOUND", `${name} reads no installed manifold`);
+      const probe: CoreGeometryProbe = new drowseCore.GeometryProbe(
+        name, this.coreManifoldObject(manifold), this.coreWhitener(), attached.top_n,
+      );
+      residualGates.set(name, {
+        layers: probe.layers,
+        gateValue: (hidden, key) => probe.gateValue(hidden, key),
+      });
+    }
+    return { unitGates, residualGates };
+  }
+
+  /** The neutral whitener as drowse-core's (native `resident_whitener`), built once. */
+  private coreWhitener(): CoreWhitener {
+    if (this.coreWhitenerValue !== null) return this.coreWhitenerValue;
+    if (this.whiteners.size !== this.layerMap.length) {
+      throw coreError(
+        "CORE_PACK_WHITENER_UNAVAILABLE",
+        "Steering on melatonin requires the exact neutral whitener",
+      );
+    }
+    const factors = new drowseCore.WhitenerFactors();
+    try {
+      for (const layer of this.layerMap) {
+        const whitener = this.whiteners.get(layer)!;
+        factors.addLayer(layer, Float32Array.from(whitener.mean), whitener.basis, whitener.eigenvalues, whitener.ridge);
+      }
+      this.coreWhitenerValue = factors.finish();
+    } finally {
+      factors.free();
+    }
+    return this.coreWhitenerValue;
+  }
+
+  /** A fitted manifold as drowse-core holds it (`Manifold.fromParts`), built once. A flat layer's
+   *  coordinate normalization is the identity (native `LayerSubspace.affine`). */
+  private coreManifoldObject(manifold: CoreManifold): CoreManifoldObject {
+    const cached = this.coreManifoldObjects.get(manifold);
+    if (cached !== undefined) return cached;
+    const tensors = manifold.tensors;
+    const shape = (key: string) => tensors.description.shapes.get(key);
+    const matrix = (key: string) => {
+      const dims = shape(key);
+      if (dims === undefined) return null;
+      const [count, width] = dims.length === 1 ? [dims[0], 1] : [dims[0], dims[1]];
+      return rows(tensors.tensor(key, dims).data, count, width);
+    };
+    const vector = (key: string) => {
+      const dims = shape(key);
+      return dims === undefined ? null : tensors.tensor(key, dims).data;
+    };
+    const layers = new Map(fittedLayerNumbers(tensors).map((layer) => {
+      const prefix = `layer_${layer}`;
+      const basis = matrix(`${prefix}.basis`)!;
+      const read = matrix(`${prefix}.read`);
+      if (read === null) throw coreError("CORE_PACK_MANIFOLD_INVALID", `${manifold.key} layer ${layer} has no read rows`);
+      const affineMap = matrix(`${prefix}.affine_map`);
+      const flatWidth = affineMap?.length ?? basis.length;
+      const curved = tensors.keys.includes(`${prefix}.node_params`);
+      return [layer, {
+        mean: vector(`${prefix}.mean`)!,
+        basis,
+        read,
+        coord_offset: curved ? vector(`${prefix}.coord_offset`)! : new Float32Array(flatWidth),
+        coord_scale: curved ? vector(`${prefix}.coord_scale`)! : new Float32Array(flatWidth).fill(1),
+        node_params: matrix(`${prefix}.node_params`),
+        rbf_weights: matrix(`${prefix}.rbf_weights`),
+        poly_coeffs: matrix(`${prefix}.poly_coeffs`),
+        sigma_rbf_weights: matrix(`${prefix}.sigma_rbf_weights`),
+        sigma_poly_coeffs: matrix(`${prefix}.sigma_poly_coeffs`),
+        node_coords: matrix(`${prefix}.node_coords`),
+        affine_map: affineMap,
+      }];
+    }));
+    const object = drowseCore.Manifold.fromParts({
+      name: manifold.name,
+      domain: manifold.domain,
+      node_labels: [...manifold.labels],
+      node_coords: coreNodeCoordinates(tensors, manifold.labels.length),
+      layers,
+      feature_space: manifold.featureSpace,
+      node_roles: [...manifold.nodeRoles],
+      shares: new Map(manifold.mahalanobisShares),
+      origins: new Map(manifold.originPerLayer),
+    });
+    this.coreManifoldObjects.set(manifold, object);
+    return object;
+  }
+
+  /** An atom's steering profile (native `ensure_profile_registered`): an instrument atom's
+   *  directions, or a 2-node manifold folded to `basis · share` (`folded_directions`). */
+  private melatoninProfile(atom: ResolvedCoreAtom): Map<number, Float32Array> {
+    if (atom.kind === "instrument") {
+      if (atom.directions.size === 0) {
+        throw coreError("UNIT_DIRECTION_UNPREPARED", `${atom.key}'s write was not read off the model before compiling`);
+      }
+      return new Map(atom.directions);
+    }
+    const profile = new Map<number, Float32Array>();
+    for (const layer of fittedLayerNumbers(atom.manifold.tensors)) {
+      const direction = this.atomProfileDirection(atom, layer);
+      if (direction !== null) profile.set(layer, Float32Array.from(direction));
+    }
+    return profile;
+  }
+
+  /** Native `project_profile`: LEACE in the neutral metric at each layer of the base, `|` passing
+   *  a layer the onto profile lacks through and `~` dropping it. */
+  private melatoninProjected(term: ResolvedCoreTerm): Map<number, Float32Array> {
+    const profile = new Map<number, Float32Array>();
+    const base = this.melatoninProfile(term.base);
+    for (const layer of base.keys()) {
+      const whitener = this.whiteners.get(layer);
+      if (whitener === undefined) {
+        throw coreError("CORE_PACK_WHITENER_UNAVAILABLE", `project_profile needs a whitener covering layer ${layer}`);
+      }
+      const direction = this.termDirection(term, layer, whitener);
+      if (direction !== null) profile.set(layer, Float32Array.from(direction));
+    }
+    if (profile.size === 0) {
+      throw Object.assign(
+        coreError("STEERING_COMPOSITION", `project_profile: no layers produced for operator '${term.projection?.operator}'`),
+        { status: 422, recoverable: false },
+      );
+    }
+    return profile;
+  }
+
+  /** A unit's ablation site (native `UnitsRuntime.site`): one neuron of `mlp.act`, or one head's
+   *  `head_dim` coordinates of `attn.z`, blended toward its neutral mean. */
+  private melatoninUnitSpec(unit: UnitRef): CoreUnitSpec {
+    const source = this.unitSource;
+    if (source === null || source.spec === null) throw instrumentAtomUnavailable(unit.kind);
+    const mean = unitMean(source, unit);
+    const spec = source.spec;
+    return unit.kind === "neuron"
+      ? { layer: unit.layer, point: "mlp.act", start: unit.index, stop: unit.index + 1, width: spec.dFF, mean: [mean as number] }
+      : {
+          layer: unit.layer, point: "attn.z", start: unit.index * spec.headDim, stop: (unit.index + 1) * spec.headDim,
+          width: spec.nHeads * spec.headDim, mean: mean as Float32Array,
+        };
   }
 
   compile(

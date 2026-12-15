@@ -898,6 +898,29 @@ try {
     assert.deepEqual([head.layer, head.entries, head.keep, head.bias], [0, [1], [0], [-0.5]]);
     assert.equal(program.controls.units[0], null, "an always-on group");
     assert.equal(program.controls.units[1].phase.kind, "prompt_only");
+    // On melatonin the same terms are drowse-core unit ablations: `scale_shift_units` at the
+    // unit's site, blending toward the neutral mean from position 1 (keep 1−α, shift α·mean).
+    {
+      const steering = compiler.compileMelatonin("0.5 !neuron/L1n2 + !head/L0h1@before");
+      const wire = steering.program.toMelatoninWire({ dModel: 2, layers: [{ headDim: spec.headDim }, { headDim: spec.headDim }] });
+      try {
+        const units = JSON.parse(wire.json).actions.filter((action) => action.op === "scale_shift_units");
+        assert.deepEqual(units.map((action) => [action.site, action.indices]), [
+          ["blocks.0.attn.z", Array.from({ length: spec.headDim }, (_, i) => spec.headDim + i)],
+          ["blocks.1.mlp.act", [2]],
+        ]);
+        const neuronAction = units[1];
+        assertFloatArray(wire.buffers[neuronAction.scale_buf_idx], [0.5]);
+        assertFloatArray(wire.buffers[neuronAction.shift_buf_idx], [0.5 * 0.7]);
+      } finally {
+        wire.free();
+      }
+      const gatedOn = compiler.compileMelatonin("!neuron/L1n2@when:head/L1h0>0.5");
+      assert.deepEqual([...gatedOn.unitGates.keys()], ["head/L1h0"]);
+      assert.deepEqual(gatedOn.unitGates.get("head/L1h0").unit, { kind: "head", layer: 1, index: 0 });
+      assert.equal(gatedOn.unitGates.get("head/L1h0").scale.length, 1);
+      assert.equal(compiler.compileMelatonin("!head/L1h0@when:neuron/L0n3>0.5").unitGates.get("neuron/L0n3").scale.length, 2);
+    }
     // A neuron push is a one-layer instrument atom: an affine group at its layer, no unit table.
     const push = compiler.compile("0.3 neuron/L1n2");
     assert.equal(push.format, "drowse-structured-v5");
@@ -3119,6 +3142,57 @@ try {
   });
 
   let passed = 0;
+  test("composes on drowse-core for melatonin as the structured compiler lowers", async () => {
+    const { request } = await fixture({ withWhitener: true, withSecondManifold: true });
+    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
+    const sites = { dModel: 2, layers: [{ headDim: 0 }, { headDim: 0 }] };
+    const inputs = [new Float32Array([0.4, -0.2]), new Float32Array([-0.7, 0.3]), new Float32Array([0.05, 0.9])];
+    let moved = 0;
+    for (const expression of [
+      "0.5 alert", "0.9 alert@response", "0.5 !alert", "!alert", "0.5 !alert + 0.25 calm",
+      "0.5 alert{1}", "0.5 !alert{0}", "0.1 local/demo%alert", "0.3 alert + 0.2 sharp",
+      "0.5 sharp", "0.5 alert~sharp", "0.5 alert|sharp", "0.2 alert + 0.7 !sharp",
+    ]) {
+      const structured = compiler.compile(expression);
+      const steering = compiler.compileMelatonin(expression);
+      assert.ok(steering.program !== null, expression);
+      assert.deepEqual(steering.steeringTerms, structured.steeringTerms, expression);
+      assert.equal(steering.steeringExpression, structured.steeringExpression, expression);
+      assert.equal(steering.activeRole, structured.activeRole ?? null, expression);
+      const wire = steering.program.toMelatoninWire(sites);
+      try {
+        // Every control fires (no gates, decode step 1 of the response).
+        const mask = wire.mask(steering.program.frame(false, false, 1, null));
+        for (const [layer] of [0, 1].entries()) {
+          for (const input of inputs) {
+            const expected = runStructuredHookLayer(structured, initialStructuredHookState(structured), layer, input).residual;
+            const actual = runWireResidual(wire, mask, layer, input);
+            assertFloatArray(actual, expected, 2e-5);
+            moved = Math.max(moved, ...actual.map((value, index) => Math.abs(value - input[index])));
+          }
+        }
+      } finally {
+        wire.free();
+      }
+    }
+    assert.ok(moved > 0.05, "the programs steer");
+    // The same expression and probes answer the same program; an empty expression none.
+    assert.equal(compiler.compileMelatonin("0.5 alert"), compiler.compileMelatonin("0.5 alert"));
+    assert.equal(compiler.compileMelatonin("").program, null);
+  });
+
+  test("binds melatonin gates on units and attached geometry probes", async () => {
+    const { request } = await fixture({ withWhitener: true, withSecondManifold: true });
+    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
+    compiler.attachProbe({ selector: "demo", name: "demo" });
+    const gated = compiler.compileMelatonin("0.5 sharp@when:demo[0]>0.1 + 0.2 alert@when:nothing>1");
+    assert.deepEqual([...gated.residualGates.keys()], ["demo"]);
+    assert.deepEqual([...gated.residualGates.get("demo").layers], [0, 1]);
+    assert.equal(gated.unitGates.size, 0);
+    // A probe nothing attached is read by no gate binding: it never fires.
+    assert.ok(gated.program.reads().some((read) => read.probe === "nothing"));
+  });
+
   for (const { name, run } of tests) {
     await run();
     passed += 1;
@@ -3183,4 +3257,29 @@ function assertFloatArray(actual, expected, tolerance = 1e-6) {
       `${value} != ${expected[index]} at ${index}`,
     );
   });
+}
+
+/** melatonin's residual actions at `layer`'s `resid_post` on one row, as drowse-core's own wire
+ *  tests run them on the CPU: `project_out` then `add`, in wire order, where the mask is on. */
+function runWireResidual(wire, mask, layer, input) {
+  const row = Float64Array.from(input);
+  const site = `blocks.${layer}.resid_post`;
+  JSON.parse(wire.json).actions.forEach((action, index) => {
+    if (action.site !== site || !mask[index]) return;
+    if (action.op === "add") {
+      const c = wire.buffers[action.buf_idx];
+      for (let j = 0; j < row.length; j += 1) row[j] += c[j];
+    } else if (action.op === "project_out") {
+      const read = wire.buffers[action.read_buf_idx];
+      const write = wire.buffers[action.write_buf_idx];
+      const q = Array.from({ length: action.rank }, (_, k) =>
+        row.reduce((sum, value, j) => sum + value * read[k * action.dim + j], 0));
+      q.forEach((qk, k) => {
+        for (let j = 0; j < action.dim; j += 1) row[j] -= qk * write[k * action.dim + j];
+      });
+    } else if (action.op !== "read" && action.op !== "read_units") {
+      throw new Error(`no CPU form for wire op ${action.op}`);
+    }
+  });
+  return Float32Array.from(row);
 }
