@@ -261,6 +261,48 @@ def mlc_session(name: str) -> tuple[pathlib.Path, DrowseSession]:
     return target, DrowseSession(model, tokenizer, probes=[])
 
 
+#: Capture rows as fitting hands them over: (history, response, assistant role label or None).
+CAPTURE_ROWS = [
+    ("What is the weather like?", "It is scorching hot outside.", None),
+    ("Tell me something.", "  The weather is mild, with a light breeze.  ", None),
+    ([{"role": "user", "content": "Hi!"}, {"role": "assistant", "content": "Hello."},
+      {"role": "user", "content": "How cold is it?"}], "It is freezing outside.", None),
+    ("Who are you?", "I am the narrator of this story.", "narrator"),
+]
+
+
+def capture_reference(session, model_dir: pathlib.Path) -> list[dict]:
+    """Native capture of CAPTURE_ROWS: the rendered ids, the pooled position, and every layer's
+    pooled residual (written beside the reference as `capture-{i}.bin`, `[layers, d]`)."""
+    from drowse.fit.capture import _LENGTH_DIRECTIVE, _capture_all_hidden_states, _prepare_capture_batch
+
+    rows = []
+    model_type = session.model.config.model_type
+    for index, (prompt, response, role) in enumerate(CAPTURE_ROWS):
+        try:
+            [(ids, position)] = _prepare_capture_batch(
+                session.tokenizer, [prompt], [response], roles=[role], model_type=model_type,
+            )
+        except Exception as error:  # a role the family's registry lacks is reported, not fatal
+            print(f"capture {index}: SKIPPED {type(error).__name__}: {error}", flush=True)
+            continue
+        with torch.no_grad():
+            pooled = _capture_all_hidden_states(session.model, session._layers, ids, pool_index=int(position))
+        values = np.stack([pooled[layer].float().cpu().numpy() for layer in range(len(session._layers))])
+        values.astype(np.float32).tofile(model_dir / f"capture-{index}.bin")
+        history = (
+            [{"role": "user", "content": prompt}] if isinstance(prompt, str) else [dict(turn) for turn in prompt]
+        )
+        rows.append({
+            "index": index, "ids": [int(t) for t in ids[0].tolist()], "position": int(position),
+            "row": {
+                "system": _LENGTH_DIRECTIVE,
+                "messages": [*history, {"role": "assistant", "content": response, **({"roleName": role} if role else {})}],
+            },
+        })
+    return rows
+
+
 def fit_curve(session) -> None:
     """Fit `local/temp`: an authored open curve, cold → mild → hot on t ∈ [0, 2]."""
     from drowse.base.paths import manifold_dir
@@ -404,9 +446,10 @@ def main() -> None:
                 print(f"{name} {case_id}: {cases[-1]['text']!r}", flush=True)
             except Exception as error:  # a case the model cannot run is reported, not fatal
                 print(f"{name} {case_id}: SKIPPED {type(error).__name__}: {error}", flush=True)
+        capture = capture_reference(session, model_dir)
         reference = {
             "model": name, "prompt": PROMPT, "vocab": int(session.model.config.vocab_size),
-            "neutral": neutral, "cases": cases,
+            "neutral": neutral, "cases": cases, "capture": capture,
             "chat": name in CHAT_MODELS,
             "prompt_ids": cases[0]["ids"][0] if cases else session.tokenizer.encode(PROMPT),
         }

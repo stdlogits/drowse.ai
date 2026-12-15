@@ -47,6 +47,8 @@ interface Reference {
   vocab: number;
   neutral: Record<string, { rows: number; dim: number }>;
   cases: ReferenceCase[];
+  /** Native fitting capture: rendered ids, pooled position, and `capture-{index}.bin` ([layers, d]). */
+  capture?: { index: number; ids: number[]; position: number; row: Parameters<MelatoninRuntime["prepareCaptureRows"]>[0][number] }[];
 }
 
 /** An engine over `runtime` that captures each forward's last-position logits and prepares
@@ -226,11 +228,35 @@ export async function parity(base: string, options: { prefillChunk: number; cont
       run.prepared?.free();
       program?.free();
     }
+    // Fitting capture: native's render, pooling position and every layer's pooled residual.
+    const capture: { index: number; idsMatch: boolean; positionMatch: boolean; maxRel: number; error?: string }[] = [];
+    for (const entry of reference.capture ?? []) {
+      let prepared;
+      try {
+        [prepared] = await runtime.prepareCaptureRows([entry.row]);
+      } catch (error) {
+        capture.push({ index: entry.index, idsMatch: false, positionMatch: false, maxRel: Number.NaN, error: String(error).slice(0, 160) });
+        continue;
+      }
+      const idsMatch = JSON.stringify(prepared.inputIds) === JSON.stringify(entry.ids);
+      const native = await fetchF32(`${base}/capture-${entry.index}.bin`);
+      let maxRel = Number.POSITIVE_INFINITY;
+      if (idsMatch && prepared.position === entry.position) {
+        const read = await runtime.capturePreparedRow(prepared);
+        const d = read.hiddenSize;
+        maxRel = 0;
+        for (let layer = 0; layer < read.layerCount; layer += 1) {
+          maxRel = Math.max(maxRel, rel(read.values.subarray(layer * d, (layer + 1) * d), native.subarray(layer * d, (layer + 1) * d)));
+        }
+      }
+      capture.push({ index: entry.index, idsMatch, positionMatch: prepared.position === entry.position, maxRel });
+    }
     return {
       model: reference.model,
       adapter: runtime.context.adapterName,
       promptIdsMatch: JSON.stringify(promptIds) === JSON.stringify(reference.prompt_ids),
       cases,
+      capture,
     };
   } finally {
     runtime.free();

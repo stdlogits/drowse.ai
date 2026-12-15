@@ -77,7 +77,12 @@ try {
     const result = await run("parity", index, profile(entry.id));
     report.parity.push({ id: entry.id, ...result });
     printParity(entry.id, result);
-    if (!result.promptIdsMatch || result.cases.some((item) => !item.tokensMatch || !item.framesMatch || item.maxScoreErr > 1e-3)) {
+    printCapture(result);
+    if (
+      !result.promptIdsMatch ||
+      result.cases.some((item) => !item.tokensMatch || !item.framesMatch || item.maxScoreErr > 1e-3) ||
+      result.capture.some((item) => !item.idsMatch || !item.positionMatch || !(item.maxRel <= 1e-3))
+    ) {
       failed = true;
     }
   }
@@ -120,6 +125,16 @@ function printParity(id, result) {
       (item.gatesFired === null ? "" : ` gates ${item.gatesFired}`),
     );
   }
+}
+
+function printCapture(result) {
+  if (result.capture.length === 0) return;
+  console.log(
+    "  capture   " + result.capture.map((item) =>
+      item.error === undefined
+        ? `#${item.index} ids ${item.idsMatch ? "=" : "≠"} pos ${item.positionMatch ? "=" : "≠"} rel ≤ ${item.maxRel.toExponential(1)}`
+        : `#${item.index} ${item.error}`).join(", "),
+  );
 }
 
 function printPerf(id, result) {

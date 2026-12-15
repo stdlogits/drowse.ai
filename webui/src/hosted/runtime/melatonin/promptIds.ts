@@ -124,3 +124,60 @@ export function seatStops(plan: PromptPlan, format: PromptFormat, renderer: Prom
 function promptError(code: string, message: string, status: number): Error & { code: string; status: number; recoverable: boolean } {
   return Object.assign(new Error(message), { code, status, recoverable: status < 500 });
 }
+
+/** One capture row as fitting and the builders hand it over: the length directive as `system`,
+ *  the history, and the assistant's response last. */
+export interface CaptureRowInput {
+  system: string;
+  messages: readonly { role: "system" | "user" | "assistant"; content: string; roleName?: string }[];
+}
+
+/** A capture row's closed transcript (native `drowse.fit.capture._render_capture_text`): the
+ *  system turn, the history, the response as the last assistant turn, no generation prompt and
+ *  thinking off. */
+export function captureScene(row: CaptureRowInput): Scene {
+  const messages = [...row.messages];
+  if (messages.at(-1)?.role !== "assistant") {
+    throw promptError("CAPTURE_ROW_INVALID", "A capture row ends in the assistant's response", 400);
+  }
+  if (messages.some((message) => message.role === "system")) {
+    throw promptError("SCENE_RENDER_UNSUPPORTED", "A capture row's system turn is its directive alone", 400);
+  }
+  return {
+    system: row.system,
+    turns: messages.map((message) => ({
+      seat: message.role,
+      text: message.content,
+      label: message.roleName?.trim() || null,
+    })),
+    genSeat: null,
+    genThinking: false,
+  };
+}
+
+/** A template-less model's capture text: directive, history and response, one per line. */
+export function plainCaptureText(row: CaptureRowInput): string {
+  const history = row.messages.slice(0, -1).map((message) => message.content).join("\n");
+  return `${row.system}\n${history}\n${row.messages.at(-1)!.content}`;
+}
+
+/** The last token of the assistant's content (native `drowse.model.tokens.last_content_index`):
+ *  whitespace the template appends after a closing id is trimmed, then structural ids (`skip`:
+ *  every special and added token) are walked back over. Floors at 0. */
+export function lastContentIndex(
+  ids: readonly number[],
+  skip: ReadonlySet<number>,
+  decode: (id: number) => string,
+): number {
+  let index = ids.length - 1;
+  if (index < 0) return 0;
+  let suffixStart = index;
+  while (suffixStart > 0) {
+    const piece = decode(ids[suffixStart]);
+    if (piece === "" || piece.trim() !== "") break;
+    suffixStart -= 1;
+  }
+  if (skip.has(ids[suffixStart])) index = suffixStart;
+  while (index > 0 && skip.has(ids[index])) index -= 1;
+  return index;
+}

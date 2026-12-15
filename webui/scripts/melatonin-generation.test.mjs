@@ -431,6 +431,44 @@ try {
     assert.equal(await isMlcRepository({ readText: async () => { throw new Error("missing"); } }), false);
   }
 
+  // Fitting capture renders a closed transcript and pools at the last content token, as native
+  // drowse's `_render_capture_text` and `last_content_index` do.
+  {
+    const { captureScene, plainCaptureText, lastContentIndex } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/promptIds.ts");
+    const row = {
+      system: "Answer in one short paragraph.",
+      messages: [
+        { role: "user", content: "Hi" },
+        { role: "assistant", content: "Hello.", roleName: "narrator" },
+        { role: "user", content: "How cold is it?" },
+        { role: "assistant", content: "Freezing.", roleName: "narrator" },
+      ],
+    };
+    assert.deepEqual(captureScene(row), {
+      system: "Answer in one short paragraph.",
+      turns: [
+        { seat: "user", text: "Hi", label: null },
+        { seat: "assistant", text: "Hello.", label: "narrator" },
+        { seat: "user", text: "How cold is it?", label: null },
+        { seat: "assistant", text: "Freezing.", label: "narrator" },
+      ],
+      genSeat: null,
+      genThinking: false,
+    });
+    assert.equal(plainCaptureText(row), "Answer in one short paragraph.\nHi\nHello.\nHow cold is it?\nFreezing.");
+    assert.throws(() => captureScene({ system: "", messages: [{ role: "user", content: "x" }] }), /assistant's response/);
+    // 9 is a closing special, 0 a newline the template appends after it: both are trimmed.
+    const pieces = new Map([[0, "\n"], [5, "Freezing"], [6, "."], [9, "<|im_end|>"]]);
+    const decode = (id) => pieces.get(id) ?? "x";
+    assert.equal(lastContentIndex([5, 6, 9, 0], new Set([9]), decode), 1);
+    // Whitespace before the close stays content (its state predicts the close).
+    assert.equal(lastContentIndex([5, 0, 9], new Set([9]), decode), 1);
+    // Trailing whitespace with no close before it is content too.
+    assert.equal(lastContentIndex([5, 6, 0], new Set([9]), decode), 2);
+    assert.equal(lastContentIndex([9, 9], new Set([9]), decode), 0);
+    assert.equal(lastContentIndex([], new Set(), decode), 0);
+  }
+
   console.log("melatonin generation: ok");
 } finally {
   await server.close();

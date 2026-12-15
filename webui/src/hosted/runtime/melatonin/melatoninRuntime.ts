@@ -3,6 +3,7 @@
 // on it. It is the engine the generation loop drives (`MelatoninGenerationEngine`).
 
 import {
+  HookProgram,
   initMelatonin,
   MelatoninModel,
   PreparedHookProgram,
@@ -22,9 +23,14 @@ import type {
   MelatoninGenerationEngine,
 } from "./melatoninGeneration";
 import {
+  captureScene,
   grammarName,
+  lastContentIndex,
+  plainCaptureText,
   renderPromptIds,
   seatStops,
+  segmentIds,
+  type CaptureRowInput,
   type PromptFormat,
   type PromptPlan,
   type PromptRenderer,
@@ -40,6 +46,21 @@ import {
 } from "./steering";
 import type { UnitRef } from "../units/unitReader";
 import type { WebLlmRuntimeCapabilities, WebLlmThinkingProfile } from "../webLlmGeneration";
+
+/** A capture row rendered to ids, and the position its residuals pool at. */
+export interface PreparedCaptureRow {
+  inputIds: number[];
+  position: number;
+}
+
+/** Every layer's residual (`blocks.L.resid_post`) at the captured positions: `values[layer][position][d]`. */
+export interface ResidualCapture {
+  layerCount: number;
+  positionCount: number;
+  hiddenSize: number;
+  positions: number[];
+  values: Float32Array;
+}
 
 /** The weight formats a melatonin variant names in its identity. */
 export const MELATONIN_WEIGHT_FORMATS = ["safetensors-f16", "mlc-q4f32_1"] as const;
@@ -372,6 +393,97 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     } catch (error) {
       throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
     }
+  }
+
+  /** Capture rows as native drowse renders them for fitting (`_render_capture_text`, then
+   *  `last_content_index`): a closed transcript in the family's grammar with thinking off, or for a
+   *  model without a chat template its directive, history and response one per line. */
+  async prepareCaptureRows(rows: readonly CaptureRowInput[]): Promise<PreparedCaptureRow[]> {
+    const grammar = this.settings.baseModel ? null : this.captureGrammar();
+    const skip = new Set([...this.settings.specialTokenIds, ...this.settings.addedTokens.values()]);
+    const decode = (id: number) => this.tokenizer.decode([id]);
+    return rows.map((row) => {
+      const scene = captureScene(row);
+      let inputIds = grammar === null
+        ? this.tokenizer.encode(plainCaptureText(row))
+        : segmentIds(this.renderer.renderPrompt(grammar, scene), this.promptTokenizer).ids;
+      if (inputIds.length === 0) inputIds = [this.settings.bosTokenId ?? this.settings.eosTokenIds[0] ?? 0];
+      if (inputIds.length > this.maxSequence) {
+        throw Object.assign(new Error(`A capture row of ${inputIds.length} tokens exceeds the ${this.maxSequence}-token context`), {
+          code: "CAPTURE_ROW_TOO_LONG", status: 422, recoverable: false,
+        });
+      }
+      return { inputIds, position: lastContentIndex(inputIds, skip, decode) };
+    });
+  }
+
+  async capturePreparedRow(row: PreparedCaptureRow): Promise<ResidualCapture> {
+    return this.capturePreparedPositions(row, [row.position]);
+  }
+
+  /** Every layer's residual at `positions` (ascending, distinct, inside the row), read by one
+   *  program of `read` actions over a prefill that stops after the last of them. */
+  async capturePreparedPositions(row: PreparedCaptureRow, positions: readonly number[]): Promise<ResidualCapture> {
+    if (
+      positions.length === 0 ||
+      positions.some((position, index) =>
+        !Number.isSafeInteger(position) || position < 0 || position >= row.inputIds.length ||
+        (index > 0 && position <= positions[index - 1]))
+    ) {
+      throw Object.assign(new Error("Capture positions must be ascending, distinct and inside the row"), {
+        code: "INVALID_CAPTURE_ROW", status: 400, recoverable: false,
+      });
+    }
+    const layers = this.layerCount;
+    const hidden = this.model.info.hidden_size;
+    const program = new HookProgram();
+    for (let layer = 0; layer < layers; layer += 1) {
+      program.read(`blocks.${layer}.resid_post`, { tag: `capture.${layer}`, positions: { absolute: [...positions] } });
+    }
+    const prepared = this.model.prepareHooks(program);
+    const values = new Float32Array(layers * positions.length * hidden);
+    const end = positions.at(-1)! + 1;
+    try {
+      this.session.reset();
+      let filled = 0;
+      for (let start = 0; start < end; start += this.prefillChunkSize) {
+        const stop = Math.min(start + this.prefillChunkSize, end);
+        const out = await this.model.forward(Uint32Array.from(row.inputIds.slice(start, stop)), {
+          session: this.session, hooks: prepared, logits: "none",
+        });
+        const count = positions.filter((position) => position >= start && position < stop).length;
+        if (count === 0) continue;
+        for (let layer = 0; layer < layers; layer += 1) {
+          const read = out.reads[`capture.${layer}`];
+          if (read === undefined || read.data.length !== count * hidden) {
+            throw new Error(`melatonin returned no ${count}-position read of layer ${layer}`);
+          }
+          values.set(read.data, (layer * positions.length + filled) * hidden);
+        }
+        filled += count;
+      }
+    } catch (error) {
+      throw melatoninFailure(error, "MELATONIN_FORWARD_FAILED");
+    } finally {
+      prepared.free();
+      this.session.reset();
+    }
+    return { layerCount: layers, positionCount: positions.length, hiddenSize: hidden, positions: [...positions], values };
+  }
+
+  async tokenizeText(text: string): Promise<number[]> {
+    return this.tokenizer.encode(text);
+  }
+
+  private captureGrammar() {
+    const name = grammarName(this.model.info.model_type);
+    const grammar = name === null ? null : this.renderer.builtinGrammar(name);
+    if (grammar == null) {
+      throw Object.assign(new Error(`drowse-core has no turn grammar for ${this.model.info.model_type} to render capture rows in`), {
+        code: "PROMPT_RENDERER_UNAVAILABLE", status: 422, recoverable: false,
+      });
+    }
+    return grammar;
   }
 
   /** The prepared program `compiled` runs as: prepared once and kept until another replaces it. */
