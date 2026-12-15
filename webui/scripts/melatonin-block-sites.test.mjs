@@ -46,6 +46,9 @@ class BlockModel {
     this.prepared = [];
     this.sessions = [];
     this.writeDotLayers = [];
+    this.headDotLayers = [];
+    this.lensMatrices = [];
+    this.transports = [];
   }
 
   sites() {
@@ -83,6 +86,33 @@ class BlockModel {
     return Float32Array.from({ length: m * ids.length }, (_, at) => {
       const [r, n] = [Math.floor(at / ids.length), ids[at % ids.length]];
       return Array.from({ length: D }, (_, i) => vectors[r * D + i] * weight(3, layer, n, i)).reduce((a, b) => a + b, 0);
+    });
+  }
+
+  async headWriteDots(layer, vectors, ids) {
+    this.headDotLayers.push(layer);
+    const m = vectors.length / D;
+    const cols = Array.from(ids).flatMap((head) => Array.from({ length: HD }, (_, j) => head * HD + j));
+    return Float32Array.from({ length: m * cols.length }, (_, at) => {
+      const [r, col] = [Math.floor(at / cols.length), cols[at % cols.length]];
+      return Array.from({ length: D }, (_, i) => vectors[r * D + i] * weight(7, layer, col, i)).reduce((a, b) => a + b, 0);
+    });
+  }
+
+  createLensMatrix(data) {
+    const matrix = { data: Float32Array.from(data), freed: false, free() { this.freed = true; } };
+    this.lensMatrices.push(matrix);
+    return matrix;
+  }
+
+  async lensTransport(vectors, matrices, { transpose }) {
+    this.transports.push({ blocks: matrices.length, transpose });
+    assert.ok(matrices.every((matrix) => !matrix.freed), "a transport reads a freed lens matrix");
+    const m = vectors.length / (matrices.length * D);
+    return Float32Array.from({ length: vectors.length }, (_, at) => {
+      const [row, j] = [Math.floor(at / D), at % D];
+      const plane = matrices[Math.floor(row / m)].data;
+      return Array.from({ length: D }, (_, i) => vectors[row * D + i] * (transpose ? plane[j * D + i] : plane[i * D + j])).reduce((a, b) => a + b, 0);
     });
   }
 
@@ -522,9 +552,93 @@ try {
       }
     }
     near(contributions.data, expected);
+    // c_h = r_ao · Σ_j ((g ⊙ γ_ao)ᵀ W_O)[h·hd + j] · z[h·hd + j] at two layers at once.
+    const z = Float32Array.of(0.5, -1, 0.25, 2, -0.5, 1.5, 0.75, -0.25);
+    const attnO = Float32Array.of(0.25, -1, 2, 0.5, 1, 1, -0.5, 0.75);
+    const headC = await sites.headContributions(
+      { dtype: "f32", shape: [2, D], data: g }, { dtype: "f32", shape: [2, H * HD], data: z },
+      { dtype: "f32", shape: [2, D], data: attnO }, Int32Array.of(0, 1));
+    assert.deepEqual(headC.shape, [2, H]);
+    const expectedHeads = [];
+    for (const [l, layer] of [0, 1].entries()) {
+      const ga = (await model.normWeights(`blocks.${layer}.attn.post_norm`)).weight;
+      const o = (await model.headWeights(layer, [0, 1])).o;
+      const r = 1 / Math.sqrt(attnO.subarray(l * D, (l + 1) * D).reduce((sum, v) => sum + v * v, 0) / D + 1e-6);
+      for (let h = 0; h < H; h += 1) {
+        let total = 0;
+        for (let j = 0; j < HD; j += 1) {
+          const dot = Array.from({ length: D }, (_, i) => g[l * D + i] * ga[i] * o[(h * HD + j) * D + i]).reduce((a, b) => a + b, 0);
+          total += dot * z[l * H * HD + h * HD + j];
+        }
+        expectedHeads.push(r * total);
+      }
+    }
+    near(headC.data, expectedHeads);
     // One write-dot read per layer, and no weight rows through the GPU product.
     assert.deepEqual(model.writeDotLayers.slice(-3), [1, 0, 1]);
+    assert.deepEqual(model.headDotLayers.slice(-2), [0, 1]);
     assert.equal(context.calls, products);
+  }
+
+  // Lens matrices: resident on the GPU from upload to release, and every product with one (rows
+  // through several at once, vocabulary rows through one, the S footprint directions and probes)
+  // runs on melatonin's lens transport, one call each.
+  {
+    const planes = [0, 1].map((layer) => Float32Array.from({ length: D * D }, (_, i) => value(9000 + layer * 100 + i)));
+    const handles = [];
+    for (const [layer, plane] of planes.entries()) {
+      handles.push(await sites.uploadLensLayer("s", "out", layer, { dtype: "f32", shape: [D, D], data: plane }));
+    }
+    const made = model.lensMatrices.slice(-2);
+    const times = (x, plane, transposed) => Array.from({ length: D }, (_, j) =>
+      Array.from({ length: D }, (_, i) => x[i] * (transposed ? plane[j * D + i] : plane[i * D + j])).reduce((a, b) => a + b, 0));
+    const before = model.transports.length;
+    const products = context.calls;
+    const rows = Float32Array.of(1, -0.5, 0.25, 2, -1, 0.75, 1.5, -0.25);
+    for (const transposed of [false, true]) {
+      const moved = await sites.lensTransport({ dtype: "f32", shape: [2, 1, D], data: rows }, handles, transposed);
+      near(moved.data, [0, 1].flatMap((c) => times(rows.subarray(c * D, (c + 1) * D), planes[c], transposed)));
+    }
+    const { weight: gf } = await model.normWeights("norm_final");
+    const unembed = await model.unembedRows([4, 0, 2]);
+    const through = await sites.vocabRowsTimes({ kind: "unembed", ids: Int32Array.of(4, 0, 2), factor: { lens: handles[1], transpose: true } });
+    near(through.data, [0, 1, 2].flatMap((r) => times(Array.from({ length: D }, (_, i) => unembed[r * D + i] * gf[i]), planes[1], true)));
+
+    // S: K_L ẽ_v for both layers against the host product over the transposed planes, and the
+    // probes' z against `(u · ẽ_q) / sqrt(uᵀ Σ_E u)`, `u = (h_L − μ_L) @ K_L`.
+    const sigmaE = Float32Array.from({ length: D * D }, (_, i) => (Math.floor(i / D) === i % D ? 1 : 0) + 0.1 * value(500 + i) ** 2);
+    const stats = await sites.uploadEmbeddingStatistics({
+      meanE: { dtype: "f32", shape: [D], data: Float32Array.of(0.1, -0.2, 0.05, 0.3) },
+      sigmaE: { dtype: "f32", shape: [D, D], data: sigmaE },
+      mask: { dtype: "u32", shape: [1], data: Uint32Array.of(0b111111) },
+    });
+    const ids = Int32Array.of(3, 5);
+    const directions = await sites.footprintDirections(handles, ids, stats);
+    const transposedPlanes = planes.map((plane) => Float32Array.from({ length: D * D }, (_, at) => plane[(at % D) * D + Math.floor(at / D)]));
+    for (const c of [0, 1]) {
+      const viaProduct = await sites.vocabRowsTimes({ kind: "embed", ids, factor: { dtype: "f32", shape: [D, D], data: transposedPlanes[c] }, statistics: stats });
+      near(directions.data.subarray(c * ids.length * D, (c + 1) * ids.length * D), viaProduct.data);
+    }
+    const hidden = Float32Array.of(0.5, 1, -1, 0.25, 2, -0.5, 0.75, 1);
+    const meansOut = Float32Array.of(0.1, 0.1, -0.2, 0, 0.3, -0.1, 0.2, 0.4);
+    const eTilde = Float32Array.of(1, 0.5, -0.5, 0.25, -1, 2, 0.5, 0.75, 0.3, -0.3, 1, 1);
+    const probes = await sites.slensProbes({
+      hidden: { dtype: "f32", shape: [L, D], data: hidden }, meansOut: { dtype: "f32", shape: [L, D], data: meansOut },
+      lens: handles, eTilde: { dtype: "f32", shape: [3, D], data: eTilde }, statistics: stats,
+    });
+    const expectedProbes = [0, 1].flatMap((layer) => {
+      const u = times(Array.from({ length: D }, (_, i) => hidden[layer * D + i] - meansOut[layer * D + i]), planes[layer], false);
+      const q = u.reduce((sum, ui, i) => sum + ui * u.reduce((row, uj, j) => row + sigmaE[i * D + j] * uj, 0), 0);
+      return [0, 1, 2].map((p) => u.reduce((sum, ui, i) => sum + ui * eTilde[p * D + i], 0) / Math.sqrt(q));
+    });
+    near(probes.data, expectedProbes);
+    assert.deepEqual(model.transports.slice(before).map((t) => t.blocks), [2, 2, 1, 2, 2]);
+    assert.equal(context.calls - products, 2, "only the two reference products ran on the custom kernel");
+
+    // Released, each matrix is freed and its handle refused.
+    for (const handle of handles) await sites.release(handle);
+    assert.ok(made.every((matrix) => matrix.freed));
+    await assert.rejects(sites.lensTransport({ dtype: "f32", shape: [1, 1, D], data: rows.subarray(0, D) }, [handles[0]], false), TypeError);
   }
 
   // Vocabulary reads: every token's logit of a residual row is lm_head over the final norm's
