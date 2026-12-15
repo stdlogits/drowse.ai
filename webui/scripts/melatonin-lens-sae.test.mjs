@@ -1,7 +1,8 @@
 // The live R-lens and SAE readouts on melatonin over a scripted model port that does the math on
-// the CPU (melatonin's contract: `lensRead` maps `x @ Jᵀ`, then the unembedding and a full
-// softmax; `createSae` takes `wEnc [features, hidden]`): the readout's orientation and exactness
-// against a brute-force full-softmax reference, the two-pass aggregate's certificate, which
+// the CPU (melatonin's contract: `lensReadLayers` maps each layer's `x @ J_lᵀ`, then the
+// unembedding and a full softmax, and aggregates `mean_l p_l` over the full vocabulary;
+// `createSae` takes `wEnc [features, hidden]`): the readout's orientation and exactness against a
+// brute-force full-softmax reference (a flat aggregate included), one read per readout, which
 // forwards read what, deferral to the aggregate, the gates and their shared reads, and the
 // instruments' live switches and token-readout refusals.
 import assert from "node:assert/strict";
@@ -67,20 +68,41 @@ function scriptedModel({ d, vocab, unembed }) {
       calls.matrices.push(matrix);
       return matrix;
     },
-    async lensRead(vectors, { nRows, lensMatrix, lensLayer, topK, probeTokenIds }) {
-      assert.equal(nRows, 1);
-      assert.equal(lensLayer, 0);
-      assert.equal(lensMatrix.freed, false);
-      calls.reads.push({ matrix: calls.matrices.indexOf(lensMatrix), topK, probes: [...probeTokenIds] });
-      const { probs, lse } = probsOf(transport(lensMatrix.data, vectors, d));
-      const order = probs.map((p, id) => [id, p]).sort((a, b) => b[1] - a[1] || a[0] - b[0]).slice(0, topK);
+    async lensReadLayers(vectors, { nLayers: n, lensMatrices, lensLayers, topK, probeTokenIds, aggregateTopW }) {
+      assert.equal(vectors.length, n * d);
+      assert.equal(lensMatrices.length, n);
+      assert.equal(lensLayers, undefined);
+      assert.ok(lensMatrices.every((matrix) => !matrix.freed));
+      assert.ok(topK >= 1 && topK <= 256 && (aggregateTopW === undefined || (aggregateTopW >= 1 && aggregateTopW <= 256)));
+      calls.reads.push({
+        matrices: lensMatrices.map((matrix) => calls.matrices.indexOf(matrix)),
+        topK,
+        probes: [...probeTokenIds],
+        aggregate: aggregateTopW ?? 0,
+      });
+      const rows = lensMatrices.map((matrix, l) => probsOf(transport(matrix.data, vectors.subarray(l * d, (l + 1) * d), d)));
+      const ranked = (values, k) => values.map((p, id) => [id, p]).sort((a, b) => b[1] - a[1] || a[0] - b[0]).slice(0, k);
+      const tops = rows.map(({ probs }) => ranked(probs, topK));
+      let aggregate = null;
+      if (aggregateTopW !== undefined) {
+        const strength = rows[0].probs.map((_, id) => rows.reduce((sum, { probs }) => sum + probs[id], 0) / n);
+        const winners = ranked(strength, aggregateTopW);
+        aggregate = {
+          topW: winners.length,
+          nLayers: n,
+          ids: Uint32Array.from(winners, ([id]) => id),
+          strengths: Float32Array.from(winners, ([, value]) => value),
+          perLayerProbs: Float32Array.from(winners.flatMap(([id]) => rows.map(({ probs }) => probs[id]))),
+        };
+      }
       return {
-        nRows: 1,
-        topK: order.length,
-        topIds: Uint32Array.from(order, ([id]) => id),
-        topProbs: Float32Array.from(order, ([, p]) => p),
-        probeProbs: Float32Array.from(probeTokenIds, (id) => probs[id]),
-        logsumexp: Float32Array.of(lse),
+        nLayers: n,
+        topK,
+        topIds: Uint32Array.from(tops.flat(), ([id]) => id),
+        topProbs: Float32Array.from(tops.flat(), ([, p]) => p),
+        probeProbs: Float32Array.from(rows.flatMap(({ probs }) => Array.from(probeTokenIds, (id) => probs[id]))),
+        logsumexp: Float32Array.from(rows, ({ lse }) => lse),
+        aggregate,
       };
     },
     createSae(options) {
@@ -142,7 +164,7 @@ function close(actual, expected, tolerance, label) {
 
 try {
   const { ResidentReadouts, transpose } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/residentReadouts.ts");
-  const { aggregateBounds, jlensGate, lensReadout, rlensFamily, readoutWidth } =
+  const { jlensGate, lensReadout, rlensFamily, readoutWidth } =
     await server.ssrLoadModule("/src/hosted/runtime/melatonin/rlensReads.ts");
   const { saeFamily, saeGate, saeProbeValue } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/saeReads.ts");
   const { generationMeasurements, probeGateSource } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/instrumentFamilies.ts");
@@ -183,7 +205,6 @@ try {
       layers: fitted, row: (layer) => rows.get(layer), width: 5, probeIds: [7, 11], nLayers, tokenText,
     });
     const expected = nativeReadout(model, jacobians, rows, fitted, 5, nLayers, d);
-    assert.equal(measured.certified, true);
     assert.deepEqual(measured.readout.layers.map((row) => row.layer), fitted);
     measured.readout.layers.forEach((row, l) => {
       assert.deepEqual(row.tokens.map((token) => token.id), expected.perLayer[l].ids.map(([id]) => id));
@@ -202,13 +223,14 @@ try {
     for (const layer of fitted) {
       close(measured.probeProbs.get(layer).get(7), expected.probs[fitted.indexOf(layer)][7], 1e-6, "probe p");
     }
-    // One matrix per fitted layer, uploaded once; pass 1 at 64 with the probes, then pass 2
-    // reads only probabilities pass 1 did not see.
+    // One matrix per fitted layer, uploaded once; one read of every layer at the readout's width,
+    // the aggregate and the probes riding it.
     assert.equal(model.calls.matrices.length, 3);
     assert.ok(model.calls.matrices.every((matrix, l) => matrix.data.every((value, i) => value === jacobians.get(fitted[l])[i])));
-    const pass1 = model.calls.reads.slice(0, 3);
-    assert.ok(pass1.every((call) => call.topK === 64 && call.probes.join() === "7,11"));
-    assert.ok(model.calls.reads.slice(3).every((call) => call.topK === 1 && call.probes.length > 0));
+    assert.deepEqual(model.calls.reads, [{ matrices: [0, 1, 2], topK: 5, probes: [7, 11], aggregate: 5 }]);
+    // The same rows read again: the memoized read.
+    await lensReadout(lens, { layers: fitted, row: (layer) => rows.get(layer), width: 3, probeIds: [7], nLayers, tokenText });
+    assert.equal(model.calls.reads.length, 1);
     // A transposed upload would read another distribution.
     const transposed = nativeReadout(
       model, new Map(fitted.map((layer) => [layer, transpose(jacobians.get(layer), d, d)])), rows, fitted, 5, nLayers, d,
@@ -223,26 +245,15 @@ try {
     readouts.free();
   }
 
-  // The certificate: bounds over constructed reads, and a flat aggregate retried at 256.
+  // A flat aggregate (no layer's top list near its top `w`) is exact in the one read.
   {
-    const read = (ids, probs, probes = new Map()) => ({ topIds: Uint32Array.from(ids), topProbs: Float32Array.from(probs), probes });
-    // Two layers, top-2 each: token 1 is in both; token 2 only in layer 0, token 3 only in layer 1.
-    const bounds = aggregateBounds([read([1, 2], [0.5, 0.3]), read([1, 3], [0.6, 0.1])], 1, 100);
-    // lb(1) = 0.55; B = (0.3 + 0.1) / 2 = 0.2 < θ = 0.55; ub(2) = (0.3 + 0.1) / 2 = 0.2 < θ.
-    assert.equal(bounds.certified, true);
-    assert.deepEqual(bounds.candidates, [1]);
-    const loose = aggregateBounds([read([1, 2], [0.4, 0.35]), read([3, 2], [0.4, 0.3])], 1, 100);
-    // lb: 1 → 0.2, 2 → 0.325, 3 → 0.2; B = 0.325 ≥ θ = 0.325: not certified.
-    assert.equal(loose.certified, false);
-
     const flatModel = scriptedModel({ d, vocab, unembed: randomMatrix(rng(3), vocab, d, 0.02) });
     const readouts = new ResidentReadouts(flatModel, () => packs());
     const rows = new Map(fitted.map((layer) => [layer, randomMatrix(random, 1, d)]));
     const measured = await lensReadout(readouts.rlens(), {
       layers: fitted, row: (layer) => rows.get(layer), width: 3, probeIds: [], nLayers, tokenText,
     });
-    assert.deepEqual(flatModel.calls.reads.slice(0, 6).map((call) => call.topK), [64, 64, 64, 256, 256, 256]);
-    assert.equal(measured.certified, true);
+    assert.deepEqual(flatModel.calls.reads.map((call) => [call.topK, call.aggregate]), [[3, 3]]);
     const expected = nativeReadout(flatModel, jacobians, rows, fitted, 3, nLayers, d);
     assert.deepEqual(measured.readout.aggregate.map((chip) => chip.id), expected.aggregate.map((chip) => chip.id));
     measured.readout.aggregate.forEach((chip, i) => close(chip.strength, expected.aggregate[i].strength, 1e-6, "flat strength"));
@@ -254,8 +265,8 @@ try {
   assert.equal(readoutWidth({ readoutFamily: "lens", sampling: { return_top_k: 5 } }), 8);
   assert.equal(readoutWidth({ readoutTopK: 300 }), 256);
 
-  // The SAE: the pack's `W_enc [d, d_sae]` and `W_dec [d_sae, d]` transposed into melatonin's
-  // layout, no `maxAct`, raw activations ranked; probe readings on the host.
+  // The SAE: the pack's `W_enc [d, d_sae]` transposed into melatonin's layout, encoder only, no
+  // `maxAct`, raw activations ranked; probe readings on the host.
   const dSae = 6;
   const saeRandom = rng(11);
   const sae = {
@@ -314,7 +325,8 @@ try {
 
   // A generation with the lens and SAE live: every kept token carries the readouts and the
   // probes' readings (the live layers' readings), the aggregate the readings alone; a gate on a
-  // `jlens/` probe reads the live readout's pass-1 shape, so the envelope reuses its reads.
+  // `jlens/` probe fitted on the live layers reads the live readout's shape, so the envelope
+  // reuses its read.
   {
     const model = scriptedModel({ d, vocab, unembed });
     const registry = packs(sae);
@@ -333,8 +345,10 @@ try {
     assert.deepEqual(measurements.actions.map((action) => action.tag), [0, 1, 2].map((layer) => `instr.resid_post.${layer}`));
     const gates = probeGateSource({ compiler: () => compiled, model: null, readouts: () => readouts }, [jlensGate, saeGate]);
     const catGate = gates(probes[0]);
+    const dogGate = gates(probes[1]);
     const saeOneGate = gates(probes[2]);
     assert.deepEqual([...catGate.layers], fitted);
+    assert.deepEqual([...dogGate.layers], [1, 2]);
     assert.deepEqual([...saeOneGate.layers], [2]);
     assert.equal(gates({ family: "lens", namespace: "slens", name: "slens/x", token_id: 3, layers: [0] }), null);
 
@@ -346,16 +360,22 @@ try {
     close(await catGate.gateValue(hidden, "jlens/cat"), catValue, 1e-6, "cat gate");
     close(await catGate.gateValue(hidden, "jlens/cat[0]"), catValue, 1e-6, "cat gate [0]");
     assert.equal(await catGate.gateValue(hidden, "jlens/cat.fraction"), undefined);
+    // `jlens/cat` was fitted beyond the live layers: its gate reads its own layers at top-1, every
+    // probe token riding along; `jlens/dog`'s are the live layers, read at the live shape.
+    const dogValue = allProbs.slice(1).reduce((sum, p) => sum + p[11], 0) / 2;
+    close(await dogGate.gateValue(hidden, "jlens/dog"), dogValue, 1e-6, "dog gate");
+    assert.deepEqual(model.calls.reads, [
+      { matrices: [0, 1, 2], topK: 1, probes: [7, 11], aggregate: 0 },
+      { matrices: [1, 2], topK: 3, probes: [7, 11], aggregate: 3 },
+    ]);
     const readsAfterGate = model.calls.reads.length;
-    // The gate read the live layers at pass 1's shape (64, every probe token), layer 0 at top-1.
-    assert.deepEqual(model.calls.reads.slice(0, 3).map((call) => [call.topK, call.probes.join()]), [[1, "7"], [64, "7,11"], [64, "7,11"]]);
     const acts = nativeActs(rows.get(2));
     assert.equal(saeOneGate.gateValue(hidden, "sae/1"), saeProbeValue(saeFeature(1), rows.get(2)).value);
     close(saeOneGate.gateValue(hidden, "sae/1"), acts[1] / 4, 1e-6, "sae gate");
 
     const token = await measurements.token(reads(rows), 0, 5);
-    // Pass 1 came from the gate's reads (only pass 2 read again, at top-1).
-    assert.ok(model.calls.reads.slice(readsAfterGate).every((call) => call.topK === 1));
+    // The envelope's readout is the dog gate's read.
+    assert.equal(model.calls.reads.length, readsAfterGate);
     const lens = token.measurements.instruments.lens;
     assert.deepEqual(lens.binding, { sources: { R: "fixture-r" }, steering: "0.5 jlens/cat" });
     assert.deepEqual(lens.readout.layers.map((row) => [row.layer, row.tokens.map((t) => t.id)]),
@@ -375,20 +395,23 @@ try {
     assert.deepEqual(saeEnvelope.readings["sae/1"].depth, { center: [0.666667], spread: [0], basis: "single_layer" });
     assert.equal(saeEnvelope.readings["sae/1"].unit, "activation_over_max");
     assert.equal(saeEnvelope.readings["sae/2"].unit, "raw_activation");
-    // The encoder was built once, transposed, with no maxAct; JumpReLU thresholds ride along.
+    // The encoder was built once, transposed, encoder only, with no maxAct; JumpReLU thresholds
+    // and the decoder bias (what `subtractBDec` centers by) ride along.
     assert.equal(model.calls.saes.length, 1);
     const built = model.calls.saes[0];
     assert.equal(built.maxAct, undefined);
+    assert.equal(built.wDec, undefined);
+    assert.equal(built.bDec, sae.decoderBias);
     assert.equal(built.subtractBDec, false);
     assert.deepEqual(Array.from(built.wEnc.subarray(0, d)), Array.from({ length: d }, (_, i) => sae.encoder[i * dSae]));
-    assert.deepEqual(Array.from(built.wDec.subarray(0, dSae)), Array.from({ length: dSae }, (_, f) => sae.decoder[f * d]));
     assert.equal(built.threshold, sae.threshold);
     assert.deepEqual(token.measurements.scores["jlens/cat"], lens.readings["jlens/cat"].value);
 
     // The aggregate: its forward's readings, every probe layer (`jlens/cat` was fitted beyond the
-    // live layers), and no readouts.
+    // live layers) in one read, and no readouts.
     measurements.observe(token.aggregateSource, false);
     const aggregate = await measurements.finish({ stopSequence: false });
+    assert.deepEqual(model.calls.reads.slice(readsAfterGate), [{ matrices: [0, 1, 2], topK: 1, probes: [7, 11], aggregate: 0 }]);
     assert.equal(aggregate.scope, "aggregate");
     assert.equal(aggregate.instruments.lens.readout, undefined);
     assert.equal(aggregate.instruments.sae.readout, undefined);
@@ -425,7 +448,7 @@ try {
     const selected = forwards[1];
     const p = fitted.map((layer) => model.probsOf(transport(jacobians.get(layer), selected.get(layer), d)).probs[7]);
     close(aggregate.instruments.lens.readings["jlens/cat"].value, p.reduce((a, b) => a + b, 0) / 3, 1e-5, "deferred cat");
-    assert.deepEqual(model.calls.reads.map((call) => call.topK), [1, 1, 1]);
+    assert.deepEqual(model.calls.reads, [{ matrices: [0, 1, 2], topK: 1, probes: [7], aggregate: 0 }]);
     close(aggregate.instruments.sae.readings["sae/2"].value, nativeActs(selected.get(2))[2], 1e-5, "deferred sae");
     assert.equal(model.calls.saes.length, 0);
     // No R pack in a scripted runtime's place: the families stay out.

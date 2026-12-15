@@ -1,22 +1,31 @@
 // What the live lens and SAE readouts keep on the device for one loaded model: the active R
 // lens's `J_L` matrices (one `createLensMatrix` per fitted `out` layer, uploaded on first read and
 // freed when the source changes or the model unloads) and the installed SAE's encoder
-// (`createSae`). The pack's tensors stay the registry's; these are their device copies.
+// (`createSae`, encoder only). The pack's tensors stay the registry's; these are their device
+// copies.
 //
 // One matrix per layer, not one stacked upload: `createLensMatrix` copies its argument into wasm
-// memory whole (qwen3-1.7b's 27 out layers are 453 MB), and melatonin splits a stack into
-// per-layer matrices anyway. A live readout touches only its live layers.
+// memory whole (qwen3-1.7b's 27 out layers are 453 MB), and a live readout touches only its live
+// layers. A read hands melatonin's `lensReadLayers` the read layers' handles: every layer's rows,
+// projections, unembedding and softmax in one submission and one readback.
 //
-// A lens read is memoized per layer on the residual it read: a forward's gate and its token
-// envelope read the same `resid_post` rows (drowse-core's gate tags and the measurement tags are
-// the same site after writes), so the gate's read serves the envelope when its shape covers it
-// (native's live step reuses the gate's stash the same way).
+// The last lens read is memoized on the rows it read: a forward's gate and its token envelope
+// read the same `resid_post` rows (drowse-core's gate tags and the measurement tags are the same
+// site after writes), so a gate's read at the live readout's shape serves the envelope (native's
+// live step reuses the gate's stash the same way).
 
-import type { LensReadResult, MelatoninLensMatrix, MelatoninModel, MelatoninSae, SaeTopKResult } from "@stdlogits/melatonin";
+import type {
+  LensAggregateResult,
+  MelatoninLensMatrix,
+  MelatoninModel,
+  MelatoninSae,
+  MultiLayerLensReadResult,
+  SaeTopKResult,
+} from "@stdlogits/melatonin";
 import type { BrowserInstrumentRegistry, BrowserSaeWeights } from "../browserInstrumentPacks";
 
 /** The slice of a `MelatoninModel` the readouts run on (a test hands in a scripted one). */
-export type ReadoutModel = Pick<MelatoninModel, "info" | "createLensMatrix" | "lensRead" | "createSae">;
+export type ReadoutModel = Pick<MelatoninModel, "info" | "createLensMatrix" | "lensReadLayers" | "createSae">;
 
 /** The registry slice the readouts read their packs from. */
 export type ReadoutPacks = Pick<
@@ -24,19 +33,50 @@ export type ReadoutPacks = Pick<
   "lensSource" | "lensIdentity" | "lensSiteLayers" | "lensMatrix" | "saeWeights"
 >;
 
-/** One layer's lens read: the top tokens by probability (descending, ties id ascending) and the
- *  exact probability of each requested probe token. */
-export interface LayerLensRead {
-  readonly topIds: Uint32Array;
-  readonly topProbs: Float32Array;
-  readonly probes: ReadonlyMap<number, number>;
+/** melatonin's exact top-k bound (per layer and aggregate; native's readout cap). */
+export const LENS_TOP_K_MAX = 256;
+
+/** What one lens read asks for. */
+export interface LensReadRequest {
+  /** The layers read, ascending (the aggregate is over exactly these). */
+  readonly layers: readonly number[];
+  /** Each layer's residual (`[hidden]`). */
+  row(layer: number): ArrayLike<number>;
+  /** Each layer's top tokens. */
+  readonly topK: number;
+  /** The tokens whose exact probability every layer reads. */
+  readonly probeIds: readonly number[];
+  /** The layer-aggregated top `w` (`strength(v) = mean_L p_L(v)`, exact); 0 for none. */
+  readonly aggregateTopW?: number;
 }
 
-/** The pass-1 shape the live readout reads its layers at, so a gate's read of the same forward
- *  serves it. */
-export interface LensReadShape {
-  readonly layers: ReadonlySet<number>;
+/** One lens read over its layers: per layer the top tokens by probability (descending, ties id
+ *  ascending) and the probe tokens' exact probabilities, and the aggregate when asked. A memoized
+ *  read may be wider than asked (more top tokens, more probes, a longer aggregate). */
+export interface LensLayersRead {
+  readonly layers: readonly number[];
   readonly topK: number;
+  /** `[layers, topK]`. */
+  readonly topIds: Uint32Array;
+  readonly topProbs: Float32Array;
+  /** Probe id → its column in `probeProbs` (`[layers, probes]`). */
+  readonly probeColumns: ReadonlyMap<number, number>;
+  readonly probeProbs: Float32Array;
+  readonly aggregate: LensAggregateResult | null;
+}
+
+/** The probability `read` gives `id` at its `l`-th layer. */
+export function readProbeProb(read: LensLayersRead, l: number, id: number): number {
+  const column = read.probeColumns.get(id);
+  if (column === undefined) throw new Error(`lens read did not ask for token ${id}`);
+  return read.probeProbs[l * read.probeColumns.size + column];
+}
+
+/** What the generation's lens family reads, so a gate's read of the same forward serves it. */
+export interface LensReadPlan {
+  /** The live readout's layers (ascending) and width; null when it is off. */
+  readonly live: { readonly layers: readonly number[]; readonly width: number } | null;
+  /** Every attached `jlens/` probe's token, ascending. */
   readonly probeIds: readonly number[];
 }
 
@@ -99,25 +139,26 @@ export class ResidentReadouts {
 }
 
 interface LensMemo {
-  readonly row: Float32Array;
+  readonly layers: readonly number[];
+  readonly rows: Float32Array;
   readonly topK: number;
   readonly probeIds: ReadonlySet<number>;
-  readonly read: Promise<LayerLensRead>;
+  readonly aggregateTopW: number;
+  readonly read: Promise<LensLayersRead>;
 }
 
 /** One R lens source's matrices on the device, and its reads. */
 export class ResidentLens {
   /** The fitted `out` layers, ascending. */
   readonly layers: readonly number[];
-  /** What the live readout reads this generation (null when it is off). */
-  shape: LensReadShape | null = null;
+  /** What this generation's lens family reads (null before one plans). */
+  plan: LensReadPlan | null = null;
   readonly vocabSize: number;
   private readonly matrices = new Map<number, Promise<MelatoninLensMatrix>>();
   /** The uploaded ones (a pending upload checks `freed` before it creates its matrix). */
   private readonly uploaded: MelatoninLensMatrix[] = [];
-  private readonly memo = new Map<number, LensMemo>();
+  private memo: LensMemo | null = null;
   private freed = false;
-  private warned = false;
 
   constructor(
     readonly key: string,
@@ -129,73 +170,80 @@ export class ResidentLens {
     this.vocabSize = model.info.vocab_size;
   }
 
-  /** `layer`'s lens read of `row` (`[hidden]`): the top `topK` tokens and each of `probeIds`'s
-   *  exact probability. `memoize` keeps it for a later read of the same row (a pass-2 read, which
-   *  only fills a few probabilities in, does not). The result may be wider than asked. */
-  read(
-    layer: number,
-    row: ArrayLike<number>,
-    topK: number,
-    probeIds: readonly number[],
-    memoize = true,
-  ): Promise<LayerLensRead> {
-    const k = Math.max(1, Math.min(topK, 256, this.vocabSize));
-    const cached = this.memo.get(layer);
+  /** The widest top-k or aggregate a read can ask for. */
+  get maxTopK(): number {
+    return Math.min(LENS_TOP_K_MAX, this.vocabSize);
+  }
+
+  /** One read of `request.layers` (one `lensReadLayers` call), or the memoized read of the same
+   *  rows when it covers the request. */
+  read(request: LensReadRequest): Promise<LensLayersRead> {
+    const { layers, probeIds } = request;
+    const topK = Math.max(1, Math.min(Math.floor(request.topK), this.maxTopK));
+    const aggregateTopW = request.aggregateTopW ? Math.max(1, Math.min(Math.floor(request.aggregateTopW), this.maxTopK)) : 0;
+    const d = this.model.info.hidden_size;
+    const rows = new Float32Array(layers.length * d);
+    layers.forEach((layer, l) => {
+      const row = request.row(layer);
+      if (row.length !== d) throw new Error(`a lens read's row at layer ${layer} has ${row.length} values, not ${d}`);
+      rows.set(row, l * d);
+    });
+    const cached = this.memo;
     if (
-      cached !== undefined && cached.topK >= k && probeIds.every((id) => cached.probeIds.has(id)) &&
-      sameRow(cached.row, row)
+      cached !== null && sameLayers(cached.layers, layers) && cached.topK >= topK &&
+      cached.aggregateTopW >= aggregateTopW &&
+      probeIds.every((id) => cached.probeIds.has(id)) && sameRow(cached.rows, rows)
     ) {
       return cached.read;
     }
-    const vector = Float32Array.from(row);
-    const read = this.readNow(layer, vector, k, probeIds);
-    if (memoize) {
-      this.memo.set(layer, { row: vector, topK: k, probeIds: new Set(probeIds), read });
-      read.catch(() => {
-        if (this.memo.get(layer)?.read === read) this.memo.delete(layer);
-      });
-    }
+    const ids = [...new Set(probeIds)];
+    const read = this.readNow([...layers], rows, topK, ids, aggregateTopW);
+    const memo: LensMemo = { layers: [...layers], rows, topK, probeIds: new Set(ids), aggregateTopW, read };
+    this.memo = memo;
+    read.catch(() => {
+      if (this.memo === memo) this.memo = null;
+    });
     return read;
-  }
-
-  /** Log once that an aggregate could not be certified exact (a very flat aggregate). */
-  warnUncertified(width: number): void {
-    if (this.warned) return;
-    this.warned = true;
-    console.warn(
-      `drowse: an R-lens aggregate's top-${width} could not be certified exact from the per-layer top-256 reads; ` +
-        "it ranks the tokens those reads saw",
-    );
   }
 
   free(): void {
     this.freed = true;
-    this.memo.clear();
+    this.memo = null;
     this.matrices.clear();
     for (const matrix of this.uploaded.splice(0)) matrix.free();
   }
 
   private async readNow(
-    layer: number,
-    vector: Float32Array,
+    layers: readonly number[],
+    rows: Float32Array,
     topK: number,
     probeIds: readonly number[],
-  ): Promise<LayerLensRead> {
-    const lensMatrix = await this.matrix(layer);
+    aggregateTopW: number,
+  ): Promise<LensLayersRead> {
+    const lensMatrices = await Promise.all(layers.map((layer) => this.matrix(layer)));
     if (this.freed) throw lensReleased();
-    const result: LensReadResult = await this.model.lensRead(vector, {
-      nRows: 1,
-      lensMatrix,
-      lensLayer: 0,
+    const result: MultiLayerLensReadResult = await this.model.lensReadLayers(rows, {
+      nLayers: layers.length,
+      lensMatrices,
       topK,
       probeTokenIds: Uint32Array.from(probeIds),
+      ...(aggregateTopW > 0 ? { aggregateTopW } : {}),
     });
-    const probes = new Map<number, number>();
-    probeIds.forEach((id, index) => probes.set(id, result.probeProbs[index]));
+    if (result.nLayers !== layers.length || (aggregateTopW > 0 && result.aggregate === null)) {
+      throw Object.assign(new Error(`lensReadLayers read ${result.nLayers} layers of ${layers.length}`), {
+        code: "MEASUREMENT_READBACK_MISSING",
+        status: 500,
+        recoverable: false,
+      });
+    }
     return {
-      topIds: result.topIds.subarray(0, result.topK),
-      topProbs: result.topProbs.subarray(0, result.topK),
-      probes,
+      layers,
+      topK: result.topK,
+      topIds: result.topIds,
+      topProbs: result.topProbs,
+      probeColumns: new Map(probeIds.map((id, column) => [id, column])),
+      probeProbs: result.probeProbs,
+      aggregate: aggregateTopW > 0 ? result.aggregate : null,
     };
   }
 
@@ -263,9 +311,9 @@ export class ResidentSae {
     this.handle = null;
   }
 
-  /** `createSae` over the pack's tensors, transposed into melatonin's layout (`wEnc [features,
-   *  hidden]`, `wDec [hidden, features]`). No `maxAct`: melatonin would divide every activation
-   *  by it, and native ranks the raw activations. */
+  /** An encoder-only `createSae` over the pack's tensors, `W_enc` transposed into melatonin's
+   *  `wEnc [features, hidden]` (`b_dec` rides along for the inputs it centers). No `maxAct`:
+   *  melatonin would divide every activation by it, and native ranks the raw activations. */
   private encoder(): MelatoninSae {
     if (this.handle !== null) return this.handle;
     const { hiddenSize, featureCount } = this.pack;
@@ -274,7 +322,6 @@ export class ResidentSae {
       nFeatures: featureCount,
       wEnc: transpose(this.pack.encoder, hiddenSize, featureCount),
       bEnc: this.pack.encoderBias,
-      wDec: transpose(this.pack.decoder, featureCount, hiddenSize),
       bDec: this.pack.decoderBias,
       ...(this.pack.activation === "jump_relu" ? { threshold: this.pack.threshold } : {}),
       subtractBDec: this.pack.subtractDecoderBias,
@@ -291,6 +338,10 @@ export function transpose(data: Float32Array, rows: number, cols: number): Float
     for (let c = 0; c < cols; c += 1) out[c * rows + r] = data[base + c];
   }
   return out;
+}
+
+function sameLayers(left: readonly number[], right: readonly number[]): boolean {
+  return left.length === right.length && left.every((layer, index) => layer === right[index]);
 }
 
 function sameRow(left: Float32Array, right: ArrayLike<number>): boolean {

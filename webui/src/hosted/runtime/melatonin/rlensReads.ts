@@ -4,11 +4,10 @@
 // `jlens/<word>` probes' readings (`score_probes`: the mean over layers of the word's exact
 // probability), through the resident `J_L` matrices (`residentReadouts.ts`).
 //
-// melatonin's `lensRead` returns one layer's top-k and the probabilities of named tokens, never a
-// full probability row, so the aggregate is made exact in two passes (the certificate is in
-// `lensReadout`): pass 1 reads every live layer's top `K1` (64, then 256) with the probe tokens;
-// their bounds prove which tokens can reach the aggregate's top `w`; pass 2 reads those tokens'
-// exact probabilities where pass 1 did not see them.
+// Each read is one `lensReadLayers` call over its layers: the live readout's carries the
+// per-layer top tokens, every probe token's probability and the exact full-vocabulary aggregate
+// with each chip's per-layer probabilities (its depth moments); a probe reading's or a gate's
+// asks for the probe tokens alone.
 //
 // Which layers: the token envelope's readings read the live layers a probe was fitted on (native
 // `score_probes_from_rows`); the aggregate's and a gate's read every probe layer. With the lens
@@ -24,15 +23,10 @@ import type {
 import { roundReading } from "../measurementRows";
 import type { FamilyForward, FamilyReads, ForwardRows, MeasurementParts } from "./instrumentReads";
 import type { InstrumentFamilyFactory, ProbeGateFactory } from "./instrumentFamilies";
-import type { LayerLensRead, ResidentLens } from "./residentReadouts";
+import { LENS_TOP_K_MAX, readProbeProb, type LensLayersRead, type ResidentLens } from "./residentReadouts";
 import type { ResidualGatePort } from "./steering";
 
 export const UNIT_MEAN_TOKEN_PROBABILITY = "mean_token_probability";
-
-/** Pass 1's width before the certificate asks for more. */
-export const LENS_PASS1_TOP_K = 64;
-/** melatonin's exact top-k bound (and native's readout cap). */
-export const LENS_TOP_K_MAX = 256;
 
 type JlensProbe = Extract<ProbeInfo, { family: "lens" }> & { token_id: number };
 
@@ -47,8 +41,6 @@ export interface LensReadout {
   readonly readout: LensReadoutBlockJSON;
   /** `layer → token id → p` for the probe ids passed in. */
   readonly probeProbs: ReadonlyMap<number, ReadonlyMap<number, number>>;
-  /** Whether the aggregate's top `w` was proven exact (always, short of a very flat one). */
-  readonly certified: boolean;
 }
 
 export interface LensReadoutOptions {
@@ -58,119 +50,46 @@ export interface LensReadoutOptions {
   row(layer: number): ArrayLike<number>;
   /** The readout's width (per layer and aggregate). */
   width: number;
-  /** The probe tokens whose exact probabilities ride pass 1. */
+  /** The probe tokens whose exact probabilities ride the read. */
   probeIds: readonly number[];
   /** The model's layer count (the depth denominator). */
   nLayers: number;
   tokenText(id: number): string;
 }
 
-/** Native `live_readout_step` over `lens`, exact. */
+/** The width a read asks for: within the vocabulary and melatonin's bound. */
+function clampWidth(lens: ResidentLens, width: number): number {
+  return Math.max(1, Math.min(Math.floor(width), lens.maxTopK));
+}
+
+/** Native `live_readout_step` over `lens`, exact, in one read. */
 export async function lensReadout(lens: ResidentLens, options: LensReadoutOptions): Promise<LensReadout> {
-  const { layers, width, probeIds, nLayers } = options;
+  const { layers, nLayers, tokenText } = options;
+  const w = clampWidth(lens, options.width);
+  const read = await lens.read({ layers, row: options.row, topK: w, probeIds: options.probeIds, aggregateTopW: w });
   const n = layers.length;
-  const cap = Math.min(LENS_TOP_K_MAX, lens.vocabSize);
-  const w = Math.max(1, Math.min(width, cap));
-  const pass1 = (k: number) => Promise.all(layers.map((layer) => lens.read(layer, options.row(layer), k, probeIds)));
-  let k1 = Math.min(Math.max(LENS_PASS1_TOP_K, w), cap);
-  let reads = await pass1(k1);
-  let bounds = aggregateBounds(reads, w, lens.vocabSize);
-  if (!bounds.certified && k1 < cap) {
-    k1 = cap;
-    reads = await pass1(k1);
-    bounds = aggregateBounds(reads, w, lens.vocabSize);
-  }
-  if (!bounds.certified) lens.warnUncertified(w);
-  // Pass 2: the candidates' probabilities where pass 1 did not see them.
-  const { known, candidates } = bounds;
-  await Promise.all(layers.map(async (layer, l) => {
-    const missing = candidates.filter((id) => known.get(id)![l] === undefined);
-    if (missing.length === 0) return;
-    const read = await lens.read(layer, options.row(layer), 1, missing, false);
-    for (const id of missing) known.get(id)![l] = read.probes.get(id)!;
-  }));
   const depths = layers.map((layer) => layerDepth(layer, nLayers));
-  const chips = candidates
-    .map((id) => {
-      const p = known.get(id)! as number[];
-      let sum = 0;
-      for (const value of p) sum += value;
-      return { id, p, strength: sum / n };
-    })
-    .sort((left, right) => right.strength - left.strength || left.id - right.id)
-    .slice(0, w);
-  const aggregate: LensAggregateTokenJSON[] = chips.map(({ id, p, strength }) => {
-    const { center, spread } = depthMoments(p, depths);
-    return {
-      token: options.tokenText(id),
-      id,
-      strength: Math.fround(strength),
-      com: Math.fround(center),
-      spread: Math.fround(spread),
-    };
-  });
+  const chips = read.aggregate!;
+  const aggregate: LensAggregateTokenJSON[] = [];
+  for (let i = 0; i < Math.min(w, chips.topW); i += 1) {
+    const id = chips.ids[i];
+    const { center, spread } = depthMoments(Array.from(chips.perLayerProbs.subarray(i * n, (i + 1) * n)), depths);
+    aggregate.push({ token: tokenText(id), id, strength: chips.strengths[i], com: Math.fround(center), spread: Math.fround(spread) });
+  }
   const perLayer: LensReadoutLayerJSON[] = layers.map((layer, l) => {
-    const read = reads[l];
-    const count = Math.min(w, read.topIds.length);
     const tokens = [];
-    for (let i = 0; i < count; i += 1) {
-      const id = read.topIds[i];
-      tokens.push({ token: options.tokenText(id), id, logprob: Math.log(Math.max(read.topProbs[i], 1e-45)) });
+    for (let i = 0; i < Math.min(w, read.topK); i += 1) {
+      const id = read.topIds[l * read.topK + i];
+      tokens.push({ token: tokenText(id), id, logprob: Math.log(Math.max(read.topProbs[l * read.topK + i], 1e-45)) });
     }
     return { layer, tokens };
   });
-  const probeProbs = new Map<number, ReadonlyMap<number, number>>();
-  layers.forEach((layer, l) => probeProbs.set(layer, reads[l].probes));
-  return { readout: { layers: perLayer, aggregate }, probeProbs, certified: bounds.certified };
+  return { readout: { layers: perLayer, aggregate }, probeProbs: probeTable(read, options.probeIds) };
 }
 
-/** Pass 1's certificate. Over `C` (every token a layer's top list or the probes saw), with `τ_l`
- *  the smallest probability layer `l` listed: `lb(v)` sums what was seen, `ub(v)` adds `τ_l` for
- *  each layer that did not see `v`, and a token outside `C` has strength at most `B = mean τ_l`.
- *  With `θ` the `w`-th largest `lb`, `B < θ` proves the true top `w` lies in `C′ = {ub ≥ θ}`
- *  (a token with strength below `θ` is beaten by the `w` tokens whose `lb ≥ θ`). */
-export function aggregateBounds(
-  reads: readonly LayerLensRead[],
-  width: number,
-  vocabSize: number,
-): { certified: boolean; known: Map<number, (number | undefined)[]>; candidates: number[] } {
-  const n = reads.length;
-  const known = new Map<number, (number | undefined)[]>();
-  const tau = new Float64Array(n);
-  reads.forEach((read, l) => {
-    const see = (id: number, p: number) => {
-      let row = known.get(id);
-      if (row === undefined) {
-        row = new Array<number | undefined>(n).fill(undefined);
-        known.set(id, row);
-      }
-      row[l] = p;
-    };
-    for (let i = 0; i < read.topIds.length; i += 1) see(read.topIds[i], read.topProbs[i]);
-    for (const [id, p] of read.probes) see(id, p);
-    // A complete list leaves nothing unseen.
-    tau[l] = read.topIds.length >= vocabSize ? 0 : read.topProbs[read.topIds.length - 1] ?? 0;
-  });
-  let tauSum = 0;
-  for (const value of tau) tauSum += value;
-  const bound = tauSum / n;
-  const lower = new Map<number, number>();
-  const upper = new Map<number, number>();
-  for (const [id, row] of known) {
-    let lb = 0;
-    let missing = 0;
-    row.forEach((p, l) => {
-      if (p === undefined) missing += tau[l];
-      else lb += p;
-    });
-    lower.set(id, lb / n);
-    upper.set(id, (lb + missing) / n);
-  }
-  const ranked = [...lower.values()].sort((left, right) => right - left);
-  const theta = ranked.length >= width ? ranked[width - 1] : -Infinity;
-  const certified = ranked.length >= width && bound < theta;
-  const candidates = [...known.keys()].filter((id) => upper.get(id)! >= theta);
-  return { certified, known, candidates };
+/** `layer → token id → p` over `ids` from one read. */
+function probeTable(read: LensLayersRead, ids: readonly number[]): Map<number, ReadonlyMap<number, number>> {
+  return new Map(read.layers.map((layer, l) => [layer, new Map(ids.map((id) => [id, readProbeProb(read, l, id)]))]));
 }
 
 /** Native `_depth_moments` of one token over the read layers. */
@@ -212,17 +131,17 @@ export function jlensReading(
   };
 }
 
-/** Each probe token's exact probability at `layers` (a memoized read serves a layer the live
- *  readout or a gate already read). */
+/** Each probe token's exact probability at `layers`, in one read (a gate's memoized read of the
+ *  same rows serves it). */
 async function probeProbabilities(
   lens: ResidentLens,
   rows: ForwardRows,
   layers: readonly number[],
   probeIds: readonly number[],
-  topK: number,
 ): Promise<Map<number, ReadonlyMap<number, number>>> {
-  const reads = await Promise.all(layers.map((layer) => lens.read(layer, rows.row(layer), topK, probeIds)));
-  return new Map(layers.map((layer, l) => [layer, reads[l].probes]));
+  if (layers.length === 0) return new Map();
+  const read = await lens.read({ layers, row: (layer) => rows.row(layer), topK: 1, probeIds });
+  return probeTable(read, probeIds);
 }
 
 function readings(
@@ -266,17 +185,18 @@ export const rlensFamily: InstrumentFamilyFactory = ({ compiler, instruments, pl
       : null;
   const readoutLayers = live === null ? null : live.filter((layer) => fitted.has(layer)).sort((a, b) => a - b);
   const width = readoutWidth(plan);
-  lens.shape = readoutLayers === null || readoutLayers.length === 0 ? null : {
-    layers: new Set(readoutLayers),
-    topK: Math.min(Math.max(LENS_PASS1_TOP_K, width), LENS_TOP_K_MAX),
+  lens.plan = {
+    live: readoutLayers === null || readoutLayers.length === 0 ? null : { layers: readoutLayers, width: clampWidth(lens, width) },
     probeIds,
   };
   if ((readoutLayers === null || readoutLayers.length === 0) && probes.length === 0) return null;
-  const probeLayers = [...new Set(probes.flatMap((probe) => probe.layers))].filter((layer) => fitted.has(layer));
+  const probeLayers = [...new Set(probes.flatMap((probe) => probe.layers))]
+    .filter((layer) => fitted.has(layer))
+    .sort((left, right) => left - right);
   const nLayers = compiler.layerCount();
   const text = tokenText ?? ((id: number) => `<${id}>`);
   const allReadings = async (rows: ForwardRows): Promise<Record<string, ScalarReadingJSON>> =>
-    readings(probes, await probeProbabilities(lens, rows, probeLayers, probeIds, 1), null, nLayers);
+    readings(probes, await probeProbabilities(lens, rows, probeLayers, probeIds), null, nLayers);
   // A probe fitted beyond the live layers: the aggregate (and a token readout) reads them all.
   const narrowed = readoutLayers !== null && probeLayers.some((layer) => !readoutLayers.includes(layer));
   return {
@@ -322,18 +242,21 @@ export const jlensGate: ProbeGateFactory = (probe, context) => {
       if (key !== probe.name && key !== `${probe.name}[0]`) return undefined;
       const lens = readouts.rlens();
       if (lens === null) return undefined;
-      const shape = lens.shape;
-      const p = await Promise.all(layers.map(async (layer) => {
-        // Read the live readout's pass-1 shape where it reads this layer: its envelope then
-        // reuses this read.
-        const live = shape !== null && shape.layers.has(layer);
-        const ids = live ? (shape.probeIds.includes(tokenId) ? shape.probeIds : [...shape.probeIds, tokenId]) : [tokenId];
-        const read = await lens.read(layer, layerRow(hidden, layer), live ? shape.topK : 1, ids);
-        return read.probes.get(tokenId)!;
-      }));
+      // Read every attached probe's token, at the live readout's shape when the live layers are
+      // this probe's: the forward's envelope (and another gate's) then reuses this read.
+      const plan = lens.plan;
+      const probeIds = plan === null ? [tokenId] : plan.probeIds.includes(tokenId) ? plan.probeIds : [...plan.probeIds, tokenId];
+      const live = plan?.live ?? null;
+      const shared = live !== null && live.layers.length === layers.length && live.layers.every((layer, l) => layer === layers[l]);
+      const read = await lens.read({
+        layers,
+        row: (layer) => layerRow(hidden, layer),
+        probeIds,
+        ...(shared ? { topK: live.width, aggregateTopW: live.width } : { topK: 1 }),
+      });
       let sum = 0;
-      for (const value of p) sum += value;
-      return sum / p.length;
+      for (let l = 0; l < layers.length; l += 1) sum += readProbeProb(read, l, tokenId);
+      return sum / layers.length;
     },
   };
   return port;

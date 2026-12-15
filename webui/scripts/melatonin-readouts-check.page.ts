@@ -2,8 +2,8 @@
 // drowse (browser-runtime/melatonin_lens_reference.py), in two layers:
 //
 //   math   native's own residual rows (`hidden.bin`) through the browser's readout code on the
-//          loaded model (resident J matrices, melatonin's lensRead, the two-pass aggregate; the
-//          SAE encoder), compared with native's helpers on the same rows: the readout alone.
+//          loaded model (resident J matrices, melatonin's lensReadLayers with its fused aggregate;
+//          the SAE encoder), compared with native's helpers on the same rows: the readout alone.
 //   e2e    a greedy generation with both families live and the probes attached, through the host
 //          loop and the instrument families: each token's envelope against native's readout of
 //          its own forward (the model's drift included), and the reply's aggregate readings.
@@ -126,7 +126,6 @@ class Tally {
   saeProbeDiffs = 0;
   saeProbesOff = 0;
   maxSaeProbeRel = 0;
-  uncertified = 0;
   ms: number[] = [];
 }
 
@@ -256,32 +255,35 @@ export async function readouts(base: string, options: { prefillChunk: number; co
     const math = new Tally();
     const lens = readoutsState.rlens();
     const encoder = readoutsState.saeEncoder();
-    // What one token's lens reads cost: one read, every fitted layer's at once, and the reads a
-    // readout made (melatonin's lensRead calls, counted).
+    // What one token's lens read costs: every fitted layer's in one read at the live readout's
+    // default width (8) and at 64, and the reads a readout made (melatonin's lensReadLayers
+    // calls, counted).
     let lensReads = 0;
-    const lensRead = runtime.model.lensRead.bind(runtime.model);
-    runtime.model.lensRead = ((...args: Parameters<typeof lensRead>) => {
+    const lensReadLayers = runtime.model.lensReadLayers.bind(runtime.model);
+    runtime.model.lensReadLayers = ((...args: Parameters<typeof lensReadLayers>) => {
       lensReads += 1;
-      return lensRead(...args);
-    }) as typeof lensRead;
-    const timing = { singleMs: 0, concurrentMs: 0, multiRowMs: 0, readsPerToken: 0 };
+      return lensReadLayers(...args);
+    }) as typeof lensReadLayers;
+    const timing = { read8Ms: 0, read64Ms: 0, readsPerToken: 0 };
     if (lens !== null) {
-      const row = hidden.subarray(0, d);
-      for (const layer of fitted) await lens.read(layer, row, 64, probeIds, false);
-      let started = performance.now();
-      for (let i = 0; i < 5; i += 1) await lens.read(fitted[0], row, 64, probeIds, false);
-      timing.singleMs = (performance.now() - started) / 5;
-      started = performance.now();
-      await Promise.all(fitted.map((layer) => lens.read(layer, row, 64, probeIds, false)));
-      timing.concurrentMs = performance.now() - started;
-      // The logit lens over every fitted layer's row in one call (no matrix: what one multi-layer
-      // read would cost, transport aside).
-      const rows = new Float32Array(fitted.length * d);
-      fitted.forEach((layer, i) => rows.set(hidden.subarray(layer * d, (layer + 1) * d), i * d));
-      await runtime.model.lensRead(rows, { nRows: fitted.length, topK: 64, probeTokenIds: probeIds });
-      started = performance.now();
-      for (let i = 0; i < 3; i += 1) await runtime.model.lensRead(rows, { nRows: fitted.length, topK: 64, probeTokenIds: probeIds });
-      timing.multiRowMs = (performance.now() - started) / 3;
+      // Two nudged row sets, alternated, so no read is the memoized one (nor leaves a memo the
+      // math below would hit).
+      const rowSets = [1, 2].map((nudge) => fitted.map((layer) => {
+        const row = Float32Array.from(hidden.subarray(layer * d, (layer + 1) * d));
+        row[0] += nudge * 1e-3;
+        return row;
+      }));
+      const time = async (width: number) => {
+        const read = (i: number) => lens.read({
+          layers: fitted, row: (layer) => rowSets[i % 2][fitted.indexOf(layer)], topK: width, probeIds, aggregateTopW: width,
+        });
+        await read(0);
+        const started = performance.now();
+        for (let i = 1; i <= 6; i += 1) await read(i);
+        return (performance.now() - started) / 6;
+      };
+      timing.read8Ms = await time(8);
+      timing.read64Ms = await time(64);
       lensReads = 0;
     }
     for (let k = 0; k < reference.forwards; k += 1) {
@@ -290,7 +292,6 @@ export async function readouts(base: string, options: { prefillChunk: number; co
         const started = performance.now();
         const measured = await lensReadout(lens, { layers: fitted, row, width: 8, probeIds, nLayers, tokenText });
         math.ms.push(performance.now() - started);
-        if (!measured.certified) math.uncertified += 1;
         const readings: Record<string, ScalarReadingJSON> = {};
         for (const probe of reference.lens.probes) {
           const p = fitted.map((layer) => measured.probeProbs.get(layer)!.get(probe.token_id)!);

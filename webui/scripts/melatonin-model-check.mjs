@@ -169,7 +169,7 @@ try {
     const { math } = result;
     if (!result.honestAbsence || math.layerIdsMismatched > 0 || math.aggregateIdsMismatched > 0 || math.saeIdsMismatched > 0 ||
       math.maxProbRel > 1e-3 || math.maxStrengthRel > 1e-3 || math.maxActRel > 1e-3 || math.readingsOff > 0 ||
-      math.saeProbesOff > 0 || math.uncertified > 0) failed = true;
+      math.saeProbesOff > 0) failed = true;
   }
   for (const [index, entry] of options.unitReadings.entries()) {
     const result = await run("unitReadings", options.parity.length + options.perf.length + options.units.length + options.reuse.length + options.readouts.length + index, profile(entry.id));
@@ -330,7 +330,7 @@ function printReadouts(id, result) {
     `com ≤ ${tally.maxComAbs.toExponential(1)} spread ≤ ${tally.maxSpreadAbs.toExponential(1)}; readings ${tally.readings} ` +
     `rounded ≠ ${tally.readingDiffs}, off > 1e-3 ${tally.readingsOff} (rel ≤ ${tally.maxReadingRel.toExponential(1)}); token text ≠ ${tally.textMismatches}; ` +
     `sae ${tally.saeRows} exact ${tally.saeIdsExact} (non-tie ${tally.saeIdsMismatched}) act rel ≤ ${tally.maxActRel.toExponential(1)} ` +
-    `probes rounded ≠ ${tally.saeProbeDiffs}, off ${tally.saeProbesOff} (rel ≤ ${tally.maxSaeProbeRel.toExponential(1)}); uncertified ${tally.uncertified}; ` +
+    `probes rounded ≠ ${tally.saeProbeDiffs}, off ${tally.saeProbesOff} (rel ≤ ${tally.maxSaeProbeRel.toExponential(1)}); ` +
     `median ${tally.medianMs === null ? "-" : tally.medianMs.toFixed(1)} ms`;
   console.log(
     `${id} readouts (${result.adapter}): lens ${result.lens} (${result.fitted} layers), sae ${result.sae}, ` +
@@ -341,8 +341,8 @@ function printReadouts(id, result) {
     return;
   }
   console.log(
-    `  reads one lensRead ${result.timing.singleMs.toFixed(2)} ms, ${result.fitted} at once ${result.timing.concurrentMs.toFixed(1)} ms, ` +
-    `${result.timing.readsPerToken.toFixed(1)} per token; logit lens over ${result.fitted} rows in one read ${result.timing.multiRowMs.toFixed(1)} ms`,
+    `  reads ${result.fitted} layers in one lensReadLayers: top-8 + aggregate ${result.timing.read8Ms.toFixed(1)} ms, ` +
+    `top-64 + aggregate ${result.timing.read64Ms.toFixed(1)} ms; ${result.timing.readsPerToken.toFixed(1)} reads per token`,
   );
   console.log(line("math", result.math));
   console.log(
