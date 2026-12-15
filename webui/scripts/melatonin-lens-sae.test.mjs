@@ -298,6 +298,7 @@ try {
         sae: { source: sae.source, layer: sae.layer, features: dSae },
       }),
       instrumentRegistry: () => ({
+        lensSource: (space) => registry.lensSource(space),
         saeFeature,
         saeFeatureMetadata: () => ({ 1: { label: "one", maxAct: 4 } }),
       }),
@@ -474,6 +475,7 @@ try {
       listProfiles: () => ({ profiles: [] }),
       listProbes: () => probes,
       geometryLiveEnabled: () => geometryLive,
+      unitsReadable: () => false,
       setGeometryLive(enabled) { geometryLive = enabled; },
       sessionModelId: () => "fixture-model",
       source: "fixture-r",
@@ -545,6 +547,7 @@ try {
       listProfiles: () => ({ profiles: [] }),
       listProbes: () => [],
       geometryLiveEnabled: () => false,
+      unitsReadable: () => false,
       sessionModelId: () => "pythia-70m-base",
       instrumentDescriptor: () => ({ jlens: null, sae: null }),
     });
