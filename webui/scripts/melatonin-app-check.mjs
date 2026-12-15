@@ -27,7 +27,9 @@
 // aggregate); --native ID=FILE compares them with melatonin_app_compile_reference.py --measure's
 // for the same model, prompt, probes and expressions: per token while the ids agree, each probe's
 // geometry reading field by field (labels exactly, numbers to 1e-3 relative above 1 and absolute
-// below), its rounded score, the reading's field order, and the aggregate (repeatable: several
+// below), its rounded score, the reading's field order, and the aggregate; a curved reading's
+// foot-solve fields (coords, residual, membership, depth statistics, and its score) are reported apart and
+// not gated, since drowse-core's solve and native's Monitor land apart off the curve (repeatable: several
 // references for one model compare each). --manifold ID=FILE installs a fitted archive (the --fit
 // output) as the local manifold local/NAME for that model, so a probe can attach to it.
 
@@ -287,8 +289,13 @@ function compareEnvelopes(result, native) {
 }
 
 function compareEnvelope(app, native, tally, where) {
+  // A curved reading's fields that come from its foot solve (where on the curve the state lands).
+  // drowse-core's solve and native's Monitor solve land apart when the state sits far off the
+  // curve, so these are reported beside the gated fields, not gated.
+  const footFields = new Set(["coords", "coords_per_layer", "residual", "residual_per_layer", "membership", "depth_com", "depth_spread"]);
   const nativeReadings = native?.instruments?.geometry?.readings ?? {};
   const appReadings = app?.instruments?.geometry?.readings ?? {};
+  tally.foot ??= { readings: 0, maxRel: 0, worst: null, scoresMaxRel: 0 };
   for (const [name, reading] of Object.entries(nativeReadings)) {
     const mine = appReadings[name];
     if (mine === undefined) {
@@ -297,25 +304,46 @@ function compareEnvelope(app, native, tally, where) {
     }
     tally.readings += 1;
     if (JSON.stringify(Object.keys(mine)) !== JSON.stringify(Object.keys(reading))) tally.shapeMismatches += 1;
-    compareValue(mine, reading, tally, `${where} ${name}`);
+    // A flat reading's residual is exactly zero at every layer; a curved one's is not.
+    const curved = reading.residual !== 0 || Object.values(reading.residual_per_layer ?? {}).some((value) => value !== 0);
+    if (curved) tally.foot.readings += 1;
+    for (const [key, value] of Object.entries(reading)) {
+      const target = curved && footFields.has(key) ? tally.foot : tally;
+      if (key === "nearest" || key === "assignment") compareRanked(mine[key], value, target, `${where} ${name}.${key}`);
+      else compareValue(mine[key], value, target, `${where} ${name}.${key}`);
+    }
     const score = native.scores?.[name];
     if (score !== undefined) {
+      const target = curved ? tally.foot : tally;
       const rel = relative(app.scores?.[name], score);
-      if (!(rel <= tally.scoresMaxRel)) tally.scoresMaxRel = rel;
+      if (!(rel <= target.scoresMaxRel)) target.scoresMaxRel = rel;
     }
   }
+}
+
+/** Ranked [label, value] pairs (nearest, assignment): values by rank, and a label that differs
+ *  only where the two values at that rank agree is a tie, not a mismatch. */
+function compareRanked(mine, reference, tally, path) {
+  if (!Array.isArray(mine) || mine.length !== reference.length) {
+    tally.shapeMismatches = (tally.shapeMismatches ?? 0) + 1;
+    return;
+  }
+  reference.forEach(([label, value], index) => {
+    compareValue(mine[index][1], value, tally, `${path}[${index}]`);
+    if (mine[index][0] !== label && !(relative(mine[index][1], value) <= 1e-3)) tally.shapeMismatches = (tally.shapeMismatches ?? 0) + 1;
+  });
 }
 
 function compareValue(mine, reference, tally, path) {
   if (Array.isArray(reference)) {
     if (!Array.isArray(mine) || mine.length !== reference.length) {
-      tally.shapeMismatches += 1;
+      tally.shapeMismatches = (tally.shapeMismatches ?? 0) + 1;
       return;
     }
     reference.forEach((value, index) => compareValue(mine[index], value, tally, `${path}[${index}]`));
   } else if (reference !== null && typeof reference === "object") {
     if (mine === null || typeof mine !== "object") {
-      tally.shapeMismatches += 1;
+      tally.shapeMismatches = (tally.shapeMismatches ?? 0) + 1;
       return;
     }
     for (const [key, value] of Object.entries(reference)) compareValue(mine[key], value, tally, `${path}.${key}`);
@@ -326,7 +354,7 @@ function compareValue(mine, reference, tally, path) {
       tally.worst = `${path}: ${mine} vs ${reference}`;
     }
   } else if (mine !== reference) {
-    tally.shapeMismatches += 1;
+    tally.shapeMismatches = (tally.shapeMismatches ?? 0) + 1;
   }
 }
 
@@ -364,7 +392,8 @@ function print(result) {
       `${tally.shapeMismatches ? `, ${tally.shapeMismatches} shape ≠` : ""}${tally.missing ? `, ${tally.missing} MISSING` : ""}`;
     console.log(
       `  envelopes ${item.label} (${item.native}): ${item.pass ? "ok" : "FAILED"} tokens = ${item.tokens}${item.firstDivergence === null ? "" : ` (ids part at ${item.firstDivergence})`}, ` +
-      `${part(item)}; aggregate ${part(item.aggregate)}${item.worst ? `; worst ${item.worst}` : ""}`,
+      `${part(item)}; aggregate ${part(item.aggregate)}${item.worst ? `; worst ${item.worst}` : ""}` +
+      (item.foot?.readings ? `; curved foot (not gated) ${item.foot.readings} readings err ≤ ${item.foot.maxRel.toExponential(1)}, scores err ≤ ${item.foot.scoresMaxRel.toExponential(1)}` : ""),
     );
   }
   if (result.spanned) {

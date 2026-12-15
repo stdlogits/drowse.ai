@@ -294,4 +294,14 @@ for expression in args.expressions:
         case["error"] = f"{type(error).__name__}: {error}"[:600]
     report["cases"].append(case)
     print(json.dumps({key: value for key, value in case.items() if key not in ("program_json", "steps", "envelopes", "aggregate")})[:400], flush=True)
+# Whether native kept each --manifold archive's fit or refit it (a corpus digest it did not
+# reproduce reads as stale, and an attach refits): its tensors as loaded beside the archive's.
+report["manifolds"] = {}
+for archive in args.manifold:
+    with zipfile.ZipFile(archive) as bundle:
+        for name in bundle.namelist():
+            if name.startswith("manifolds/") and name.endswith(".safetensors"):
+                kept = (args.home / name).read_bytes() == bundle.read(name)
+                report["manifolds"][name] = {"kept": kept}
+                print(f"{name}: {'kept' if kept else 'REFIT by native'}", flush=True)
 args.out.write_text(json.dumps(report, indent=1, default=str))
