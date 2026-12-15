@@ -54,12 +54,12 @@ import {
   WebLlmActivationCaptureSource,
   type WebLlmCaptureRuntimePort,
 } from "./webLlmActivationCapture";
-import type { DrowseCaptureMessage, DrowseCaptureRow } from "./webLlmEngine";
-import type {
-  WebLlmGeneratedToken,
-  WebLlmGenerationPlan,
-  WebLlmGenerationResult,
-} from "./webLlmGeneration";
+import type { CaptureMessage as DrowseCaptureMessage, CaptureRow as DrowseCaptureRow } from "./generationPlan";
+import {
+  type GeneratedToken,
+  type GenerationResult,
+} from "./generationPlan";
+import type { WebLlmGenerationPlan } from "./webLlmGeneration";
 import type { StructuredHookProgramBuffers } from "./structuredHookProgram";
 
 const CAPTURE_VERSION = 3;
@@ -73,8 +73,8 @@ const ROLE = /^[a-z0-9._-]+$/;
 export interface BrowserAuthoringRuntimePort extends WebLlmCaptureRuntimePort {
   streamGeneration(
     plan: WebLlmGenerationPlan,
-    onToken: (token: WebLlmGeneratedToken) => void | Promise<void>,
-  ): Promise<WebLlmGenerationResult>;
+    onToken: (token: GeneratedToken) => void | Promise<void>,
+  ): Promise<GenerationResult>;
   tokenizeText?(text: string): Promise<number[]>;
   exactSaeFitting?(selector: string): Promise<BrowserExactSaeFittingPort | null>;
 }

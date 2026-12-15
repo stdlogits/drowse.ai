@@ -41,11 +41,11 @@ import { BrowserLoomRuntime, type BrowserGenerationPort } from "./browserLoom";
 import { createFixtureUnitsService } from "./units/fixtureUnits";
 import { aggregateEnvelope, MEASUREMENTS_VERSION, roundReading } from "./measurementRows";
 import {
+  type GeneratedToken,
+  type GenerationResult,
   finishReasonFor,
-  type WebLlmGeneratedToken,
-  type WebLlmGenerationPlan,
-  type WebLlmGenerationResult,
-} from "./webLlmGeneration";
+} from "./generationPlan";
+import { type WebLlmGenerationPlan } from "./webLlmGeneration";
 
 /** The families with sources and preparations here. `units` is in the contract and refused. */
 type SourcedFamily = "lens" | "sae";
@@ -968,8 +968,8 @@ class DeterministicGenerationPort implements BrowserGenerationPort {
 
   async streamGeneration(
     plan: WebLlmGenerationPlan,
-    onToken: (token: WebLlmGeneratedToken) => void | Promise<void>,
-  ): Promise<WebLlmGenerationResult> {
+    onToken: (token: GeneratedToken) => void | Promise<void>,
+  ): Promise<GenerationResult> {
     this.stopped = false;
     const stopStrings = (plan.sampling?.stop ?? []).filter((value) => value.length > 0);
     const stopAt = stopStrings.reduce((earliest, value) => {
@@ -1078,7 +1078,7 @@ class DeterministicGenerationPort implements BrowserGenerationPort {
     this.stopped = true;
   }
 
-  runtimeCapabilities(): import("./webLlmGeneration").WebLlmRuntimeCapabilities {
+  runtimeCapabilities(): import("./generationPlan").RuntimeCapabilities {
     return {
       topK: true,
       forcedReplay: true,

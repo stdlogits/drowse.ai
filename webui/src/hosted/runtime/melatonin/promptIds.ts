@@ -9,7 +9,10 @@
 // (drowse-core's `Control::fires`), so the split would change no frame.
 
 import type { Prompt, Scene, TurnGrammar } from "@stdlogits/drowse/core";
-import type { WebLlmGenerationInput, WebLlmGenerationPlan } from "../webLlmGeneration";
+import {
+  type GenerationInput,
+} from "../generationPlan";
+import type { WebLlmGenerationPlan } from "../webLlmGeneration";
 
 export type PromptPlan = Pick<WebLlmGenerationPlan, "input" | "thinking" | "generationSeat" | "generationRoleName">;
 
@@ -57,7 +60,7 @@ export function grammarName(modelType: string): string | null {
 
 /** The scene a chat input describes: a leading system message is the scene's system prompt, the
  *  other messages its turns (a message's `name` is its cast label). */
-export function chatScene(input: Extract<WebLlmGenerationInput, { kind: "chat" }>, plan: Omit<PromptPlan, "input">): Scene {
+export function chatScene(input: Extract<GenerationInput, { kind: "chat" }>, plan: Omit<PromptPlan, "input">): Scene {
   const messages = [...input.messages];
   let system: string | null = null;
   if (messages[0]?.role === "system") system = messages.shift()!.content;

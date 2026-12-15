@@ -5,15 +5,18 @@ import type { InstrumentFamilyBlock, SessionInfo } from "@stdlogits/drowse/webui
 import { defaultOutputTokenCount, outputTokenLimitForRuntime } from "@stdlogits/drowse/webui/lib/runtime/outputTokenPolicy";
 import type { BrowserModelLoadRequest } from "./modelBackend";
 import type { BrowserInstrumentRuntime } from "./browserInstrumentRuntime";
-import type { WebLlmRuntimeCapabilities, WebLlmThinkingProfile } from "./webLlmGeneration";
+import {
+  type RuntimeCapabilities,
+  type ThinkingProfile,
+} from "./generationPlan";
 
 /** The session a loaded model answers `GET /session` with. */
 export function browserSession(
   request: BrowserModelLoadRequest,
   created?: number,
   instruments?: BrowserInstrumentRuntime,
-  runtimeCapabilities?: WebLlmRuntimeCapabilities,
-  thinkingProfile: WebLlmThinkingProfile | null = null,
+  runtimeCapabilities?: RuntimeCapabilities,
+  thinkingProfile: ThinkingProfile | null = null,
 ): SessionInfo {
   const supportsThinking = thinkingProfile !== null;
   return {

@@ -4,10 +4,10 @@ import type {
 } from "../fitting/coordinator";
 import type { ActivationSpoolDescriptor } from "../fitting/activationSpool";
 import type {
-  DrowseCaptureRow,
-  DrowsePreparedCaptureRow,
-  DrowseResidualCapture,
-} from "./webLlmEngine";
+  CaptureRow as DrowseCaptureRow,
+  PreparedCaptureRow as DrowsePreparedCaptureRow,
+  ResidualCapture as DrowseResidualCapture,
+} from "./generationPlan";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 

@@ -1,7 +1,7 @@
 // One generation on melatonin: the host loop drowse's reference (`drowse/generation/melatonin.py`)
 // runs, plus chunked prefill, the forced prefix, thinking, stop sequences and the stop flag, emitting
-// the token stream the loom reads from every runtime (`WebLlmGeneratedToken`s and a
-// `WebLlmGenerationResult`).
+// the token stream the loom reads from every runtime (`GeneratedToken`s and a
+// `GenerationResult`).
 //
 // The prompt prefills in chunks of the variant's prefill size: every chunk but the last computes no
 // logits, the last computes the last position's. Each forward first evaluates the steering
@@ -22,26 +22,26 @@ import {
 import type { PromptPlan, RenderedPrompt } from "./promptIds";
 import type { PreparedHooksPort, PreparedSteering, SteeringGateBindings, SteeringProgramPort, TensorReadPort } from "./steering";
 import {
+  type CapturedGenerationRow,
+  type ClassifiedGenerationRow,
+  type GeneratedToken,
+  type GenerationResult,
+  type GenerationUsage,
+  type ReplayScore,
+  type ResponseLogprobRow,
+  ResponseStopBuffer,
+  type TerminalReason,
+  ThinkingStreamState,
   applyOutputTokenLimit,
   emittedToken,
   finishReasonFor,
   rememberGenerationErrorUsage,
-  ResponseStopBuffer,
   responseContentLogprobs,
-  ThinkingStreamState,
+  validateGenerationSettings,
   validateInput,
   validateReplay,
-  validateWebLlmGenerationSettings,
-  type CapturedGenerationRow,
-  type ClassifiedGenerationRow,
-  type ResponseLogprobRow,
-  type WebLlmGeneratedToken,
-  type WebLlmGenerationPlan,
-  type WebLlmGenerationResult,
-  type WebLlmGenerationUsage,
-  type WebLlmReplayScore,
-  type WebLlmTerminalReason,
-} from "../webLlmGeneration";
+  type GenerationPlan,
+} from "../generationPlan";
 
 /** A steering expression compiled to a drowse-core program, with what its gates read and what the
  *  loom and the term editor show of it. */
@@ -56,9 +56,7 @@ export interface CompiledMelatoninSteering {
   steeringDepth?: number;
 }
 
-export type MelatoninGenerationPlan = Omit<WebLlmGenerationPlan, "hookProgram"> & {
-  hookProgram?: CompiledMelatoninSteering | null;
-};
+export type MelatoninGenerationPlan = GenerationPlan<CompiledMelatoninSteering>;
 
 export interface MelatoninForwardResult {
   /** The last position's logits (`logits: "last"`), or null (`"none"`). */
@@ -95,9 +93,9 @@ export interface MelatoninGenerationEngine {
 export async function streamMelatoninGeneration(
   engine: MelatoninGenerationEngine,
   plan: MelatoninGenerationPlan,
-  onToken: (token: WebLlmGeneratedToken) => void | Promise<void>,
+  onToken: (token: GeneratedToken) => void | Promise<void>,
   stopRequested: () => boolean = () => false,
-): Promise<WebLlmGenerationResult> {
+): Promise<GenerationResult> {
   const now = engine.now ?? (() => performance.now());
   validateInput(plan.input);
   validateReplay(plan.replay);
@@ -109,7 +107,7 @@ export async function streamMelatoninGeneration(
   }
   const sampling = applyOutputTokenLimit(
     plan,
-    validateWebLlmGenerationSettings(plan.sampling, plan.thinking),
+    validateGenerationSettings(plan.sampling, plan.thinking),
   );
   if (plan.thinking && (plan.input.kind !== "chat" || plan.thinkingProfile == null)) {
     throw generationError(
@@ -155,12 +153,12 @@ export async function streamMelatoninGeneration(
   const thinkingText: string[] = [];
   const responseRows: ResponseLogprobRow[] = [];
   const decoder = new IncrementalDecoder(engine);
-  let usage: WebLlmGenerationUsage = {
+  let usage: GenerationUsage = {
     promptTokens: promptIds.length,
     completionTokens: 0,
     totalTokens: promptIds.length,
   };
-  let terminal: WebLlmTerminalReason | null = null;
+  let terminal: TerminalReason | null = null;
   const emit = async (pieces: ClassifiedGenerationRow[]) => {
     for (const piece of pieces) {
       throwIfAborted(plan.signal);
@@ -268,7 +266,7 @@ export async function streamMelatoninGeneration(
     const decodeSeconds = (now() - decodeStart) / 1000;
     const trailing = thinking.flush().flatMap((item) => stopBuffer.consume(item));
     await emit(trailing);
-    const terminalReason: WebLlmTerminalReason = stopBuffer.matched ? "stop_sequence" : terminal!;
+    const terminalReason: TerminalReason = stopBuffer.matched ? "stop_sequence" : terminal!;
     await emit(stopBuffer.flush(terminalReason));
     const logprobs = responseContentLogprobs(
       responseRows,
@@ -312,7 +310,7 @@ function replayScore(
   emittedTokenId: number,
   forcedTokenId: number | null,
   scoreIds: readonly number[],
-): WebLlmReplayScore {
+): ReplayScore {
   const requested = new Set(scoreIds);
   return {
     emittedTokenId,

@@ -14,7 +14,10 @@ import type {
 } from "@stdlogits/drowse/webui/lib/types";
 import type { BrowserFeasibilityCorePackCompiler } from "./browserCorePack";
 import type { BrowserJlensRuntimeResolver } from "./browserInstrumentPacks";
-import { BROWSER_EXACT_READOUT_TOP_K_CAPACITY, type WebLlmLiveInstruments } from "./webLlmGeneration";
+import {
+  BROWSER_EXACT_READOUT_TOP_K_CAPACITY,
+} from "./generationPlan";
+import { type WebLlmLiveInstruments } from "./webLlmGeneration";
 import { loadSaeDescription } from "@stdlogits/drowse/webui/lib/saeDescriptions";
 import { UnsupportedBlockError } from "./modelBackend";
 import { isUnitsServiceMethod, type BrowserUnitsService, type UnitsPackSource } from "./units/unitsService";

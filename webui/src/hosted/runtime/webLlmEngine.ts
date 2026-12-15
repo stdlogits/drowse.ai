@@ -191,29 +191,18 @@ interface WebLlmInitProgressReport {
   text: string;
 }
 
-export interface DrowseCaptureMessage {
-  role: "system" | "user" | "assistant";
-  content: string;
-  roleName?: string;
-}
-
-export interface DrowseCaptureRow {
-  system: string;
-  messages: DrowseCaptureMessage[];
-}
-
-export interface DrowsePreparedCaptureRow {
-  inputIds: number[];
-  position: number;
-}
-
-export interface DrowseResidualCapture {
-  layerCount: number;
-  positionCount: number;
-  hiddenSize: number;
-  positions: number[];
-  values: Float32Array;
-}
+export type {
+  CaptureMessage as DrowseCaptureMessage,
+  CaptureRow as DrowseCaptureRow,
+  PreparedCaptureRow as DrowsePreparedCaptureRow,
+  ResidualCapture as DrowseResidualCapture,
+} from "./generationPlan";
+import type {
+  CaptureMessage as DrowseCaptureMessage,
+  CaptureRow as DrowseCaptureRow,
+  PreparedCaptureRow as DrowsePreparedCaptureRow,
+  ResidualCapture as DrowseResidualCapture,
+} from "./generationPlan";
 
 /** `values[position][layer][probe]`, row-major. */
 export interface DrowseStructuredMeasurementCapture {
