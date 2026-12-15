@@ -10,10 +10,9 @@
 // (createMelatoninBrowserModelBackend: melatonin, the core pack compiler, the instrument runtime)
 // with the verified files, the required core pack and the R-lens pack, and drives the requests
 // the UI sends: session, manifolds, profiles, a geometry probe, unsteered and steered greedy
-// submits, a token fork, a position-spanned submit, the units room (token anatomy unsteered and
-// steered, unit top and read), and the requests melatonin refuses (unit activity until drowse's
-// replay reducers land, live lens). Needs the models on disk and a WebGPU adapter; it is not
-// part of CI.
+// submits, a token fork, a position-spanned submit, the units room (token anatomy and unit
+// activity, unsteered and steered; unit top and read), and the requests melatonin refuses (live
+// lens). Needs the models on disk and a WebGPU adapter; it is not part of CI.
 
 import { generateKeyPairSync, sign } from "node:crypto";
 import { createReadStream } from "node:fs";

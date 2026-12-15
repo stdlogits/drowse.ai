@@ -21,8 +21,9 @@ the off, vector and vector-prompt cases' steering join the reference.
 With ``--units``, on a model with unit sites (gemma3, qwen3): native ``tap_token`` at the end of the
 off, vector and units cases' replies under their steering at rest, with the attention rows, the
 final token's logit cotangent and every layer's neuron and head attributions through it
-(``units-{taps,patterns,contrib}-ID.bin``), then the weight and vocabulary reads on fixed units
-and rows (``units-static-*.bin``), described by ``units.json``.
+(``units-{taps,patterns,contrib}-ID.bin``); native unit activity over each reply under fixed
+reading scales (``units-activity-*``); then the weight and vocabulary reads on fixed units and
+rows (``units-static-*.bin``), described by ``units.json``.
 
 Usage: melatonin_parity_reference.py OUT_DIR [MODEL_ID ...] [--units]   (default: gpt2-base pythia-70m-base)
 Then:  node webui/scripts/melatonin-model-check.mjs --parity pythia-70m-base=OUT_DIR/model-pythia-70m-base \
@@ -499,6 +500,10 @@ def units_reference(session, model_dir: pathlib.Path, cases: list[dict]) -> dict
     def save(name: str, tensors) -> None:
         np.concatenate([np.asarray(t.detach().float().cpu().numpy() if isinstance(t, torch.Tensor) else t, np.float32).reshape(-1) for t in tensors]).astype(np.float32).tofile(model_dir / f"units-{name}.bin")
 
+    scales = activity_scales(spec)
+    save("activity-scales", [
+        t for layer in range(n) for t in (*scales.layer(layer).neuron, scales.layer(layer).head)
+    ])
     for case_id in UNIT_CASES:
         case = by_id.get(case_id)
         if case is None:
@@ -525,7 +530,8 @@ def units_reference(session, model_dir: pathlib.Path, cases: list[dict]) -> dict
         ])
         save(f"patterns-{case_id}", taps.patterns)
         save(f"contrib-{case_id}", [g, *neurons, *heads, *norms])
-        out["cases"].append({"id": case_id, "ids": ids, "position": position, "target": target})
+        activity = activity_reference(session, spec, case, scales, model_dir)
+        out["cases"].append({"id": case_id, "ids": ids, "position": position, "target": target, "activity": activity})
 
     # Static reads on fixed units and rows, over the unsteered taps.
     with torch.no_grad():
@@ -581,6 +587,66 @@ def units_reference(session, model_dir: pathlib.Path, cases: list[dict]) -> dict
     }
     (model_dir / "units.json").write_text(json.dumps(out))
     return out
+
+
+#: The units the activity references trace, and the reply row whose population they return.
+ACTIVITY_TRACES = ("neuron/L1n3", "head/L1h1", "neuron/L2n5")
+ACTIVITY_POPULATION_ROW = 4
+
+
+def activity_scales(spec):
+    """Reading scales for the activity references, fixed and positive (`[2, dFF]` poles and `[H]`
+    heads per layer): activity divides by them, and the browser uploads the same table."""
+    from drowse.units.stats import LayerScales, UnitScales
+
+    layers = {}
+    for layer, block in enumerate(spec.blocks):
+        f = spec.d_ff
+        h = block.attn.n_heads
+        poles = torch.arange(2 * f, dtype=torch.float32).reshape(2, f)
+        neuron = 0.5 + torch.sin(poles * 0.37 + layer).abs()
+        head = 2.0 + torch.cos(torch.arange(h, dtype=torch.float32) * 0.61 + layer).abs() * 4.0
+        layers[layer] = LayerScales(neuron_top=neuron, head_top=head, neuron=neuron, head=head)
+    return UnitScales(source="neutral", detail="parity", layers=layers)
+
+
+def activity_reference(session, spec, case: dict, scales, model_dir: pathlib.Path) -> dict:
+    """Native unit activity (`NodeReplayer._activity`) over the case's reply as a generated node:
+    its prompt render, then its tokens, replayed under the case's steering with fixed reading
+    scales; the top 32 of each kind, three traces and one row's population (its float16 payload
+    decoded, `units-activity-pop-ID.bin`)."""
+    from contextlib import nullcontext
+
+    from drowse.loom.node_replay import decode_population
+    from drowse.loom.replay import ReplayForward
+
+    replayer = session._node_replay
+    prompt = list(case["ids"][0])
+    tokens = [int(t) for t in case["tokens"]]
+    forward = ReplayForward(
+        ids=torch.tensor([prompt + tokens[:-1]]), prompt_length=len(prompt),
+        raw_ids=tuple(tokens), raw_index=len(tokens) - 1,
+    )
+    refs = [replayer._units.parse(unit) for unit in ACTIVITY_TRACES]
+    scope = session.steering(case["expr"]) if case["expr"] else nullcontext()
+    with scope, torch.no_grad():
+        result = replayer._activity(
+            spec, scales, forward, replayer._segments(forward), top=32, refs=refs,
+            population=ACTIVITY_POPULATION_ROW, pop_layers=list(range(len(spec.blocks))),
+        )
+    population = result["population"]
+    np.concatenate([
+        np.concatenate([decode_population(layer["neurons"]).numpy(), decode_population(layer["heads"]).numpy()])
+        for layer in population["layers"]
+    ]).astype(np.float32).tofile(model_dir / f"units-activity-pop-{case['id']}.bin")
+    return {
+        "prompt_length": len(prompt),
+        "raw_ids": tokens,
+        "spans": [list(span) for span in forward.spans()],
+        "top": [{"unit": p["unit"], "peak": p["peak"], "raw_index": p["raw_index"]} for p in result["top"]],
+        "traces": {name: list(values) for name, values in result["traces"].items()},
+        "population_row": ACTIVITY_POPULATION_ROW,
+    }
 
 
 #: Restricted-choice scoring (`session.score_choices`): one user turn, an assistant prefix and its

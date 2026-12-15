@@ -20,6 +20,9 @@ import {
   melatoninReplayProgram,
 } from "../src/hosted/runtime/melatonin/blockSites";
 import { choiceSequences } from "../src/hosted/runtime/choiceScoring";
+import { unitActivity, type NodeReplayForward } from "../src/hosted/runtime/units/nodeReplay";
+import { parseUnit } from "../src/hosted/runtime/units/unitReader";
+import type { UnitScales } from "../src/hosted/runtime/units/scales";
 import { anatomyTapLayout, f32Tensor } from "../src/hosted/runtime/modelBackend";
 
 type Control = {
@@ -552,11 +555,112 @@ export async function perf(base: string, options: {
   }
 }
 
+interface ActivityReference {
+  prompt_length: number;
+  raw_ids: number[];
+  /** Native `ReplayForward.spans()`: `(first_row, stop_row, producing position of the first)`. */
+  spans: [number, number, number][];
+  top: { unit: string; peak: number; raw_index: number }[];
+  traces: Record<string, number[]>;
+  population_row: number;
+}
+
 interface UnitsReference {
-  cases: { id: string; ids: number[]; position: number; target: number }[];
+  cases: { id: string; ids: number[]; position: number; target: number; activity?: ActivityReference }[];
   static: {
     layer: number; neuron: number; head: number; readout_layers: number[]; top_k: number;
     factor_ids: number; factor_width: number; score_layers: number[];
+  };
+}
+
+/** IEEE binary16 bits to a number. */
+function halfToFloat(bits: number): number {
+  const sign = bits & 0x8000 ? -1 : 1;
+  const exponent = (bits >> 10) & 0x1f;
+  const fraction = bits & 0x3ff;
+  if (exponent === 0) return sign * fraction * 2 ** -24;
+  if (exponent === 31) return fraction === 0 ? sign * Infinity : NaN;
+  return sign * (1 + fraction / 1024) * 2 ** (exponent - 15);
+}
+
+function decodeHalves(text: string): Float32Array {
+  const bytes = Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
+  const view = new DataView(bytes.buffer);
+  return Float32Array.from({ length: bytes.length / 2 }, (_, i) => halfToFloat(view.getUint16(2 * i, true)));
+}
+
+/** Unit activity over a case's reply against native `_activity` under the same fixed reading
+ *  scales: the units service's ranking (`unitActivity`) over the replay reducers' state, the
+ *  traces, and the population as both encode it (float16). */
+async function activityParity(
+  base: string,
+  id: string,
+  ids: readonly number[],
+  reference: ActivityReference,
+  sites: ReturnType<typeof melatoninBlockSitesBackend>,
+  spec: NonNullable<Awaited<ReturnType<typeof melatoninBlockSpec>>["spec"]>,
+  L: number,
+  program: ReturnType<typeof melatoninReplayProgram>,
+) {
+  const F = spec.dFF;
+  const H = spec.nHeads;
+  const table = await fetchF32(`${base}/units-activity-scales.bin`);
+  const neuron = new Float32Array(L * 2 * F);
+  const head = new Float32Array(L * H);
+  for (let layer = 0; layer < L; layer += 1) {
+    neuron.set(table.subarray(layer * (2 * F + H), layer * (2 * F + H) + 2 * F), layer * 2 * F);
+    head.set(table.subarray(layer * (2 * F + H) + 2 * F, (layer + 1) * (2 * F + H)), layer * H);
+  }
+  const scales: UnitScales = {
+    source: "neutral", detail: "parity", neuronTop: neuron, headTop: head, neuron, head,
+    typical: { neuron: new Float32Array(L), head: new Float32Array(L), modelNeuron: 0, modelHead: 0 },
+  };
+  // The reply as a generated node: its prompt render, then its tokens bar the last.
+  const forward: NodeReplayForward = {
+    ids: Int32Array.from(ids),
+    promptLength: reference.prompt_length,
+    rawIds: Int32Array.from(reference.raw_ids),
+    spans: reference.spans.map(([firstRow, stopRow, at]) => ({ firstRow, stopRow, at })),
+    positionSpans: null,
+  };
+  const traced = Object.keys(reference.traces);
+  const result = await unitActivity(sites, { nLayers: L, spec }, scales, forward, program, {
+    top: 32,
+    units: traced.map((name) => parseUnit(name, spec, L)),
+    rawIndex: reference.population_row,
+    layers: null,
+  }, async (tokenIds) => tokenIds.map(String)) as {
+    top: { unit: string; peak: number; raw_index: number }[];
+    traces: Record<string, number[]>;
+    population: { layers: { layer: number; neurons: string; heads: string }[] } | null;
+  };
+  const key = (entry: { unit: string; raw_index: number }) => `${entry.unit}@${entry.raw_index}`;
+  const mine = result.top.map(key);
+  const theirs = reference.top.map(key);
+  let topMatched = 0;
+  while (topMatched < theirs.length && mine[topMatched] === theirs[topMatched]) topMatched += 1;
+  // Peaks of the units both rank, relative to the unit's own peak.
+  const peaks = new Map(reference.top.map((entry) => [entry.unit, entry.peak]));
+  let peakRel = 0;
+  for (const entry of result.top) {
+    const theirsPeak = peaks.get(entry.unit);
+    if (theirsPeak !== undefined) peakRel = Math.max(peakRel, Math.abs(entry.peak - theirsPeak) / Math.max(1e-6, Math.abs(theirsPeak)));
+  }
+  let traceRel = 0;
+  for (const name of traced) traceRel = Math.max(traceRel, rel(result.traces[name], reference.traces[name]));
+  const nativePopulation = await fetchF32(`${base}/units-activity-pop-${id}.bin`);
+  const population = new Float32Array(L * (F + H));
+  for (const layer of result.population?.layers ?? []) {
+    population.set(decodeHalves(layer.neurons), layer.layer * (F + H));
+    population.set(decodeHalves(layer.heads), layer.layer * (F + H) + F);
+  }
+  return {
+    top: `${topMatched}/${theirs.length}`,
+    topMatch: topMatched === theirs.length && mine.length === theirs.length,
+    firstDiff: topMatched === theirs.length ? null : { mine: result.top[topMatched] ?? null, native: reference.top[topMatched] ?? null },
+    peakRel,
+    traceRel,
+    populationRel: rel(population, nativePopulation),
   };
 }
 
@@ -584,6 +688,7 @@ export async function units(base: string, options: { prefillChunk: number; conte
       unitRefusal: null,
       contextTokens: runtime.maxSequence,
       prefillChunkSize: runtime.prefillChunkSize,
+      core,
     });
     const L = runtime.model.info.num_layers;
     const d = runtime.model.info.hidden_size;
@@ -671,6 +776,9 @@ export async function units(base: string, options: { prefillChunk: number; conte
         normRel: rel(norms.data, nativeNorms),
         topNeuronsMatch: JSON.stringify(strongest(neurons.data, 10)) === JSON.stringify(strongest(nativeNeurons, 10)),
         topHeadsMatch: JSON.stringify(strongest(headValues.data, 5)) === JSON.stringify(strongest(nativeHeads, 5)),
+        activity: entry.activity === undefined
+          ? null
+          : await activityParity(base, entry.id, entry.ids, entry.activity, sites, spec, L, replayProgram),
       });
       program?.free();
     }

@@ -163,9 +163,9 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
   // Every case starts its own conversation under the tree's root: a submit continues the active
   // node otherwise, and case k's prompt would carry the k earlier exchanges.
   const rootId = (await ask("tree", "get") as { root_id: string }).root_id;
-  const submit = async (steering: string | null, extra: Partial<WSSubmitRequest> | WSGenerateRequest = {}) => {
+  const submit = async (steering: string | null, extra: Partial<WSSubmitRequest> = {}, generate: WSGenerateRequest | null = null) => {
     const events: WSServerMessage[] = [];
-    const body: WSSubmitRequest | WSGenerateRequest = (extra as WSGenerateRequest).type === "generate" ? extra as WSGenerateRequest : {
+    const body: WSSubmitRequest | WSGenerateRequest = generate ?? {
       type: "submit",
       parent_node_id: rootId,
       text: settings.prompt,
@@ -252,7 +252,7 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
         program = { compileError: failure(error) };
       }
     }
-    steered.push({ ...result, ...program, differs: "text" in result ? result.text !== unsteered.text : null });
+    steered.push({ ...result, ...program, differs: "text" in result ? result.text !== (unsteered as { text?: string }).text : null });
   }
   report.steered = steered;
 
@@ -266,7 +266,7 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
   const runnerUp = steeredIds.map((ids) => ids[forkAt]).find((id) => id !== undefined && id !== unsteeredIds[forkAt]) ??
     unsteeredIds[forkAt + 1] ?? null;
   if (runnerUp !== null && unsteeredIds.length > forkAt) {
-    const fork = await submit(null, {
+    const fork = await submit(null, {}, {
       type: "generate",
       fork_node_id: lastNode,
       fork_raw_index: forkAt,
@@ -293,8 +293,8 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
   report.spanned = await submit(expressions[1] ?? expressions[0], { position_spans: [[0, 4]] });
 
   // The units room on the unsteered reply and on the first steered one (token anatomy with its
-  // attention patterns, the unit reads; a unit read needs an S-lens pack, which a catalog may not
-  // carry); unit activity refuses until drowse's replay reducers land.
+  // attention patterns, unit activity on drowse-core's replay reducers, the unit reads; a unit
+  // read needs an S-lens pack, which a catalog may not carry).
   const firstSteered = steered.find((item) => (item as { ok?: boolean }).ok && (item as { nodeId?: string }).nodeId);
   const anatomyIndex = Math.min(2, Math.max(0, unsteeredIds.length - 1));
   const anatomy = async (nodeId: string, steeredReplay: boolean) => {
@@ -312,14 +312,32 @@ export async function check(settings: AppCheckSettings): Promise<Record<string, 
       lastReadsAs: JSON.stringify(layers.at(-1)?.reads_as ?? null).slice(0, 160),
     };
   };
+  const activity = async (nodeId: string) => {
+    const outcome = await attempt("instruments", "unitActivity", [nodeId, { units: ["neuron/L1n3", "head/L1h1"], top: 4, rawIndex: 1 }]);
+    if (!outcome.ok) return outcome;
+    const value = outcome.value as {
+      top: { unit: string; peak: number; raw_index: number }[];
+      traces: Record<string, number[]>;
+      population: { layers: unknown[] } | null;
+      scale: unknown;
+    };
+    return {
+      ok: true,
+      top: value.top.map((entry) => `${entry.unit}@${entry.raw_index} ${entry.peak}`),
+      traces: Object.fromEntries(Object.entries(value.traces).map(([name, trace]) => [name, trace.slice(0, 4)])),
+      populationLayers: value.population?.layers.length ?? null,
+      scale: value.scale,
+    };
+  };
   report.units = {
     anatomy: await anatomy(lastNode, false),
     anatomySteered: firstSteered === undefined ? null : await anatomy((firstSteered as { nodeId: string }).nodeId, true),
     top: await attempt("instruments", "unitTop", ["sea", { k: 4 }]),
     read: await attempt("instruments", "unitRead", ["neuron/L0n0", { k: 4 }]),
+    activity: await activity(lastNode),
+    activitySteered: firstSteered === undefined ? null : await activity((firstSteered as { nodeId: string }).nodeId),
   };
   report.refusals = {
-    activity: await attempt("instruments", "unitActivity", [lastNode, { units: ["neuron/L0n0"], top: 4 }]),
     lensLive: await attempt("instruments", "setLive", ["lens", { enabled: true }]),
     lensReadout: await attempt("instruments", "tokenReadout", ["lens", lastNode, 0, { topK: 1, layers: "all" }]),
   };

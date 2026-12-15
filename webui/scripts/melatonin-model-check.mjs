@@ -11,8 +11,9 @@
 //                     over the row's logit scale), and
 //                     template scoring against native `score_choices`.
 //   --units ID=DIR    the block-sites surface against `units.json` (the reference's `--units`): the
-//                     anatomy taps, attention rows and attributions of a replay, and the weight and
-//                     vocabulary reads.
+//                     anatomy taps, attention rows and attributions of a replay, unit activity over
+//                     each reply on drowse-core's replay reducers, and the weight and vocabulary
+//                     reads.
 //   --perf ID=DIR     prefill and decode tokens per second and peak GPU memory, unsteered and under a
 //                     vector-plus-ablation program on every layer.
 //   --out FILE        the report as JSON (it is printed either way).
@@ -121,7 +122,12 @@ try {
       result.cases.some((item) =>
         Object.values(item.tapErr).some((err) => !(err <= 5e-3)) || !(item.patternMaxAbs <= 2e-3) ||
         !(item.neuronRel <= 5e-3) || !(item.headRel <= 5e-3) || !(item.normRel <= 5e-3) ||
-        !item.topNeuronsMatch || !item.topHeadsMatch) ||
+        !item.topNeuronsMatch || !item.topHeadsMatch ||
+        // Unit activity: native's top 32 of each kind with their peak rows exactly; peaks and
+        // traces within 5e-4 (drowse's replay-reducer tolerance on full checkpoints), the
+        // population within 2e-3 of native's float16 payload.
+        (item.activity !== null && (!item.activity.topMatch || !(item.activity.peakRel <= 5e-4) ||
+          !(item.activity.traceRel <= 5e-4) || !(item.activity.populationRel <= 2e-3)))) ||
       [s.neuronWrite, s.neuronRead, s.headWrite, s.headRead, s.gramRel, s.readoutRel, s.readoutLseRel,
         s.tokenLogitsRel, s.tokenLseRel, s.rowsTimesRel, s.writeScoresRel, s.readScoresRel].some((err) => !(err <= 1e-3)) ||
       !s.readoutIdsMatch
@@ -192,6 +198,13 @@ function printUnits(id, result) {
       `          patterns |Δ| ≤ ${e(item.patternMaxAbs)} argmax ${item.patternArgmax}; neurons ${e(item.neuronRel)} ` +
       `heads ${e(item.headRel)} norms ${e(item.normRel)} top neurons ${item.topNeuronsMatch ? "=" : "≠"} top heads ${item.topHeadsMatch ? "=" : "≠"}`,
     );
+    if (item.activity !== null) {
+      const a = item.activity;
+      console.log(
+        `          activity top ${a.top} ${a.topMatch ? "=" : `≠ ${JSON.stringify(a.firstDiff)}`} peaks ${e(a.peakRel)} ` +
+        `traces ${e(a.traceRel)} population ${e(a.populationRel)}`,
+      );
+    }
   }
   const s = result.static;
   console.log(
