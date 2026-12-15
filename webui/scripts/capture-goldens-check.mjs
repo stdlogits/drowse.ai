@@ -4,6 +4,7 @@
 // (`last_content_index`, its `content_end`), a template-less model's capture-row join, and each
 // scoring context's sequences and cuts (`choice_sequences`). Tokenizers come from the HF cache at
 // the fixture's pinned revisions; a family whose files are not cached is reported and skipped.
+// A base row is checked through the runtime's own encoder (`plainCaptureIds`).
 //
 // Usage: capture-goldens-check.mjs [GOLDENS.json] [HF_HUB_DIR]
 //   GOLDENS.json defaults to the pinned drowse package's fixture, HF_HUB_DIR to
@@ -29,7 +30,7 @@ const server = await createServer({
 try {
   const { Tokenizer } = await server.ssrLoadModule("@stdlogits/melatonin");
   const { tokenizerSettings } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/melatoninRuntime.ts");
-  const { lastContentIndex, plainCaptureText } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/promptIds.ts");
+  const { lastContentIndex, plainCaptureIds, plainCaptureText } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/promptIds.ts");
   const { choiceSequences } = await server.ssrLoadModule("/src/hosted/runtime/choiceScoring.ts");
   const goldens = JSON.parse(await readFile(goldensPath, "utf8"));
   if (goldens.format !== 2) throw new Error(`${goldensPath} is format ${goldens.format}; this check reads format 2`);
@@ -72,7 +73,11 @@ try {
           messages: [...history, { role: "assistant", content: row.case.response }],
         });
         assert.equal(text, row.text, name);
-        assert.deepEqual(encode(text), row.ids, name);
+        const captureRow = {
+          system: "Answer in one short paragraph.",
+          messages: [...history, { role: "assistant", content: row.case.response }],
+        };
+        assert.deepEqual(plainCaptureIds(captureRow, { encode: (value) => encode(value), bosTokenId: settings.bosTokenId }), row.ids, name);
       }
       checked += 1;
     }

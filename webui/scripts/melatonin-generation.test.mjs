@@ -481,7 +481,7 @@ try {
   // Fitting capture renders a closed transcript and pools at the last content token, as native
   // drowse's `_render_capture_text` and `last_content_index` do.
   {
-    const { captureScene, plainCaptureText, lastContentIndex } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/promptIds.ts");
+    const { captureScene, plainCaptureIds, plainCaptureText, lastContentIndex } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/promptIds.ts");
     const row = {
       system: "Answer in one short paragraph.",
       messages: [
@@ -503,6 +503,10 @@ try {
       genThinking: false,
     });
     assert.equal(plainCaptureText(row), "Answer in one short paragraph.\nHi\nHello.\nHow cold is it?\nFreezing.");
+    // A base row takes the tokenizer's BOS, as base generation does; a tokenizer without one adds nothing.
+    const letters = { encode: (text) => [...text].map((character) => character.charCodeAt(0)) };
+    assert.deepEqual(plainCaptureIds(row, { ...letters, bosTokenId: 2 }).slice(0, 3), [2, 65, 110]);
+    assert.deepEqual(plainCaptureIds(row, { ...letters, bosTokenId: null }).slice(0, 2), [65, 110]);
     assert.throws(() => captureScene({ system: "", messages: [{ role: "user", content: "x" }] }), /assistant's response/);
     // 9 is a closing special, 0 a newline the template appends after it: both are trimmed.
     const pieces = new Map([[0, "\n"], [5, "Freezing"], [6, "."], [9, "<|im_end|>"]]);

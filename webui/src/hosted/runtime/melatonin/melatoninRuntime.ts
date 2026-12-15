@@ -26,7 +26,7 @@ import {
   captureScene,
   grammarName,
   lastContentIndex,
-  plainCaptureText,
+  plainCaptureIds,
   renderPromptIds,
   seatStops,
   segmentIds,
@@ -416,7 +416,7 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     return rows.map((row) => {
       const scene = captureScene(row);
       let inputIds = grammar === null
-        ? this.tokenizer.encode(plainCaptureText(row))
+        ? plainCaptureIds(row, this.promptTokenizer)
         : segmentIds(this.renderer.renderPrompt(grammar, scene), this.promptTokenizer).ids;
       if (inputIds.length === 0) inputIds = [this.settings.bosTokenId ?? this.settings.eosTokenIds[0] ?? 0];
       if (inputIds.length > this.maxSequence) {

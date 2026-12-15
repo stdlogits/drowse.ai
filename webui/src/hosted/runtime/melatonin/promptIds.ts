@@ -164,6 +164,18 @@ export function plainCaptureText(row: CaptureRowInput): string {
   return `${row.system}\n${history}\n${row.messages.at(-1)!.content}`;
 }
 
+/** A template-less model's capture row as the model reads it in generation (native
+ *  `drowse.fit.capture.encode_capture_text`): the plain text with the tokenizer's own special
+ *  tokens, so its post-processor's BOS comes first when it has one (Gemma's `<bos>`; GPT-2's,
+ *  Pythia's and Qwen's add none). */
+export function plainCaptureIds(
+  row: CaptureRowInput,
+  tokenizer: Pick<PromptTokenizer, "encode" | "bosTokenId">,
+): number[] {
+  const ids = tokenizer.encode(plainCaptureText(row));
+  return tokenizer.bosTokenId === null ? ids : [tokenizer.bosTokenId, ...ids];
+}
+
 /** The last token of the assistant's content (native `drowse.model.tokens.last_content_index`):
  *  whitespace the template appends after a closing id is trimmed, then structural ids (`skip`:
  *  every special and added token) are walked back over. Floors at 0. */
