@@ -7,7 +7,7 @@
     "melatoninVersion": "0.4.2",
     "melatoninWasmSha256": "4caf514d3d68ca6cc62b8ef3785ce374ffd0001d707a4f47016a9febdc221517",
     "drowseCoreVersion": "6.1.4",
-    "drowseCoreWasmSha256": "1efe740b458e4b8f0812ea27fed11fd508cfd2e1e4716c936c570b7edcf3765d"
+    "drowseCoreWasmSha256": "f1c6dc890cddc50cb8521127db8b0fc27e7adb90585111c4ad67401dedfc0341"
   },
   "wireFormat": "melatonin-hook-program-v1",
   "models": [
