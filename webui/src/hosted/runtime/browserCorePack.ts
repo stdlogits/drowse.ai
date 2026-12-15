@@ -1501,8 +1501,10 @@ export class BrowserFeasibilityCorePackCompiler {
     const layers = fittedLayerNumbers(manifold.tensors);
     const firstLayer = layers[0];
     const prefix = `layer_${firstLayer}`;
-    const topN = requestedTopN === undefined ? 3 : requestedTopN;
-    if (!Number.isSafeInteger(topN) || topN < 1 || topN > manifold.labels.length + 1) {
+    // Native's attach route: a missing or non-positive count is 3, and a read clamps the count to
+    // the candidates (a one-node manifold beside neutral ranks two).
+    const topN = requestedTopN === undefined || requestedTopN <= 0 ? 3 : requestedTopN;
+    if (!Number.isSafeInteger(topN)) {
       throw coreError("INVALID_PROBE", "Probe nearest-node count is outside its supported range");
     }
     return {

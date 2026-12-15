@@ -1910,6 +1910,11 @@ try {
     const aliased = compiler.attachProbe({ selector: "demo", name: "friendly alias" });
     assert.equal(aliased.name, "friendly alias");
     assert.equal(aliased.manifold, "local/demo");
+    // Native's attach route: a nearest count past the candidates is kept (a read clamps it), and a
+    // non-positive one is the default 3.
+    assert.equal(compiler.attachProbe({ selector: "demo", name: "wide", top_n: 10 }).top_n, 10);
+    assert.equal(compiler.attachProbe({ selector: "demo", name: "zero", top_n: 0 }).top_n, 3);
+    assert.throws(() => compiler.attachProbe({ selector: "demo", name: "half", top_n: 1.5 }), { code: "INVALID_PROBE" });
   });
 
   test("matches Python curved neutral whitening at a nonzero manifold origin", async () => {
