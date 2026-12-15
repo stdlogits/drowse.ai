@@ -4,8 +4,8 @@
   "status": "verified",
   "engine": {
     "engine": "melatonin",
-    "melatoninVersion": "0.5.3",
-    "melatoninWasmSha256": "1e0a5a5a035aea0af70078944396a88a8790333cab4a8fe1cfec164b11c1aafa",
+    "melatoninVersion": "0.5.4",
+    "melatoninWasmSha256": "c653473701573d4e22711bc5f02b7e1256de5399e7aeaafd3c3f63efc5b8ddda",
     "drowseCoreVersion": "6.1.4",
     "drowseCoreWasmSha256": "c1028d1743bb3feb11bf496cad95819f94adbf24ffc429bec49804e71120c199"
   },
@@ -122,7 +122,7 @@
       "sourceRepository": "openai-community/gpt2",
       "sourceRevision": "607a30d783dfa663caf39e06633721c8d4cfcd7e",
       "convertedRepository": "stdlogits/drowse-web-gpt2-base",
-      "convertedRevision": "fc652af1768761bd1b34876d186a3667df047120",
+      "convertedRevision": "820d291756dc5d484d577aa48a28ef953bc83e2e",
       "weightsSha256": "981de34a938d0c7dc33e8f424d7d28d37629ef7b8a656e560a353b7111ee1feb",
       "tokenizerSha256": "8414cab924d8b9b33013f0d221c5862f365ee9be39c5c2bfae8a5a9e970478a6",
       "tokenizerConfigSha256": "5e04eb606e3a1583530a42e36c2a6b6615c86f34fe77e44d9ddeb43ff940931f",
@@ -141,7 +141,7 @@
       "sourceRepository": "EleutherAI/pythia-70m-deduped",
       "sourceRevision": "e93a9faa9c77e5d09219f6c868bfc7a1bd65593c",
       "convertedRepository": "stdlogits/drowse-web-pythia-70m-base",
-      "convertedRevision": "f66ea9fc2d6fcc63c499168ccb9f99ff1ce040f1",
+      "convertedRevision": "1d3ed6ff293e6d0ba6f7ade7da69f31bb45824c0",
       "weightsSha256": "c80090ffee4dcd8b02537fd4cd5c1325a782e3ad03dfedf877c423b999d913b7",
       "tokenizerSha256": "c24618a1b3e6a38167beff1c72cffd126c3a66254347304b50547d12c5f25624",
       "tokenizerConfigSha256": "70e38394e494931c6f773ba41e19460dd4436526b852207367f04341b4066d3f",

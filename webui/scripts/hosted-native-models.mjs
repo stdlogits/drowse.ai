@@ -1,12 +1,25 @@
 /**
- * The hosted models drowse fits natively on the browser weights (6.0's BlockSpec: Gemma 3 and
- * Qwen 3). Their R and S lenses, units packs and core neutral statistics come from
- * `browser-runtime/build_hosted_packs.py`, and their core whitener from the native neutral rows.
- * GPT-2, Pythia and Qwen3.5 base are refused natively (units answer 422); their lenses are the
- * provider's and their core whitener is fitted from rows captured in the browser.
+ * The hosted models whose neutral pass drowse runs natively on the browser weights: every family
+ * its layer anatomy reads (Gemma 3, Qwen 3, GPT-2, GPT-NeoX). Their core neutral statistics (unit
+ * statistics, the `out` and `mid` means and the pass's rows) come from
+ * `browser-runtime/build_hosted_packs.py`, and their core whitener from those native rows. Qwen3.5
+ * base, whose hybrid stack drowse refuses (units answer 422), has none: its core whitener is
+ * fitted from rows captured in the browser.
  */
-export const NATIVE_FIT_ARCHITECTURES = Object.freeze(["gemma3_text", "qwen3"]);
+export const NATIVE_NEUTRAL_ARCHITECTURES = Object.freeze(["gemma3_text", "qwen3", "gpt2", "gpt_neox"]);
 
-export function nativeFitModel(modelLock) {
-  return NATIVE_FIT_ARCHITECTURES.includes(modelLock?.architecture);
+export function nativeNeutralModel(modelLock) {
+  return NATIVE_NEUTRAL_ARCHITECTURES.includes(modelLock?.architecture);
+}
+
+/**
+ * The hosted models drowse fits lenses for natively (6.0's dense RoPE BlockSpec: Gemma 3 and
+ * Qwen 3): their R and S lenses and units packs come from `build_hosted_packs.py`. Native lens
+ * transport refuses GPT-2 and GPT-NeoX, so their R lens is the provider's and they ship no S lens
+ * or units pack.
+ */
+export const NATIVE_LENS_ARCHITECTURES = Object.freeze(["gemma3_text", "qwen3"]);
+
+export function nativeLensModel(modelLock) {
+  return NATIVE_LENS_ARCHITECTURES.includes(modelLock?.architecture);
 }

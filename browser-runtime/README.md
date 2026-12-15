@@ -208,16 +208,18 @@ accept.
 The whitener builder is a physical WebGPU release tool. It fits the reduced
 Mahalanobis representation with the shipped Rust/WASM kernel
 (`src/hosted/fitting/neutralWhitener.ts`) and writes separately bound 2K and 4K
-`neutral-whitener` pairs. For Gemma 3 and Qwen 3, which drowse fits natively,
-`--neutral-statistics` is required: it names `build_hosted_packs.py`'s `core/`
+`neutral-whitener` pairs. For every model whose neutral pass drowse runs natively (Gemma 3,
+Qwen 3, GPT-2 and Pythia: the families its layer anatomy reads), `--neutral-statistics` is
+required: it names `build_hosted_packs.py`'s `core/`
 (unit statistics and the `out` and `mid` means of drowse's neutral pass, and the pass's
 activation rows, `neutral-rows.safetensors`), and the whitener is fitted from those
 native rows, the ones drowse's own whitener and so the units pack's write norms are built
 from. The shipped `neutral-statistics.json` then names the rows and each context's
 whitener digest (`whitener`), and the units pack binds the rows' digest, so the browser
-refuses units over any other whitener. For GPT-2, Pythia and Qwen3.5 base, which have no
-native neutral pass, the builder renders the bundled 96-row neutral corpus on melatonin
-and fits from those captures. `--browser-neutral-rows` does the same for a natively
+refuses units over any other whitener (GPT-2 and Pythia ship no units pack: native lens
+transport refuses them, so their unit reads stop at activity, anatomy and steering). For
+Qwen3.5 base, whose hybrid stack drowse refuses, the builder renders the bundled 96-row
+neutral corpus on melatonin and fits from those captures. `--browser-neutral-rows` does the same for a natively
 fitted model, as an engine comparison: its output carries no neutral statistics, so it
 is not a releasable core pack. The model loads once, in the largest context (residuals
 do not depend on the session's length); every context shares the whitener and each
@@ -407,9 +409,10 @@ empty catalog fails too.
 Packs bind the model identity, so a model's packs are rebuilt whenever its identity changes
 (new weights, tokenizer or shape). Packs fitted from native torch captures reproduce on
 melatonin: gemma3-1b's whitener rebuilt from melatonin captures matches the torch-fitted one to
-1.9e-6. Packs fitted from MLC browser captures (gpt2-base, pythia-70m-base, qwen35-2b-base) do
-not: gpt2's differs by 5–24% in its means while melatonin's captures match torch to 1.1e-6, so
-those refit with `build:hosted:whitener` on melatonin.
+1.9e-6. Packs fitted from MLC browser captures did not: gpt2's differed by 5–24% in its means
+while melatonin's captures match torch to 1.1e-6, so qwen35-2b-base refits with
+`build:hosted:whitener` on melatonin, and gpt2-base and pythia-70m-base fit from their native
+neutral rows.
 
 ## Cloudflare Pages deployment
 

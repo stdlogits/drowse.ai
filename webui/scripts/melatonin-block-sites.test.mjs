@@ -2,7 +2,8 @@
 // model and its config, replays (chunking, one session, the anatomy taps and pattern capture,
 // each segment's frame as the prepared program's mask, gate scores from the last chunk, one replay
 // at a time, unit activity on drowse-core's replay reducers), the weight and vocabulary reads
-// (head grams through drowse-core's gram kernel), and teacher-forced scoring.
+// (head grams through drowse-core's gram kernel), teacher-forced scoring, and GPT-NeoX's
+// LayerNorm, ungated and parallel blocks read on native's conventions.
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
@@ -24,9 +25,9 @@ const HD = 2;
 const F = 3;
 const V = 6;
 const SITE_WIDTH = {
-  resid_pre: D, resid_mid: D, resid_post: D, "ln1.out": D, "ln2.out": D, "mlp.act": F,
+  resid_pre: D, resid_mid: D, resid_post: D, "ln1.out": D, "ln2.out": D, "mlp.gate": F, "mlp.act": F,
   "mlp.proj": D, "mlp.out": D, "attn.z": H * HD, "attn.proj": D, "attn.out": D,
-  "attn.q_rot": H * HD, "attn.k_rot": KV * HD,
+  "attn.q_rot": H * HD, "attn.k_rot": KV * HD, "attn.q": H * HD, "attn.k": KV * HD,
 };
 const SITE_CODE = Object.fromEntries(Object.keys(SITE_WIDTH).map((name, index) => [name, index + 1]));
 const value = (seed) => Math.sin(seed * 12.9898) * 0.5;
@@ -38,10 +39,14 @@ const weight = (kind, layer, row, column) => value(kind * 7919 + layer * 613 + r
 
 /** A gemma3-shaped model: two layers, d 4, two heads of width 2 over one KV head, three neurons,
  *  sandwich norms, six tokens. Every read answers `readValue`; a forward whose program patches
- *  `norm_final` answers `W_U · rows` for its logits. */
+ *  `norm_final` answers `W_U · rows` for its logits. As `gpt2` or `gpt_neox` its norms are
+ *  LayerNorms with biases, its MLP ungated, and (`gpt_neox`) its blocks parallel, with no
+ *  `resid_mid` site. */
 class BlockModel {
   constructor({ modelType = "gemma3_text" } = {}) {
     this.info = { model_type: modelType, num_layers: L, hidden_size: D, vocab_size: V, max_position_embeddings: 64 };
+    this.layerNorm = modelType === "gpt2" || modelType === "gpt_neox";
+    this.parallel = modelType === "gpt_neox";
     this.forwards = [];
     this.prepared = [];
     this.sessions = [];
@@ -49,13 +54,19 @@ class BlockModel {
     this.headDotLayers = [];
     this.lensMatrices = [];
     this.transports = [];
+    this.footprints = [];
+    this.embedScale = modelType.startsWith("gemma") ? Math.sqrt(D) : 1;
   }
 
   sites() {
     const out = [];
+    const absent = this.layerNorm
+      ? ["mlp.gate", "mlp.proj", "attn.proj", ...(this.parallel ? ["resid_mid", "attn.q", "attn.k"] : ["attn.q_rot", "attn.k_rot"])]
+      : ["attn.q", "attn.k"];
     for (let layer = 0; layer < L; layer += 1) {
       for (const [name, width] of Object.entries(SITE_WIDTH)) {
-        const shape = name === "attn.z" || name === "attn.q_rot" ? [H, HD] : name === "attn.k_rot" ? [KV, HD] : [width];
+        if (absent.includes(name)) continue;
+        const shape = name === "attn.z" || name === "attn.q_rot" || name === "attn.q" ? [H, HD] : name === "attn.k_rot" || name === "attn.k" ? [KV, HD] : [width];
         out.push({ name: `blocks.${layer}.${name}`, layer, kind: name, shape, unit_width: name === "attn.z" ? HD : name === "mlp.act" ? 1 : null, description: "" });
       }
     }
@@ -65,19 +76,23 @@ class BlockModel {
   normSites() {
     const out = ["norm_final"];
     for (let layer = 0; layer < L; layer += 1) {
-      out.push(`blocks.${layer}.ln1`, `blocks.${layer}.ln2`, `blocks.${layer}.attn.post_norm`, `blocks.${layer}.mlp.post_norm`, `blocks.${layer}.attn.q_norm`);
+      out.push(`blocks.${layer}.ln1`, `blocks.${layer}.ln2`);
+      if (!this.layerNorm) out.push(`blocks.${layer}.attn.post_norm`, `blocks.${layer}.mlp.post_norm`, `blocks.${layer}.attn.q_norm`);
     }
     return out;
   }
 
   async normWeights(site) {
     const code = [...site].reduce((total, char) => total + char.charCodeAt(0), 0);
-    return { kind: "rms_norm", weight: Float32Array.from({ length: D }, (_, i) => 1 + value(code + i)), bias: null, eps: 1e-6 };
+    const weight = Float32Array.from({ length: D }, (_, i) => 1 + value(code + i));
+    return this.layerNorm
+      ? { kind: "layer_norm", weight, bias: Float32Array.from({ length: D }, (_, i) => value(code + 50 + i)), eps: 1e-5 }
+      : { kind: "rms_norm", weight, bias: null, eps: 1e-6 };
   }
 
   async neuronWeights(layer, ids) {
     const rows = (kind) => Float32Array.from({ length: ids.length * D }, (_, i) => weight(kind, layer, ids[Math.floor(i / D)], i % D));
-    return { dModel: D, gate: rows(1), up: rows(2), down: rows(3) };
+    return { dModel: D, gate: this.layerNorm ? null : rows(1), up: rows(2), down: rows(3) };
   }
 
   async neuronWriteDots(layer, vectors, ids) {
@@ -114,6 +129,25 @@ class BlockModel {
       const plane = matrices[Math.floor(row / m)].data;
       return Array.from({ length: D }, (_, i) => vectors[row * D + i] * (transpose ? plane[j * D + i] : plane[i * D + j])).reduce((a, b) => a + b, 0);
     });
+  }
+
+  /** `z(v) = (s_E·(u · E[v]) − u · mean_E) / sqrt(max(varU, 1e-30))` over the input embedding,
+   *  the masked ids at −∞, top `topK` by z desc, id asc. */
+  async sLensFootprint(vectors, meanE, { nRows, varU, maskIds, topK }) {
+    this.footprints.push({ nRows, varU: Array.from(varU), maskIds: Array.from(maskIds), topK });
+    const embed = await this.embedRows(Array.from({ length: V }, (_, v) => v));
+    const topIds = new Uint32Array(nRows * topK);
+    const topScores = new Float32Array(nRows * topK);
+    for (let r = 0; r < nRows; r += 1) {
+      const u = vectors.subarray(r * D, (r + 1) * D);
+      const offset = u.reduce((sum, ui, i) => sum + ui * meanE[i], 0);
+      const z = Array.from({ length: V }, (_, v) => maskIds.includes(v)
+        ? -Infinity
+        : (this.embedScale * u.reduce((sum, ui, i) => sum + ui * embed[v * D + i], 0) - offset) / Math.sqrt(Math.max(varU[r], 1e-30)));
+      const order = z.map((_, v) => v).sort((a, b) => (z[b] - z[a]) || a - b).slice(0, topK);
+      order.forEach((v, j) => { topIds[r * topK + j] = v; topScores[r * topK + j] = z[v]; });
+    }
+    return { nRows, topK, topIds, topScores, probeScores: new Float32Array(0) };
   }
 
   async headWeights(layer, ids) {
@@ -202,15 +236,24 @@ class BlockModel {
 const context = {
   calls: 0,
   grams: 0,
+  centred: [],
   async runCustomWgsl(_source, data, { shape: [rows, width], params, uniforms, workgroups, state, entryPoint }) {
     if (state !== undefined) {
       const [heads, hd, d, flags] = uniforms;
       assert.equal(typeof entryPoint, "string");
       assert.ok(Array.isArray(workgroups) && workgroups.length === 3);
       assert.deepEqual([rows, width], [heads * hd, d]);
-      assert.equal(flags & 2, 0, "an RMSNorm model's grams are not centred");
       this.grams += 1;
+      this.centred.push((flags & 2) === 2);
       const gamma = (flags & 1) === 1 ? params : null;
+      // Each write row centred over d when the kernel is told to (a LayerNorm model's).
+      const rowsOf = Float32Array.from(data);
+      if ((flags & 2) === 2) {
+        for (let r = 0; r < rows; r += 1) {
+          const mean = rowsOf.subarray(r * d, (r + 1) * d).reduce((a, b) => a + b, 0) / d;
+          for (let c = 0; c < d; c += 1) rowsOf[r * d + c] -= mean;
+        }
+      }
       const out = new Float32Array(state.length);
       for (let h = 0; h < heads; h += 1) {
         for (let i = 0; i < hd; i += 1) {
@@ -218,7 +261,7 @@ const context = {
             let total = 0;
             for (let c = 0; c < d; c += 1) {
               const g = gamma === null ? 1 : gamma[c];
-              total += g * data[(h * hd + i) * d + c] * g * data[(h * hd + j) * d + c];
+              total += g * rowsOf[(h * hd + i) * d + c] * g * rowsOf[(h * hd + j) * d + c];
             }
             out[(h * hd + i) * hd + j] = total;
           }
@@ -276,13 +319,28 @@ try {
   assert.deepEqual(
     { ...spec },
     {
-      dFF: F, nHeads: H, nKvHeads: KV, headDim: HD, sandwich: true, normOffset: 1, activation: "gelu_tanh",
+      dFF: F, nHeads: H, nKvHeads: KV, headDim: HD, sandwich: true, centred: false, parallel: false, gated: true,
+      normOffset: 1, activation: "gelu_tanh",
       embedScale: 2, rmsEps: 1e-6, qkNorm: true, attnScaling: 0.25, attnLogitSoftcap: null, finalLogitSoftcap: null,
       ropeTheta: 1000000, ropeLocalTheta: 10000, ropeGlobalScale: 1, ropeInGraph: true, slidingWindow: 3, slidingPattern: 2,
     },
   );
-  assert.match((await blockSites.melatoninBlockSpec(new BlockModel({ modelType: "gpt2" }), {})).refusal, /no rotary embedding beside the block list/u);
-  assert.match((await blockSites.melatoninBlockSpec(model, { tie_word_embeddings: false })).refusal, /tied embeddings/u);
+  // Untied embeddings read (the footprint ranks the input embedding itself); Qwen3.5's hybrid
+  // stack still refuses with native's text.
+  assert.equal((await blockSites.melatoninBlockSpec(model, { tie_word_embeddings: false })).refusal, null);
+  assert.match((await blockSites.melatoninBlockSpec(new BlockModel({ modelType: "qwen3_5" }), {})).refusal, /linear-attention layer/u);
+  // GPT-2 and GPT-NeoX: LayerNorms (centred), ungated MLPs, learned or partial rotary positions,
+  // GPT-NeoX's blocks parallel (melatonin taps no `resid_mid`).
+  const lnSpec = (family, overrides) => ({
+    dFF: F, nHeads: H, nKvHeads: KV, headDim: HD, sandwich: false, centred: true, parallel: false, gated: false,
+    normOffset: 0, activation: "gelu_tanh", embedScale: 1, rmsEps: 1e-5, qkNorm: false, attnScaling: HD ** -0.5,
+    attnLogitSoftcap: null, finalLogitSoftcap: null, ropeTheta: 10000, ropeLocalTheta: null, ropeGlobalScale: 1,
+    ropeInGraph: false, slidingWindow: null, slidingPattern: null, ...overrides,
+  });
+  const gpt2 = await blockSites.melatoninBlockSpec(new BlockModel({ modelType: "gpt2" }), { activation_function: "gelu_new" });
+  assert.deepEqual([{ ...gpt2.spec }, gpt2.refusal], [lnSpec("gpt2", {}), null]);
+  const neox = await blockSites.melatoninBlockSpec(new BlockModel({ modelType: "gpt_neox" }), { hidden_act: "gelu", rotary_emb_base: 10000, use_parallel_residual: true });
+  assert.deepEqual([{ ...neox.spec }, neox.refusal], [lnSpec("gpt_neox", { parallel: true, activation: "gelu" }), null]);
 
   const surface = (options = {}) => blockSites.melatoninBlockSitesBackend({
     model, context, spec, unitRefusal: null, contextTokens: 16, prefillChunkSize: 2, core, ...options,
@@ -633,6 +691,48 @@ try {
     });
     near(probes.data, expectedProbes);
     assert.deepEqual(model.transports.slice(before).map((t) => t.blocks), [2, 2, 1, 2, 2]);
+
+    // The footprint ranks on the GPU (melatonin's `sLensFootprint`): `uᵀ Σ_E u` (`Σ_E u` through
+    // `Σ_E` resident on the GPU) and the mask's dropped ids go in, each row's top k comes back, and
+    // no vocabulary forward runs.
+    const dropping = await sites.uploadEmbeddingStatistics({
+      meanE: { dtype: "f32", shape: [D], data: Float32Array.of(0.1, -0.2, 0.05, 0.3) },
+      sigmaE: { dtype: "f32", shape: [D, D], data: sigmaE },
+      mask: { dtype: "u32", shape: [1], data: Uint32Array.of(0b111011) },
+    });
+    const u = Float32Array.of(1, -0.5, 0.25, 2, -1, 0.75, 1.5, -0.25);
+    const forwards = model.forwards.length;
+    const transports = model.transports.length;
+    const top = await sites.footprintTopK({ dtype: "f32", shape: [2, D], data: u }, 3, dropping);
+    assert.equal(model.forwards.length, forwards, "the footprint runs no vocabulary forward");
+    assert.deepEqual(model.transports.slice(transports), [{ blocks: 1, transpose: false }], "Σ_E u is one GPU transport");
+    const embed = await model.embedRows([0, 1, 2, 3, 4, 5]);
+    const meanE = [0.1, -0.2, 0.05, 0.3];
+    const expectedTop = [0, 1].map((r) => {
+      const ur = Array.from(u.subarray(r * D, (r + 1) * D));
+      const q = ur.reduce((sum, ui, i) => sum + ui * ur.reduce((row, uj, j) => row + sigmaE[i * D + j] * uj, 0), 0);
+      const offset = ur.reduce((sum, ui, i) => sum + ui * meanE[i], 0);
+      const z = [0, 1, 3, 4, 5].map((v) => [v, (Math.sqrt(D) * ur.reduce((sum, ui, i) => sum + ui * embed[v * D + i], 0) - offset) / Math.sqrt(q)]);
+      return z.sort((a, b) => (b[1] - a[1]) || a[0] - b[0]).slice(0, 3);
+    });
+    assert.deepEqual(top.ids.shape, [2, 3]);
+    assert.deepEqual(Array.from(top.ids.data), expectedTop.flatMap((row) => row.map(([v]) => v)));
+    near(top.z.data, expectedTop.flatMap((row) => row.map(([, z]) => z)));
+    const call = model.footprints.at(-1);
+    assert.deepEqual([call.nRows, call.maskIds, call.topK], [2, [2], 3]);
+    // Only four tokens kept: a wider k is cut to them.
+    const narrow = await sites.uploadEmbeddingStatistics({
+      meanE: { dtype: "f32", shape: [D], data: Float32Array.of(0.1, -0.2, 0.05, 0.3) },
+      sigmaE: { dtype: "f32", shape: [D, D], data: sigmaE },
+      mask: { dtype: "u32", shape: [1], data: Uint32Array.of(0b011011) },
+    });
+    assert.deepEqual((await sites.footprintTopK({ dtype: "f32", shape: [2, D], data: u }, 8, narrow)).ids.shape, [2, 4]);
+    // Released, the statistics free their GPU `Σ_E`.
+    const sigmas = model.lensMatrices.filter((matrix) => matrix.data.length === D * D && matrix.data.every((x, i) => x === sigmaE[i]));
+    assert.ok(sigmas.length >= 2 && sigmas.every((matrix) => !matrix.freed));
+    await sites.release(dropping);
+    await sites.release(narrow);
+    assert.equal(sigmas.filter((matrix) => matrix.freed).length, 2, "both statistics' Σ_E are freed");
     assert.equal(context.calls - products, 2, "only the two reference products ran on the custom kernel");
 
     // Released, each matrix is freed and its handle refused.
@@ -655,6 +755,91 @@ try {
     near(read.logSumExp.data, [max + Math.log(logits.reduce((sum, v) => sum + Math.exp(v - max), 0))]);
     const patch = model.forwards.at(-1).hooks.wire.actions[0];
     assert.deepEqual([patch.op, patch.site, patch.alpha], ["patch", "norm_final", 1]);
+  }
+
+  // GPT-NeoX on native's anatomy conventions (`model/units.py`, `loom/node_replay.py`): a parallel
+  // block's `mid` is its input plus the attention write; writes, read rows and cotangents are
+  // centred over d; an ungated neuron reads one row; the final norm is a LayerNorm with a bias;
+  // a head's OV and input reads refuse with native's text.
+  {
+    assert.ok(context.centred.length > 0 && context.centred.every((flag) => !flag), "an RMSNorm model's grams are not centred");
+    const nx = new BlockModel({ modelType: "gpt_neox" });
+    const { spec: nxSpec } = await blockSites.melatoninBlockSpec(nx, { hidden_act: "gelu" });
+    const nxSites = blockSites.melatoninBlockSitesBackend({ model: nx, context, spec: nxSpec, unitRefusal: null, contextTokens: 16, prefillChunkSize: 2, core });
+    const nxLayout = anatomyTapLayout(D, nxSpec);
+    const centred = (row) => {
+      const mean = row.reduce((a, b) => a + b, 0) / row.length;
+      return row.map((x) => x - mean);
+    };
+    const dot = (a, b) => a.reduce((sum, x, i) => sum + x * b[i], 0);
+    const unit = (row) => {
+      const norm = Math.max(Math.hypot(...row), 1e-12);
+      return row.map((x) => x / norm);
+    };
+
+    const replay = await nxSites.openReplay({ program: null, anatomyPosition: 2, activity: null, patternLayers: null, tokenCount: 3 });
+    await replay.forward({ tokenIds: Int32Array.of(0, 1, 2), frame: new Uint8Array(0) });
+    const taps = (await replay.finish()).anatomyTaps.data;
+    assert.ok(nx.prepared.at(-1).wire.actions.every((action) => !action.site.endsWith("resid_mid")), "a parallel block reads no resid_mid");
+    for (let layer = 0; layer < L; layer += 1) {
+      const blockIn = Array.from({ length: D }, (_, i) => layer === 0 ? readValue("resid_pre", 0, 2, i, false) : readValue("resid_post", layer - 1, 2, i, false));
+      const mid = blockIn.map((x, i) => x + readValue("attn.out", layer, 2, i, false));
+      near(taps.subarray(layer * nxLayout.stride + nxLayout.mid, layer * nxLayout.stride + nxLayout.mid + D), mid);
+    }
+
+    const ref = { kind: "neuron", layer: 1, index: 2 };
+    const down = Array.from({ length: D }, (_, i) => weight(3, 1, 2, i));
+    near((await nxSites.unitWeightRows("neuron_write", [ref])).data, centred(down));
+    const gmi = (await nx.normWeights("blocks.1.ln2")).weight;
+    const fc = Array.from({ length: D }, (_, i) => weight(2, 1, 2, i));
+    near((await nxSites.unitWeightRows("neuron_read", [ref])).data, [...unit(centred(fc.map((x, i) => x * gmi[i]))), 0, 0, 0, 0]);
+    const o = (await nx.headWeights(0, [1])).o;
+    const headWrite = (await nxSites.unitWeightRows("head_write", [{ kind: "head", layer: 0, index: 1 }])).data;
+    for (let j = 0; j < HD; j += 1) {
+      near(Array.from({ length: D }, (_, i) => headWrite[i * HD + j]), centred(Array.from({ length: D }, (_, i) => o[j * D + i])));
+    }
+    const grams = (await nxSites.headWriteGrams([{ layer: 0, head: 1 }])).data;
+    near(grams, Array.from({ length: HD * HD }, (_, at) =>
+      Array.from({ length: D }, (_, i) => headWrite[i * HD + Math.floor(at / HD)] * headWrite[i * HD + (at % HD)]).reduce((a, b) => a + b, 0)));
+    assert.deepEqual(context.centred.slice(-1), [true]);
+    await assert.rejects(nxSites.unitWeightRows("head_read", [{ kind: "head", layer: 0, index: 1 }]),
+      (error) => error.code === "UnsupportedBlockError" && error.status === 422 && /no softmax self-attention/u.test(error.message));
+
+    const x = Float32Array.of(1, -0.5, 0.25, 2);
+    const downs = [0, 1, 2].map((n) => Array.from({ length: D }, (_, i) => weight(3, 1, n, i)));
+    near((await nxSites.layerWriteScores({ dtype: "f32", shape: [1, 1, D], data: x }, Int32Array.of(1))).data, downs.map((w) => dot(Array.from(x), centred(w))));
+    const gmi0 = (await nx.normWeights("blocks.0.ln2")).weight;
+    const reads = (await nxSites.layerReadScores({ dtype: "f32", shape: [1, 1, D], data: x }, Int32Array.of(0))).data;
+    near(reads, [
+      ...[0, 1, 2].map((n) => dot(unit(centred(Array.from({ length: D }, (_, i) => weight(2, 0, n, i) * gmi0[i]))), Array.from(x))),
+      0, 0, 0,
+    ]);
+
+    const g = Float32Array.of(0.3, -0.7, 1.1, 0.2);
+    const act = Float32Array.of(0.5, -2, 1.5);
+    const contributions = await nxSites.neuronContributions({ dtype: "f32", shape: [1, D], data: g }, { dtype: "f32", shape: [1, F], data: act },
+      { dtype: "f32", shape: [1, D], data: Float32Array.of(1, 2, 3, 4) }, Int32Array.of(1));
+    near(contributions.data, downs.map((w, n) => act[n] * dot(centred(Array.from(g)), w)));
+    const z = Float32Array.of(0.5, -1, 0.25, 2);
+    const o1 = (await nx.headWeights(1, [0, 1])).o;
+    const headC = await nxSites.headContributions({ dtype: "f32", shape: [1, D], data: g }, { dtype: "f32", shape: [1, H * HD], data: z },
+      { dtype: "f32", shape: [1, D], data: Float32Array.of(1, 2, 3, 4) }, Int32Array.of(1));
+    near(headC.data, [0, 1].map((h) => [0, 1].reduce((sum, j) =>
+      sum + dot(centred(Array.from(g)), Array.from({ length: D }, (_, i) => o1[(h * HD + j) * D + i])) * z[h * HD + j], 0)));
+
+    // The final norm: `u = r · γ_f ⊙ W_U[v]` centred, `r` over the centred row; the logits are
+    // `W_U · (γ_f ⊙ (h − mean)·r + β_f)`.
+    const h = Float32Array.of(0.5, -1, 2, 0.25);
+    const { weight: gf, bias: bf, eps } = await nx.normWeights("norm_final");
+    const hc = centred(Array.from(h));
+    const r = 1 / Math.sqrt(hc.reduce((sum, v) => sum + v * v, 0) / D + eps);
+    const unembed = await nx.unembedRows([0, 1, 2, 3, 4, 5]);
+    const row4 = Array.from(unembed.subarray(4 * D, 5 * D));
+    near((await nxSites.unembedCotangent({ dtype: "f32", shape: [1, D], data: h }, Int32Array.of(4))).data, centred(row4.map((w, i) => r * gf[i] * w)));
+    const normed = hc.map((v, i) => v * r * gf[i] + bf[i]);
+    const logits = Array.from({ length: V }, (_, v) => dot(normed, Array.from(unembed.subarray(v * D, (v + 1) * D))));
+    const read = await nxSites.vocabTokenLogits({ dtype: "f32", shape: [1, D], data: h }, { dtype: "i32", shape: [1, 2], data: Int32Array.of(4, 1) });
+    near(read.logits.data, [logits[4], logits[1]]);
   }
 
   // Teacher-forced scoring: prefill-sized chunks on a fresh session, logits only where a position

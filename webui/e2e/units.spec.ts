@@ -274,9 +274,10 @@ test("neurons and heads steer from the picker, the recipe and the rooms", async 
     : `${silenced} ${negative ? "-" : "+"} 3 ${unitName}`);
 });
 
-// The base layout fixture's model is Pythia, whose library is residual (standard-v5-residual): its
-// units members answer through BrowserUnitsService with the lock's refusal (fixtureHostedRuntime.ts).
-const PYTHIA_REFUSAL = "layer 0: block has no softmax self-attention ('self_attn'; found attention, input_layernorm, mlp, post_attention_dropout, post_attention_layernorm, post_mlp_dropout)";
+// The base layout fixture's model stands for Qwen3.5 base, whose hybrid stack has no unit sites:
+// its units members answer through BrowserUnitsService with native's refusal
+// (fixtureHostedRuntime.ts).
+const QWEN35_REFUSAL = "layer 0: linear-attention layer ('linear_attn') in a hybrid stack; only softmax self-attention blocks are described";
 
 /** A base model's continuation, with the R lens installed (the Token view reads the anatomy
  *  where a lens is ready). */
@@ -320,7 +321,7 @@ test("a model without unit sites refuses every unit read with the lock's refusal
       catalog: await units.unitCatalog().then((catalog: any) => [catalog.available, catalog.bound]),
     };
   }, registryUrl);
-  expect(answers.reads).toEqual(Array(6).fill(["UnsupportedBlockError", 422, PYTHIA_REFUSAL]));
+  expect(answers.reads).toEqual(Array(6).fill(["UnsupportedBlockError", 422, QWEN35_REFUSAL]));
   expect(answers.catalog).toEqual([false, false]);
 
   // The Units room shows the failure with Try again, the Token view's Anatomy an alert (their
@@ -339,9 +340,9 @@ test("the refusal reads as the model's refusal, not another tab's lock", async (
   // tab-lock pattern (stdlogits/drowse#73).
   await continueBaseText(page);
   await selectRoom(page, "Units");
-  await expect(page.getByRole("main")).toContainText(PYTHIA_REFUSAL);
+  await expect(page.getByRole("main")).toContainText(QWEN35_REFUSAL);
   await expect(page.getByRole("main")).not.toContainText("Another Drowse tab");
   await selectRoom(page, "Workbench");
   const token = await inspectBaseToken(page);
-  await expect(token.getByRole("region", { name: "Anatomy", exact: true }).getByRole("alert")).toHaveText(PYTHIA_REFUSAL);
+  await expect(token.getByRole("region", { name: "Anatomy", exact: true }).getByRole("alert")).toHaveText(QWEN35_REFUSAL);
 });

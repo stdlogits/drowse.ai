@@ -129,6 +129,10 @@ export class DenseSequence {
   length = 0;
 
   constructor(readonly model: DenseModelWeights, readonly capacity: number) {
+    const { spec } = model;
+    if (spec.centred || spec.parallel || !spec.gated || spec.activation === "gelu") {
+      throw new TypeError("the reference model runs RMSNorm blocks in sequence with a gated MLP");
+    }
     const kv = model.spec.nKvHeads * model.spec.headDim;
     this.keys = model.blocks.map(() => new Float32Array(capacity * kv));
     this.values = model.blocks.map(() => new Float32Array(capacity * kv));

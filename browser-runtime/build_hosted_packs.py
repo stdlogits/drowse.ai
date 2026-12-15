@@ -169,12 +169,14 @@ class NativeModel:
     """A drowse session over the browser weights, with the artifacts its home holds."""
 
     def __init__(self, session: Any) -> None:
-        from drowse.model.blocks import model_spec
+        from drowse.model.anatomy import model_anatomy
 
         self.session = session
         self.model_id: str = session.model_id
-        self.spec = model_spec(session.model)
-        self.n_layers = len(self.spec.blocks)
+        # The layers as drowse's units read them (RMSNorm or LayerNorm, gated or ungated,
+        # sequential or parallel), so GPT-2 and GPT-NeoX build their core statistics too.
+        self.anatomy = model_anatomy(session.model)
+        self.n_layers = self.anatomy.n_layers
         self.d_model = int(session.model.get_input_embeddings().weight.shape[1])
 
     # -- lenses --
@@ -474,16 +476,16 @@ def build_units_pack(
     model_digest, _ = save_tensors(pack / UNITS_MODEL, {"null_basis": null})
     from drowse.units.reads import NULL_SHARE
 
-    blocks = model.spec.blocks
+    first = model.anatomy.layers[0]
     record = {
         "format": "drowse-units-pack-v1",
         "runtime_identity_sha256": runtime["runtimeIdentitySha256"],
         "binding": dict(binding),
         "model_layer_count": model.n_layers,
         "d_model": model.d_model,
-        "d_ff": int(blocks[0].mlp.d_ff),
-        "n_heads": int(blocks[0].attn.n_heads),
-        "head_dim": int(blocks[0].attn.head_dim),
+        "d_ff": int(first.d_ff),
+        "n_heads": int(first.mixer.n_heads),
+        "head_dim": int(first.mixer.head_dim),
         "null": {"rank": int(null.shape[1]), "share": NULL_SHARE, "file": UNITS_MODEL,
                  "key": "null_basis", "sha256": model_digest},
         "head_kept": {"count": int(head_kept.numel()), "unembedding_rows": unembed_rows,

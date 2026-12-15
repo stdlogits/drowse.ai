@@ -2,10 +2,12 @@
 // small arithmetic the surface's layouts share. Engine-neutral: the engine that serves block
 // sites builds a `BlockSpec` from the model it loaded.
 
-export type BlockActivation = "silu" | "gelu_tanh";
+export type BlockActivation = "silu" | "gelu_tanh" | "gelu";
 
-/** One model's blocks as the unit reads, anatomy and activity read them (native `model_spec`).
- *  `null` means "none". */
+/** One model's blocks as the unit reads, anatomy and activity read them (native
+ *  `model/anatomy.py`'s `LayerAnatomy`: softmax attention and a dense MLP, under RMSNorms or
+ *  LayerNorms, sequential or parallel). `null` means "none". The RoPE fields describe rotary
+ *  models; GPT-2's learned positions are the engine's own and leave them at their defaults. */
 export interface BlockSpec {
   readonly dFF: number;
   readonly nHeads: number;
@@ -13,11 +15,22 @@ export interface BlockSpec {
   readonly headDim: number;
   /** Gemma's sandwich norms around the attention and MLP writes (`N_ao`, `N_mo`). */
   readonly sandwich: boolean;
-  /** RMSNorm weight offset: 1 for Gemma's `1 + w`, 0 for Qwen3's `w`. */
+  /** The residual's norms are LayerNorms (GPT-2, GPT-NeoX), which subtract their input's mean:
+   *  a write's mean reaches no reader, so writes, read rows and cotangents are read centred
+   *  over `d` (native `LayerAnatomy.centred`). */
+  readonly centred: boolean;
+  /** GPT-NeoX's parallel residual: attention and the MLP both read the block's input, and `mid`
+   *  is that input plus the attention write (computed, not tapped). */
+  readonly parallel: boolean;
+  /** A gated MLP (`act(gate·x)·(up·x)`, two poles) or an ungated one (`act(fc·x)`, GPT-2's and
+   *  GPT-NeoX's: one pole, whose second read row is zero). */
+  readonly gated: boolean;
+  /** RMSNorm weight offset: 1 for Gemma's `1 + w`, 0 for Qwen3's `w` (and LayerNorms). */
   readonly normOffset: 0 | 1;
   readonly activation: BlockActivation;
   /** Input embedding scale `s_E` (Gemma `√d`, Qwen3 1). */
   readonly embedScale: number;
+  /** The blocks' norm ε (RMSNorm or LayerNorm). */
   readonly rmsEps: number;
   readonly qkNorm: boolean;
   /** Attention score scale (Gemma `query_pre_attn_scalar^-0.5`, Qwen3 `head_dim^-0.5`). */
