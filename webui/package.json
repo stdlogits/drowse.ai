@@ -66,9 +66,9 @@
   },
   "dependencies": {
     "@noble/hashes": "2.3.0",
-    "@stdlogits/drowse": "https://codeload.github.com/stdlogits/drowse/tar.gz/e4821adfa49e5847246d3eb1d9a50be49d4f3de1",
+    "@stdlogits/drowse": "https://codeload.github.com/stdlogits/drowse/tar.gz/1e686c20437f342b02e4c3142305bc0d84725e56",
     "@stdlogits/ledger": "https://codeload.github.com/stdlogits/ledger/tar.gz/refs/tags/v0.1.13",
-    "@stdlogits/melatonin": "https://codeload.github.com/stdlogits/melatonin/tar.gz/refs/tags/v0.4.2",
+    "@stdlogits/melatonin": "https://codeload.github.com/stdlogits/melatonin/tar.gz/refs/tags/v0.4.3",
     "fflate": "0.8.3",
     "yaml": "2.9.0"
   }

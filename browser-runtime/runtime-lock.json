@@ -4,10 +4,10 @@
   "status": "verified",
   "engine": {
     "engine": "melatonin",
-    "melatoninVersion": "0.4.2",
-    "melatoninWasmSha256": "4caf514d3d68ca6cc62b8ef3785ce374ffd0001d707a4f47016a9febdc221517",
+    "melatoninVersion": "0.4.3",
+    "melatoninWasmSha256": "cf32fb42bee5670eef54ab79c94252ceedbc82195e945933f26d77c0987646e4",
     "drowseCoreVersion": "6.1.4",
-    "drowseCoreWasmSha256": "f1c6dc890cddc50cb8521127db8b0fc27e7adb90585111c4ad67401dedfc0341"
+    "drowseCoreWasmSha256": "56e20f75cba984ae10b1c946447eeaa3ca25cd55f39f586cb463ca24612fc752"
   },
   "wireFormat": "melatonin-hook-program-v1",
   "models": [
