@@ -14,6 +14,7 @@
 // the free one would.
 
 import type { WSSampling } from "@stdlogits/drowse/webui/lib/types";
+import { normalizeSteeringPositions, type SteeringPositionSpan } from "@stdlogits/drowse/webui/lib/runtime/steeringPositions";
 import {
   DrowseSampler,
   samplerLogprobForToken,
@@ -99,11 +100,9 @@ export async function streamMelatoninGeneration(
   const now = engine.now ?? (() => performance.now());
   validateInput(plan.input);
   validateReplay(plan.replay);
-  if (plan.position_spans !== undefined || plan.position_indices !== undefined) {
-    throw generationError(
-      "STEERING_POSITIONS_UNAVAILABLE",
-      "Position-targeted steering does not run on melatonin yet",
-    );
+  const spans = normalizeSteeringPositions(plan) ?? null;
+  if (spans !== null && !plan.hookProgram) {
+    throw generationError("STEERING_PROGRAM_REQUIRED", "Position targeting requires a compiled steering program");
   }
   const sampling = applyOutputTokenLimit(
     plan,
@@ -187,15 +186,14 @@ export async function streamMelatoninGeneration(
   try {
     engine.resetSession();
     steering?.reset();
-    // Prefill.
+    // Prefill, in chunks split where a steering-position span starts or ends.
     const prefillStart = now();
     let forward: MelatoninForwardResult | null = null;
-    for (let start = 0; start < promptIds.length; start += engine.prefillChunkSize) {
+    for (const [start, end] of prefillPieces(promptIds.length, engine.prefillChunkSize, steering ? spans : null)) {
       if (stopRequested()) break;
       throwIfAborted(plan.signal);
-      const end = Math.min(start + engine.prefillChunkSize, promptIds.length);
       const last = end === promptIds.length;
-      steering?.begin(true, thinking.active, 0);
+      steering?.begin(true, thinking.active, 0, inSpans(spans, start));
       forward = await engine.forward(promptIds.slice(start, end), hooks, last ? "last" : "none");
       if (last && steering?.hasGates) await steering.score(forward.reads);
     }
@@ -258,7 +256,7 @@ export async function streamMelatoninGeneration(
         terminal = "external_stop";
         break;
       }
-      steering?.begin(false, thinking.active, step + 1);
+      steering?.begin(false, thinking.active, step + 1, inSpans(spans, promptIds.length + step));
       forward = await engine.forward([tokenId], hooks, "last");
       decodeForwards += 1;
       if (steering?.hasGates) await steering.score(forward.reads);
@@ -291,6 +289,34 @@ export async function streamMelatoninGeneration(
     rememberGenerationErrorUsage(error, usage);
     throw error;
   }
+}
+
+/** The prefill's forwards `[start, end)`: chunks of `chunk` positions, cut again at every span
+ *  boundary so each forward lies wholly inside or outside the steering positions. */
+export function prefillPieces(
+  length: number,
+  chunk: number,
+  spans: readonly SteeringPositionSpan[] | null,
+): [number, number][] {
+  const cuts = new Set<number>([0, length]);
+  for (let at = chunk; at < length; at += chunk) cuts.add(at);
+  for (const [start, end] of spans ?? []) {
+    if (start > 0 && start < length) cuts.add(start);
+    if (end > 0 && end < length) cuts.add(end);
+  }
+  const points = [...cuts].sort((a, b) => a - b);
+  const pieces: [number, number][] = [];
+  for (let i = 0; i + 1 < points.length; i += 1) {
+    // A piece longer than a chunk cannot arise: every chunk boundary is a cut.
+    pieces.push([points[i], points[i + 1]]);
+  }
+  return pieces;
+}
+
+/** Whether absolute position `position` lies in the steering positions (everywhere without
+ *  position targeting). */
+function inSpans(spans: readonly SteeringPositionSpan[] | null, position: number): boolean {
+  return spans === null || spans.some(([start, end]) => position >= start && position < end);
 }
 
 function samplingParams(sampling: WSSampling) {

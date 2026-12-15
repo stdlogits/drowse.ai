@@ -558,11 +558,12 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     this.model.resetPoolPeak();
   }
 
-  /** What the loom may ask of this runtime. Chat rendering, forced replay, replay scoring,
-   *  position spans and unit sites are off on melatonin until they are ported. */
+  /** What the loom may ask of this runtime: position-targeted steering. Forced replay, replay
+   *  scoring, named roles, user-seat generation and scene stitching are off until they are
+   *  ported. */
   capabilities(baseModel: boolean): RuntimeCapabilities {
     return {
-      positionSpans: false,
+      positionSpans: true,
       topK: true,
       forcedReplay: false,
       replayScoring: false,

@@ -122,6 +122,8 @@ export class PreparedSteering {
   private readonly probeNames: string[];
   private readonly sources: GateSource[];
   private scores: Map<string, number> | null = null;
+  /** The mask of a forward outside the steering positions: every read on, every write off. */
+  private readonly silentMask: Uint8Array;
   /** Each forward's frame and scores since the last `reset`, when recording. */
   readonly records: SteeringForwardRecord[] | null;
 
@@ -135,6 +137,7 @@ export class PreparedSteering {
   ) {
     this.wire = wire;
     this.hooks = hooks;
+    this.silentMask = readMask(wire.json);
     this.wireReads = wire.reads();
     this.probeNames = program.reads().map((read) => read.probe);
     this.sources = program.gateSources();
@@ -193,10 +196,14 @@ export class PreparedSteering {
     this.records?.splice(0);
   }
 
-  /** Set the mask one forward runs under. */
-  begin(prefill: boolean, thinking: boolean, genStep: number): Uint8Array {
-    const frame = this.program.frame(prefill, thinking, genStep, this.scores);
-    const mask = this.wire.mask(frame);
+  /** Set the mask one forward runs under. Outside the steering positions (`inSpan` false) no
+   *  control fires (an all-zero frame) but every read still runs: the gates and taps are
+   *  measurements, never gated (browser position targeting). */
+  begin(prefill: boolean, thinking: boolean, genStep: number, inSpan = true): Uint8Array {
+    const frame = inSpan
+      ? this.program.frame(prefill, thinking, genStep, this.scores)
+      : new Uint8Array(this.program.frame(prefill, thinking, genStep, this.scores).length);
+    const mask = inSpan ? this.wire.mask(frame) : this.silentMask;
     if (this.extraActions === 0) {
       this.hooks.setActive(mask);
     } else {
@@ -260,6 +267,14 @@ export class PreparedSteering {
     this.wire.free();
   }
 }
+
+/** `1` for each wire action that reads (`read`, `read_units`, `cache`), `0` for each write. */
+export function readMask(json: string): Uint8Array {
+  const actions = (JSON.parse(json) as { actions: { op: string }[] }).actions;
+  return Uint8Array.from(actions, (action) => (READ_OPS.has(action.op) ? 1 : 0));
+}
+
+const READ_OPS = new Set(["read", "read_units", "cache"]);
 
 function requireRead(reads: Readonly<Record<string, TensorReadPort>>, tag: string): TensorReadPort {
   const read = reads[tag];

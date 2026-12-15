@@ -211,16 +211,16 @@ try {
     assert.deepEqual(model.forwards.slice(1).map((entry) => entry.ids), [[2], [1]]);
   }
 
-  // Position-targeted steering and chat prompts are refused, not run unsteered.
+  // Position targeting needs a steering program.
   {
     const model = new ScriptedModel({ next: () => 0 });
     await assert.rejects(
       streamMelatoninGeneration(engineFor(model, PreparedSteering), {
         input: { kind: "raw", prompt: "a" },
         sampling: greedy,
-        position_spans: [{ start: 0, end: 1 }],
+        position_spans: [[0, 1]],
       }, () => {}),
-      (error) => error.code === "STEERING_POSITIONS_UNAVAILABLE",
+      (error) => error.code === "STEERING_PROGRAM_REQUIRED",
     );
     assert.equal(model.forwards.length, 0);
   }
@@ -275,6 +275,50 @@ try {
     await run(streamMelatoninGeneration, engine, { input: { kind: "raw", prompt: "ab" }, sampling: greedy, hookProgram: compiled });
     assert.deepEqual(engine.steering.records[0].scores, null);
     assert.equal(model.prepared.length, 1);
+  }
+
+  // Position spans: the prefill splits at every span boundary (and at the chunk size); a forward
+  // outside the spans runs with every write off and every read on (its gates still score), one
+  // inside with the wire's mask of its frame; a decode forward is in or out by the position of
+  // the token it feeds.
+  {
+    const both = { prompt: true, generated: true, thinking: true, response: true, first_n: null, after_n: null, gate: null };
+    const factors = new core.WhitenerFactors();
+    const identity = Float64Array.from({ length: 16 }, (_, index) => (index % 5 === 0 ? 1 : 0));
+    for (const layer of [0, 1]) factors.addLayer(layer, [0, 0, 0, 0], identity, [1, 1, 1, 1], 1e-3);
+    const composer = new core.Composer(2, { 0: [0, 0, 0, 0], 1: [0, 0, 0, 0] }, factors.finish());
+    composer.addVector("a", { 0: [1, 0, 0, 0], 1: [1, 0, 0, 0] }, 0.8, { control: both });
+    composer.addVector("b", { 0: [0, 1, 0, 0], 1: [0, 1, 0, 0] }, 0.5, {
+      control: { ...both, gate: { probe: "neuron/L1n0", op: ">=", threshold: 0.5 } },
+    });
+    const program = composer.finish();
+    const gate = new core.UnitGate("neuron", [1, 1]);
+    const model = new ScriptedModel({ next: (step) => (step < 3 ? 1 : EOS), unit: () => 1 });
+    const engine = engineFor(model, PreparedSteering, { chunk: 4 });
+    const { tokens } = await run(streamMelatoninGeneration, engine, {
+      input: { kind: "raw", prompt: "abcabc" },
+      sampling: greedy,
+      hookProgram: { program, gates: { units: new Map([["neuron/L1n0", gate]]) } },
+      position_spans: [[1, 3], [7, 8]],
+    });
+    assert.equal(tokens.length, 3);
+    // Prompt positions 0..5 split at 1, 3 (spans) and 4 (chunk); decode feeds positions 6, 7, 8.
+    assert.deepEqual(model.forwards.map((entry) => entry.ids), [[0], [1, 2], [0], [1, 2], [1], [1], [1]]);
+    const wire = program.toMelatoninWire({ dModel: 4, layers: [{ headDim: 2 }, { headDim: 2 }] }, {});
+    const silent = JSON.parse(wire.json).actions.map((action) => (action.op === "read" || action.op === "read_units" ? 1 : 0));
+    assert.ok(silent.includes(1) && silent.includes(0));
+    const records = engine.steering.records;
+    const inside = [false, true, false, false, false, true, false];
+    for (const [index, entry] of model.forwards.entries()) {
+      const expected = inside[index]
+        ? Array.from(wire.mask(Uint8Array.from(records[index].frame, Number)), Number)
+        : silent;
+      assert.deepEqual(entry.mask, expected, `forward ${index}`);
+      if (!inside[index]) assert.ok(records[index].frame.every((value) => value === false));
+    }
+    // The gate scored through the silent forwards: the in-span decode forward's frame opens it.
+    assert.deepEqual(records[5].frame, [true, true]);
+    wire.free();
   }
 
   // Error mapping: a core error carries native drowse's status; a lost device ends the session.

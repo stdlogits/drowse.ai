@@ -59,7 +59,7 @@ class ScriptedRuntime {
   }
   capabilities(baseModel) {
     return {
-      positionSpans: false, topK: true, forcedReplay: false, replayScoring: false, tokenizer: true,
+      positionSpans: true, topK: true, forcedReplay: false, replayScoring: false, tokenizer: true,
       namedRoles: false, userSeatGeneration: false, sceneStitching: false, baseModel,
       defaultUserRole: null, defaultAssistantRole: null,
     };

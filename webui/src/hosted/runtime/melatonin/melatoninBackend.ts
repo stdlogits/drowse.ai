@@ -11,8 +11,8 @@
 // out-of-memory error reaches the worker through the load request's `onDeviceLost`.
 //
 // Not served yet, and refused in their own words: the block-sites surface (unit members'
-// replays), live lens and SAE readouts, measurement envelopes, forced replay and replay scoring
-// (so fitting's template scoring), and position-targeted steering.
+// replays), live lens and SAE readouts, measurement envelopes, and forced replay and replay
+// scoring (so fitting's template scoring).
 
 import type { RuntimeProgressEvent, RuntimeServiceRequest } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import type { WSGenerateRequest, WSServerMessage, WSSubmitRequest } from "@stdlogits/drowse/webui/lib/types";
