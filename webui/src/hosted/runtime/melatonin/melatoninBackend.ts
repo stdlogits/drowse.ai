@@ -3,9 +3,12 @@
 // (`streamMelatoninGeneration`), and steering compiled by the session's core pack compiler on
 // drowse-core (`compileMelatonin`) with its unit gates bound on the loaded model.
 //
-// Not served yet, and refused in their own words: fitting (manifold authoring), the block-sites
-// surface (unit members' replays), lens and SAE instruments, measurement envelopes, forced replay
-// and replay scoring, and position-targeted steering.
+// Fitting (manifold authoring) runs through `authoringRequest` with this runtime as its port:
+// capture as melatonin `read` actions, generation through the host loop, steering bound here.
+//
+// Not served yet, and refused in their own words: the block-sites surface (unit members'
+// replays), lens and SAE instruments, measurement envelopes, forced replay and replay scoring
+// (so fitting's template scoring), and position-targeted steering.
 
 import type { RuntimeProgressEvent, RuntimeServiceRequest } from "@stdlogits/drowse/webui/lib/runtime/contracts";
 import type { WSGenerateRequest, WSServerMessage, WSSubmitRequest } from "@stdlogits/drowse/webui/lib/types";
@@ -23,6 +26,7 @@ import {
   type BrowserModelLoadResult,
 } from "../modelBackend";
 import { BrowserLoomRuntime, type BrowserGenerationPort } from "../browserLoom";
+import type { BrowserManifoldFittingContext } from "../browserManifoldFitting";
 import type { BrowserFeasibilityCorePackCompiler, BrowserMelatoninSteering } from "../browserCorePack";
 import {
   backendCleanupError,
@@ -39,8 +43,11 @@ export type MelatoninBackendRuntime = Pick<
   MelatoninRuntime,
   | "vocabSize" | "maxSequence" | "prefillChunkSize" | "stopTokenIds" | "specialTokenIds" | "baseModel"
   | "renderPrompt" | "stopStrings" | "decode" | "tokenize" | "resetSession" | "forward" | "prepareSteering"
-  | "capabilities" | "thinkingProfile" | "unitGates" | "free"
+  | "capabilities" | "thinkingProfile" | "unitGates" | "prepareCaptureRows" | "capturePreparedRow" | "free"
 >;
+
+/** A fitting request's context on melatonin. */
+export type MelatoninAuthoringContext = BrowserManifoldFittingContext<CompiledMelatoninSteering>;
 
 export interface MelatoninBackendOptions {
   drowseVersion: string;
@@ -50,6 +57,10 @@ export interface MelatoninBackendOptions {
   refreshManifolds?(request: BrowserModelLoadRequest, signal: AbortSignal): Promise<void>;
   /** Load the request's model (default: its verified files as a `BlobWeightSource`). */
   loadRuntime?(request: BrowserModelLoadRequest): Promise<MelatoninBackendRuntime>;
+  /** Serve a fitting request (manifold authoring); without it fitting refuses. */
+  authoringRequest?(context: MelatoninAuthoringContext): Promise<unknown>;
+  /** After a fitting request: reinstall what it changed. */
+  refreshAfterAuthoring?(context: MelatoninAuthoringContext): Promise<void>;
   onUnload?(): void;
   now?: () => number;
   createId?: (kind: "generation" | "node") => string;
@@ -58,6 +69,7 @@ export interface MelatoninBackendOptions {
 export class MelatoninBackend implements BrowserModelBackend {
   private runtime: MelatoninBackendRuntime | null = null;
   private loom: BrowserLoomRuntime<CompiledMelatoninSteering> | null = null;
+  private compiler: BrowserFeasibilityCorePackCompiler | null = null;
   private loadRequest: BrowserModelLoadRequest | null = null;
   private stopRequested = false;
   private performance: BrowserGenerationPerformance = { prefillTokensPerSecond: null, decodeTokensPerSecond: null };
@@ -95,6 +107,7 @@ export class MelatoninBackend implements BrowserModelBackend {
         steeringManifolds: () => compiler.steeringManifolds(),
       });
       this.runtime = runtime;
+      this.compiler = compiler;
       this.loadRequest = request;
       return { prefillTokensPerSecond: null, decodeTokensPerSecond: null };
     } catch (error) {
@@ -126,12 +139,20 @@ export class MelatoninBackend implements BrowserModelBackend {
     signal: AbortSignal,
   ): Promise<unknown> {
     throwIfAborted(signal);
+    let result: unknown;
     if (runtimeServiceRoute(request) === "fitting") {
-      throw Object.assign(new Error("Fitting does not run on melatonin yet"), {
-        code: "FITTING_UNAVAILABLE", status: 422, recoverable: true,
-      });
+      if (this.options.authoringRequest === undefined) {
+        throw Object.assign(new Error("Fitting does not run on melatonin yet"), {
+          code: "FITTING_UNAVAILABLE", status: 422, recoverable: true,
+        });
+      }
+      const context = this.authoringContext(request, onProgress, signal);
+      result = await this.options.authoringRequest(context);
+      await this.options.refreshAfterAuthoring?.(context);
+      this.requireLoom().refreshInstrumentSession();
+    } else {
+      result = await this.requireLoom().request(request, onProgress);
     }
-    const result = await this.requireLoom().request(request, onProgress);
     throwIfAborted(signal);
     return result;
   }
@@ -165,6 +186,32 @@ export class MelatoninBackend implements BrowserModelBackend {
 
   blockSites(): BrowserBlockSitesBackend {
     return this.unavailableBlockSites;
+  }
+
+  /** Fitting's port: capture rows read through melatonin `read` actions, generations through the
+   *  host loop, steering compiled by the session's compiler and bound on the loaded model. */
+  private authoringContext(
+    request: RuntimeServiceRequest,
+    onProgress: (event: RuntimeProgressEvent) => void,
+    signal: AbortSignal,
+  ): MelatoninAuthoringContext {
+    const runtime = this.runtime;
+    const compiler = this.compiler;
+    if (runtime === null || compiler === null) throw backendError("MODEL_NOT_LOADED", "No browser model session is loaded");
+    const generation = this.generationPort(runtime);
+    return {
+      request,
+      loadRequest: this.requireLoadRequest(),
+      runtime: {
+        prepareCaptureRows: (rows) => runtime.prepareCaptureRows(rows),
+        capturePreparedRow: (row) => runtime.capturePreparedRow(row),
+        tokenizeText: async (text) => runtime.tokenize(text),
+        streamGeneration: (plan, onToken) => generation.streamGeneration(plan, onToken),
+      },
+      onProgress,
+      signal,
+      compileSteering: (expression) => this.bind(runtime, compiler.compileMelatonin(expression)),
+    };
   }
 
   /** The loom's generation port over `runtime`: the host loop, with the backend's stop flag. */
@@ -210,6 +257,7 @@ export class MelatoninBackend implements BrowserModelBackend {
 
   private clearLoadedState(): void {
     this.runtime = null;
+    this.compiler = null;
     this.loom = null;
     this.loadRequest = null;
     this.options.onUnload?.();

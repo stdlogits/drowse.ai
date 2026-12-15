@@ -69,6 +69,14 @@ class ScriptedRuntime {
     this.boundGates.push([...specs.keys()]);
     return new Map([...specs.keys()].map((name) => [name, { value: () => 0 }]));
   }
+  async prepareCaptureRows(rows) {
+    return rows.map((row) => ({ inputIds: [0, 1, 2], position: row.messages.length }));
+  }
+
+  async capturePreparedRow(row) {
+    return { layerCount: 1, positionCount: 1, hiddenSize: 2, positions: [row.position], values: new Float32Array([row.position, 0]) };
+  }
+
   free() { this.freed = true; }
 }
 
@@ -206,6 +214,36 @@ try {
   );
 
   // Unloading frees the runtime; the session is gone.
+  // Fitting runs through authoringRequest with the loaded runtime as its port.
+  {
+    const fitRuntime = new ScriptedRuntime();
+    const seen = [];
+    const fitting = new MelatoninBackend({
+      drowseVersion: "0.0.0-test",
+      compilerFor: async () => compiler,
+      loadRuntime: async () => fitRuntime,
+      async authoringRequest(context) {
+        const [prepared] = await context.runtime.prepareCaptureRows([
+          { system: "Answer in one short paragraph.", messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "ok" }] },
+        ]);
+        const capture = await context.runtime.capturePreparedRow(prepared);
+        const steering = await context.compileSteering("0.5 a@when:neuron/L1n0>0.1");
+        seen.push({ capture: [...capture.values], ids: await context.runtime.tokenizeText("ab"), gates: [...steering.gates.units.keys()] });
+        return { fitted: context.request.method };
+      },
+      async refreshAfterAuthoring(context) {
+        seen.push({ refreshed: context.request.method });
+      },
+    });
+    await fitting.load(loadRequest());
+    assert.deepEqual(await fitting.request(service("manifolds", "fit", []), () => {}, new AbortController().signal), { fitted: "fit" });
+    assert.deepEqual(seen, [
+      { capture: [2, 0], ids: fitRuntime.tokenize("ab"), gates: ["neuron/L1n0"] },
+      { refreshed: "fit" },
+    ]);
+    await fitting.unload();
+  }
+
   await backend.unload();
   assert.equal(runtime.freed, true);
   await assert.rejects(

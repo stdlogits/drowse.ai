@@ -56,11 +56,11 @@ import {
 } from "./webLlmActivationCapture";
 import type { CaptureMessage as DrowseCaptureMessage, CaptureRow as DrowseCaptureRow } from "./generationPlan";
 import { sharedTokenPrefix } from "./choiceScoring";
+import type { GenerationPlan } from "./generationPlan";
 import {
   type GeneratedToken,
   type GenerationResult,
 } from "./generationPlan";
-import type { WebLlmGenerationPlan } from "./webLlmGeneration";
 import type { StructuredHookProgramBuffers } from "./structuredHookProgram";
 
 const CAPTURE_VERSION = 3;
@@ -71,9 +71,11 @@ const NAME = /^[a-z][a-z0-9._-]{0,63}$/;
 const LABEL = /^[a-z][a-z0-9_-]{0,63}$/;
 const ROLE = /^[a-z0-9._-]+$/;
 
-export interface BrowserAuthoringRuntimePort extends WebLlmCaptureRuntimePort {
+/** What fitting runs on: capture, generation and the tokenizer. `P` is the compiled steering the
+ *  engine's generations run (MLC's structured hook buffers, melatonin's prepared program). */
+export interface BrowserAuthoringRuntimePort<P = StructuredHookProgramBuffers> extends WebLlmCaptureRuntimePort {
   streamGeneration(
-    plan: WebLlmGenerationPlan,
+    plan: GenerationPlan<P>,
     onToken: (token: GeneratedToken) => void | Promise<void>,
   ): Promise<GenerationResult>;
   tokenizeText?(text: string): Promise<number[]>;
@@ -92,13 +94,13 @@ export interface BrowserManifoldArtifactPort {
   ): Promise<T>;
 }
 
-export interface BrowserManifoldFittingContext {
+export interface BrowserManifoldFittingContext<P = StructuredHookProgramBuffers> {
   request: RuntimeServiceRequest;
   loadRequest: BrowserModelLoadRequest;
-  runtime: BrowserAuthoringRuntimePort;
+  runtime: BrowserAuthoringRuntimePort<P>;
   onProgress: (event: RuntimeProgressEvent) => void;
   signal: AbortSignal;
-  compileSteering?: (expression: string) => Promise<StructuredHookProgramBuffers>;
+  compileSteering?: (expression: string) => Promise<P>;
 }
 
 interface BrowserFittingCoordinatorPort {
@@ -127,7 +129,7 @@ export interface BrowserManifoldFittingDependencies {
   loadExactSae(
     request: BrowserModelLoadRequest,
     selector: string,
-    runtime: BrowserAuthoringRuntimePort,
+    runtime: BrowserAuthoringRuntimePort<unknown>,
   ): Promise<BrowserExactSaeFittingPort | null>;
   buildFittedPack: typeof browserFittedPack;
   buildDiscoverPack: typeof mergedDiscoverManifoldPack;
@@ -189,7 +191,7 @@ export class BrowserManifoldFitting {
     this.fittingWorker?.dispose();
   }
 
-  async request(context: BrowserManifoldFittingContext): Promise<unknown> {
+  async request<P>(context: BrowserManifoldFittingContext<P>): Promise<unknown> {
     if (context.request.service === "manifolds" && context.request.method === "fit") {
       return this.fit(context);
     }
@@ -209,8 +211,8 @@ export class BrowserManifoldFitting {
     );
   }
 
-  private async scoreTemplate(
-    context: BrowserManifoldFittingContext,
+  private async scoreTemplate<P>(
+    context: BrowserManifoldFittingContext<P>,
   ): Promise<ScoreTemplateResponse> {
     if (context.request.args.length !== 3) {
       throw fittingError(
@@ -352,7 +354,7 @@ export class BrowserManifoldFitting {
     return { template: name, namespace, steering, contexts };
   }
 
-  private async fit(context: BrowserManifoldFittingContext): Promise<unknown> {
+  private async fit<P>(context: BrowserManifoldFittingContext<P>): Promise<unknown> {
     if (context.request.args.length !== 3) {
       throw fittingError("INVALID_FIT_REQUEST", "Browser manifold fitting expects namespace, name, and options");
     }
@@ -492,7 +494,7 @@ export class BrowserManifoldFitting {
     );
   }
 
-  private async generate(context: BrowserManifoldFittingContext): Promise<unknown> {
+  private async generate<P>(context: BrowserManifoldFittingContext<P>): Promise<unknown> {
     if (context.request.args.length !== 1) {
       throw fittingError("INVALID_GENERATE_REQUEST", "Browser manifold generation expects one request body");
     }
@@ -566,7 +568,7 @@ export class BrowserManifoldFitting {
     );
   }
 
-  private async extract(context: BrowserManifoldFittingContext): Promise<unknown> {
+  private async extract<P>(context: BrowserManifoldFittingContext<P>): Promise<unknown> {
     if (
       context.request.args.length < 1 || context.request.args.length > 2 ||
       context.request.args[1] !== undefined && context.request.args[1] !== "default"
@@ -697,13 +699,13 @@ export class BrowserManifoldFitting {
     return { done: true, canonical: registryName, profile };
   }
 
-  private async generateCorpus(
+  private async generateCorpus<P>(
     concept: string,
     kind: "abstract" | "concrete" | "custom",
     customSystem: string | null,
     explicitRole: string | undefined,
     samplesPerPrompt: number,
-    context: BrowserManifoldFittingContext,
+    context: BrowserManifoldFittingContext<P>,
   ): Promise<string[]> {
     const conceptHuman = concept.replaceAll("_", " ");
     const system = `${LENGTH_DIRECTIVE} ${conceptSystem(conceptHuman, kind, customSystem)}`;
@@ -742,9 +744,9 @@ export class BrowserManifoldFitting {
     return responses;
   }
 
-  private async publishDiscover(
+  private async publishDiscover<P>(
     manifold: BrowserMergedDiscoverManifold,
-    context: BrowserManifoldFittingContext,
+    context: BrowserManifoldFittingContext<P>,
   ): Promise<void> {
     context.signal.throwIfAborted();
     const archive = await this.dependencies.buildDiscoverPack(manifold, this.producerVersion);
@@ -783,12 +785,12 @@ export class BrowserManifoldFitting {
     ));
   }
 
-  private async profileForInstalled(
+  private async profileForInstalled<P>(
     namespace: string,
     name: string,
     storedName: string,
     registryName: string,
-    context: BrowserManifoldFittingContext,
+    context: BrowserManifoldFittingContext<P>,
     sae: BrowserSaeFitIdentity | null,
   ): Promise<VectorInfo | null> {
     const archive = await this.artifacts.request({
