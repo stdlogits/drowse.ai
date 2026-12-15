@@ -16,6 +16,35 @@ export interface RuntimeOwnership {
 
 export const HOSTED_DESTRUCTIVE_LOCK = "drowse-hosted-destructive-v1";
 
+/** Held by the tab that owns the GPU runtime, from before a model load until it unloads. Every
+ *  hosted build has used this name. */
+export const GPU_RUNTIME_LOCK = "drowse-webgpu-runtime";
+
+/**
+ * Runs `operation` only while this origin is idle: the destructive lock is free (no download,
+ * deletion, clear or artifact request in any tab holds it, shared or exclusive) and no tab holds
+ * the GPU runtime (none has a model loaded or loading, so none is reading model files). It takes
+ * the destructive lock exclusively for the operation and never waits for it: when either is busy,
+ * or the Web Locks API cannot answer, it returns false without running.
+ */
+export async function withIdleHostedDestructiveLock(
+  operation: () => Promise<unknown>,
+): Promise<boolean> {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (typeof locks?.request !== "function" || typeof locks.query !== "function") return false;
+  return locks.request(
+    HOSTED_DESTRUCTIVE_LOCK,
+    { mode: "exclusive", ifAvailable: true },
+    async (lock) => {
+      if (!lock) return false;
+      const { held = [], pending = [] } = await locks.query();
+      if ([...held, ...pending].some((entry) => entry.name === GPU_RUNTIME_LOCK)) return false;
+      await operation();
+      return true;
+    },
+  );
+}
+
 export function withHostedDestructiveLock<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
@@ -67,7 +96,7 @@ export class GpuRuntimeOwnership implements RuntimeOwnership {
   private acquisitionController: AbortController | null = null;
 
   constructor(options: RuntimeOwnershipOptions = {}) {
-    this.lockName = options.lockName ?? "drowse-webgpu-runtime";
+    this.lockName = options.lockName ?? GPU_RUNTIME_LOCK;
     this.takeoverTimeoutMs = options.takeoverTimeoutMs ?? 10_000;
     this.onTakeoverRequest = options.onTakeoverRequest ?? (() => true);
     this.channel = new BroadcastChannel(options.channelName ?? "drowse-runtime-ownership");

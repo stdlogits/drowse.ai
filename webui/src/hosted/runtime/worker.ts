@@ -46,7 +46,8 @@ import {
   type ContentAddressedStore,
 } from "./contentStore";
 import { HOSTED_DISTRIBUTION_CONFIG } from "./distributionConfig";
-import { withHostedDestructiveSharedLock } from "./ownership";
+import { withHostedDestructiveSharedLock, withIdleHostedDestructiveLock } from "./ownership";
+import { reclaimRetiredContent } from "./contentReclamation";
 import { randomUuid } from "./randomId";
 import {
   ArtifactDownloadError,
@@ -193,6 +194,9 @@ export interface HostedRuntimeWorkerDependencies {
   sessionPersistence?: SessionCoordinatorPersistencePort;
   sessionCoordinatorFactory?: SessionCoordinatorFactory;
   clearRuntimeStorage?: () => Promise<void>;
+  /** Runs the content store's catalog reconciliation only while the origin is idle; returns
+   *  whether it ran (withIdleHostedDestructiveLock by default). */
+  runWhenContentIdle?: (operation: () => Promise<unknown>) => Promise<boolean>;
 }
 
 export class HostedRuntimeWorker {
@@ -209,6 +213,7 @@ export class HostedRuntimeWorker {
   private readonly sessionPersistence: SessionCoordinatorPersistencePort;
   private readonly sessionCoordinatorFactory: SessionCoordinatorFactory;
   private readonly clearRuntimeStorage: () => Promise<void>;
+  private readonly runWhenContentIdle: (operation: () => Promise<unknown>) => Promise<boolean>;
   private acceptedCatalog: VerifiedCatalog | null = null;
   /** On-demand pack files are fetched one at a time: each fetch rewrites its pack's install
    *  record from the record it reads, so two at once would drop one's object from the record. */
@@ -281,6 +286,7 @@ export class HostedRuntimeWorker {
         new BrowserSessionCoordinator(persistence, execute, options)
     );
     this.clearRuntimeStorage = dependencies.clearRuntimeStorage ?? clearOwnedRuntimeStorage;
+    this.runWhenContentIdle = dependencies.runWhenContentIdle ?? withIdleHostedDestructiveLock;
     this.scope.addEventListener("message", (event) => {
       if (!validRequest(event.data)) {
         const requestId = requestIdFrom(event.data);
@@ -464,6 +470,7 @@ export class HostedRuntimeWorker {
           );
           this.acceptedCatalog = catalog;
           await this.ensureContentStore();
+          await this.reclaimContentOutsideCatalog(catalog);
           await this.patchPersistedState(request.requestId);
           this.success(request.requestId, catalog);
           return;
@@ -2411,6 +2418,26 @@ export class HostedRuntimeWorker {
     }
   }
 
+  /** Keeps the content store to what the accepted catalog lists (contentReclamation.ts), before
+   *  the shell reads the installs. It waits for nothing: with a model loaded or loading here or in
+   *  another tab, or a download, deletion or clear under way anywhere, it is skipped, and the next
+   *  catalog acceptance (the next page load) tries again; a failure is logged and leaves the
+   *  catalog accepted. */
+  private async reclaimContentOutsideCatalog(catalog: VerifiedCatalog): Promise<void> {
+    if (
+      this.backendLoaded || this.activeBackendLoadController !== null ||
+      this.admittedDownloadRequestId !== null || this.activeDownloadSettled !== null
+    ) return;
+    try {
+      await this.runWhenContentIdle(() => reclaimRetiredContent(this.contentStore, catalog));
+    } catch (error) {
+      console.warn(
+        "Drowse could not reclaim storage the current catalog no longer lists; it will try again when the catalog is next accepted.",
+        error,
+      );
+    }
+  }
+
   private async loadModelBackend(
     request: Omit<BrowserModelLoadRequest, "signal" | "prefillChunkSize" | "legacyRuntimeIdentitySha256">,
   ): Promise<BrowserModelLoadResult> {
@@ -3342,10 +3369,12 @@ function operationState(
 }
 
 /** The model installs the accepted catalog still describes. A later catalog that rebuilds a
- *  variant's library or core (a hook ABI bump does both) leaves the old install stale: it is not
- *  listed, so the shell downloads the variant again (stored objects are reused) rather than adding
- *  packs bound to the new runtime onto it. Without a catalog, or for a variant the catalog no
- *  longer lists, the install stands, as a pack's does. */
+ *  variant's core or weights leaves the old install stale: it is not listed, so the shell
+ *  downloads the variant again (stored objects are reused) rather than adding packs bound to the
+ *  new model onto it. Catalog acceptance keeps installs to the catalog's closures
+ *  (reclaimContentOutsideCatalog), so an install holding more than the catalog lists is narrowed
+ *  there; until that has run, without a catalog, or for a variant the catalog no longer lists, the
+ *  install stands, as a pack's does. */
 function modelInstallIds(
   installs: import("./contentStore").InstalledContentRecord[],
   catalog: VerifiedCatalog | null,

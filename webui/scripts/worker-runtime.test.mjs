@@ -329,8 +329,13 @@ try {
           }
           return removed.objectHashes;
         },
-        async collectGarbage() {
-          return overrides.collectGarbage ? overrides.collectGarbage() : [];
+        async registerInstall(record) {
+          const index = installs.findIndex((install) => install.id === record.id);
+          if (index >= 0) installs.splice(index, 1, structuredClone(record));
+          else installs.push(structuredClone(record));
+        },
+        async collectGarbage(options) {
+          return overrides.collectGarbage ? overrides.collectGarbage(options) : [];
         },
         async clear() {
           selectedModelVariantId = null;
@@ -397,6 +402,7 @@ try {
         async close() {},
       })),
       clearRuntimeStorage: overrides.clearRuntimeStorage ?? (async () => {}),
+      runWhenContentIdle: overrides.runWhenContentIdle ?? (async () => false),
     });
     return Object.assign(scope, {
       installs,
@@ -1073,6 +1079,129 @@ try {
     assert.equal((await response(scope, "stale-model-catalog")).ok, true);
     assert.deepEqual(status().installedModelVariantIds, []);
     assert.equal(status().selectedModelVariantId, null);
+  });
+
+  test("catalog acceptance keeps installs to what the catalog lists and collects the rest", async () => {
+    // The switch to melatonin: a q4 install holds its TVM library and MLC-only files beside the
+    // weights the new catalog still lists, a retired q0f32 variant and units pack are not listed.
+    const optionalPack = {
+      id: "smollm2-rlens-current",
+      kind: "jlens",
+      displayName: "SmolLM2 R lens",
+      ...optionalPackProvenance,
+      bytes: 64,
+      required: false,
+      modelIdentitySha256: variant.modelIdentitySha256,
+      compatibleContextBindingSha256: [variant.contextProfiles[0].bindingSha256],
+      files: [{
+        path: "packs/rlens.safetensors",
+        role: "instrument",
+        url: variant.files[0].url.replace("weights/params.bin", "packs/rlens.safetensors"),
+        revision: variant.files[0].revision,
+        bytes: 64,
+        sha256: "e".repeat(64),
+      }],
+    };
+    const packCatalog = structuredClone(verifiedCatalog);
+    packCatalog.document.models[0].variants[0].packs.push(optionalPack);
+    const current = [
+      ...variant.files,
+      ...variant.packs.find((pack) => pack.kind === "core").files,
+    ].map((file) => file.sha256);
+    const library = "d".repeat(64);
+    const retiredWeights = "c".repeat(64);
+    const strayLayer = "b".repeat(64);
+    const collections = [];
+    const idleRuns = [];
+    const scope = harness({
+      async download() { throw new Error("no download expected"); },
+      async downloadPack() { throw new Error("no download expected"); },
+      cancel() { return false; },
+    }, {
+      catalog: packCatalog,
+      selectedModelVariantId: "retired-q0f32",
+      installs: [
+        { id: variant.id, kind: "model", objectHashes: [...current, library], installedAt: 1 },
+        { id: "retired-q0f32", kind: "model", objectHashes: [retiredWeights, current[0]], installedAt: 2 },
+        { id: optionalPack.id, kind: "pack", objectHashes: [optionalPack.files[0].sha256, strayLayer], installedAt: 3 },
+        { id: "retired-units", kind: "pack", objectHashes: ["a".repeat(64)], installedAt: 4 },
+      ],
+      collectGarbage(options) {
+        collections.push(options);
+        return [library, retiredWeights];
+      },
+      async runWhenContentIdle(operation) {
+        idleRuns.push("ran");
+        await operation();
+        return true;
+      },
+    });
+    const status = () => scope.messages.findLast(
+      (message) => message.kind === "event" && message.event === "status",
+    ).payload;
+    await prepareCapabilities(scope);
+    scope.send(request("reclaim-catalog", "catalog", {}));
+    assert.equal((await response(scope, "reclaim-catalog")).ok, true);
+    assert.deepEqual(idleRuns, ["ran"]);
+    assert.deepEqual(
+      scope.installs.map(({ id, objectHashes }) => ({ id, objectHashes: [...objectHashes].sort() })),
+      [
+        { id: variant.id, objectHashes: [...current].sort() },
+        { id: optionalPack.id, objectHashes: [optionalPack.files[0].sha256] },
+      ],
+    );
+    // The narrowed install is the catalog's again: no download, it loads as it is.
+    assert.deepEqual(status().installedModelVariantIds, [variant.id]);
+    assert.deepEqual(status().installedPackIds, [optionalPack.id]);
+    assert.equal(status().selectedModelVariantId, null);
+    assert.equal(collections.length, 1);
+    const owners = new Map(collections[0].validPartialOwners.map((owner) => [`${owner.kind}:${owner.id}`, owner.objectHashes]));
+    assert.deepEqual([...owners.get(`model:${variant.id}`)].sort(), [...current].sort());
+    assert.deepEqual(owners.get(`pack:${optionalPack.id}`), [optionalPack.files[0].sha256]);
+    assert.equal(owners.has("model:retired-q0f32"), false);
+  });
+
+  test("catalog acceptance leaves the content store alone when it is busy and survives a failed pass", async () => {
+    const retired = { id: "retired-q0f32", kind: "model", objectHashes: ["c".repeat(64)], installedAt: 2 };
+    const installs = [{
+      id: variant.id,
+      kind: "model",
+      objectHashes: [...variant.files, ...variant.packs.find((pack) => pack.kind === "core").files]
+        .map((file) => file.sha256),
+      installedAt: 1,
+    }, retired];
+    const busy = harness({
+      async download() { throw new Error("no download expected"); },
+      async downloadPack() { throw new Error("no download expected"); },
+      cancel() { return false; },
+    }, { installs, async runWhenContentIdle() { return false; } });
+    await prepareCapabilities(busy);
+    busy.send(request("busy-catalog", "catalog", {}));
+    assert.equal((await response(busy, "busy-catalog")).ok, true);
+    assert.deepEqual(busy.installs.map(({ id }) => id), [variant.id, retired.id]);
+
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => warnings.push(args);
+    try {
+      const failing = harness({
+        async download() { throw new Error("no download expected"); },
+        async downloadPack() { throw new Error("no download expected"); },
+        cancel() { return false; },
+      }, {
+        installs,
+        collectGarbage() { throw new Error("storage refused"); },
+        async runWhenContentIdle(operation) { await operation(); return true; },
+      });
+      await prepareCapabilities(failing);
+      failing.send(request("failing-catalog", "catalog", {}));
+      const accepted = await response(failing, "failing-catalog");
+      assert.equal(accepted.ok, true);
+      assert.equal(warnings.length, 1);
+      assert.match(String(warnings[0][0]), /could not reclaim storage/);
+    } finally {
+      console.warn = originalWarn;
+    }
   });
 
   test("worker cancellation during optional-pack preflight never starts a download", async () => {

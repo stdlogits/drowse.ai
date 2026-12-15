@@ -361,6 +361,113 @@ try {
   assert.equal(merged.revived, false);
   await mergeContext.close();
   console.log("content-store install merges keep concurrently fetched pack layers");
+
+  // Catalog acceptance after the switch to melatonin: the q4 install keeps the weights, manifest,
+  // tokenizer and core pack the new catalog lists and drops its TVM library and MLC-only files;
+  // the retired q0f32 install and an unlisted pack go; an object a kept install shares stays; a
+  // partial download the catalog no longer owns goes and one it owns stays. It runs only while no
+  // tab holds the GPU runtime or the destructive lock.
+  const reclaimContext = await browser.newContext();
+  const reclaimPage = await reclaimContext.newPage();
+  await reclaimPage.goto(origin, { waitUntil: "domcontentloaded" });
+  const reclaimed = await reclaimPage.evaluate(async () => {
+    const { BrowserContentStore } = await import("/src/hosted/runtime/contentStore.ts");
+    const { reclaimRetiredContent } = await import("/src/hosted/runtime/contentReclamation.ts");
+    const { withIdleHostedDestructiveLock, GPU_RUNTIME_LOCK, HOSTED_DESTRUCTIVE_LOCK } =
+      await import("/src/hosted/runtime/ownership.ts");
+    const store = new BrowserContentStore();
+    await store.initialize();
+    const hex = (value) => [...new Uint8Array(value)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    let seed = 30;
+    const put = async (name, { verified = true, owner = { id: "fixture", kind: "model" } } = {}) => {
+      const bytes = Uint8Array.of(seed++, seed++, seed++);
+      const sha256 = hex(await crypto.subtle.digest("SHA-256", bytes));
+      await store.beginPartial({
+        sha256, expectedBytes: bytes.byteLength, url: `https://example.invalid/${name}`,
+        revision: "a".repeat(40), etag: null,
+        partialOwners: [{ ...owner, catalogSequence: 12 }],
+      });
+      const writer = await store.openWrite(sha256, 0);
+      await writer.write(verified ? bytes : bytes.slice(0, 1));
+      await writer.checkpoint();
+      if (verified) await store.commitVerified(sha256, sha256, bytes.byteLength);
+      return sha256;
+    };
+    const h = {};
+    for (const name of [
+      "params_shard_0.bin", "params_shard_1.bin", "tensor-cache.json", "mlc-chat-config.json",
+      "tokenizer.json", "model.wasm", "vocab.json", "drowse-build.json", "core.drowse",
+      "q0f32-params_shard_0.bin", "q0f32-core.drowse", "rlens-a", "rlens-b", "units-a",
+    ]) h[name] = await put(name);
+    h["rlens-partial"] = await put("rlens-partial", { verified: false, owner: { id: "q4-rlens", kind: "pack" } });
+    h["q0f32-partial"] = await put("q0f32-partial", { verified: false, owner: { id: "q0f32", kind: "model" } });
+    const q4Current = ["params_shard_0.bin", "params_shard_1.bin", "tensor-cache.json",
+      "mlc-chat-config.json", "tokenizer.json", "core.drowse"].map((name) => h[name]);
+    await store.registerInstall({ id: "q4", kind: "model", installedAt: 1, objectHashes: [
+      ...q4Current, h["model.wasm"], h["vocab.json"], h["drowse-build.json"],
+    ] });
+    // The retired variant shares the tokenizer with the q4 one.
+    await store.registerInstall({ id: "q0f32", kind: "model", installedAt: 2, objectHashes: [
+      h["q0f32-params_shard_0.bin"], h["q0f32-core.drowse"], h["tokenizer.json"],
+    ] });
+    await store.registerInstall({ id: "q4-rlens", kind: "pack", installedAt: 3, objectHashes: [h["rlens-a"], h["rlens-b"]] });
+    await store.registerInstall({ id: "q4-units", kind: "pack", installedAt: 4, objectHashes: [h["units-a"]] });
+    const file = (name) => ({ path: name, sha256: h[name] });
+    const catalog = { document: { sequence: 13, models: [{ variants: [{
+      id: "q4",
+      files: ["params_shard_0.bin", "params_shard_1.bin", "tensor-cache.json", "mlc-chat-config.json", "tokenizer.json"].map(file),
+      packs: [
+        { id: "q4-core", kind: "core", required: true, files: [file("core.drowse")] },
+        { id: "q4-rlens", kind: "jlens", required: false, files: ["rlens-a", "rlens-b", "rlens-partial"].map(file) },
+      ],
+    }] }] } };
+    const snapshot = async () => ({
+      installs: Object.fromEntries((await store.listInstalls()).map((install) => [install.id, [...install.objectHashes].sort()])),
+      present: Object.fromEntries(await Promise.all(Object.entries(h).map(async ([name, sha256]) =>
+        [name, (await store.inspectObject(sha256)) !== null]))),
+    });
+    const before = await snapshot();
+    const hold = (name, mode) => {
+      let release;
+      let held;
+      const acquired = new Promise((resolve) => { held = resolve; });
+      const done = navigator.locks.request(name, { mode }, () => { held(); return new Promise((resolve) => { release = resolve; }); });
+      return acquired.then(() => async () => { release(); await done; });
+    };
+    let releaseLock = await hold(GPU_RUNTIME_LOCK, "exclusive");
+    const withModelLoaded = await withIdleHostedDestructiveLock(() => reclaimRetiredContent(store, catalog));
+    await releaseLock();
+    releaseLock = await hold(HOSTED_DESTRUCTIVE_LOCK, "shared");
+    const duringDownload = await withIdleHostedDestructiveLock(() => reclaimRetiredContent(store, catalog));
+    await releaseLock();
+    const untouched = await snapshot();
+    let result;
+    const idle = await withIdleHostedDestructiveLock(async () => {
+      result = await reclaimRetiredContent(store, catalog);
+    });
+    const after = await snapshot();
+    const again = await reclaimRetiredContent(store, catalog);
+    return { h, q4Current, before, untouched, withModelLoaded, duringDownload, idle, result, after, again };
+  });
+  assert.equal(reclaimed.withModelLoaded, false);
+  assert.equal(reclaimed.duringDownload, false);
+  assert.deepEqual(reclaimed.untouched, reclaimed.before);
+  assert.equal(reclaimed.idle, true);
+  assert.deepEqual(reclaimed.result.narrowed, ["q4"]);
+  assert.deepEqual(reclaimed.result.removed.sort(), ["q0f32", "q4-units"]);
+  assert.deepEqual(reclaimed.result.skipped, []);
+  assert.deepEqual(reclaimed.after.installs, {
+    q4: [...reclaimed.q4Current].sort(),
+    "q4-rlens": [reclaimed.h["rlens-a"], reclaimed.h["rlens-b"]].sort(),
+  });
+  const gone = ["model.wasm", "vocab.json", "drowse-build.json", "q0f32-params_shard_0.bin", "q0f32-core.drowse", "units-a", "q0f32-partial"];
+  for (const [name, present] of Object.entries(reclaimed.after.present)) {
+    assert.equal(present, !gone.includes(name), `${name} should ${gone.includes(name) ? "be reclaimed" : "stay"}`);
+  }
+  assert.deepEqual(reclaimed.result.collected.sort(), gone.map((name) => reclaimed.h[name]).sort());
+  assert.deepEqual(reclaimed.again, { narrowed: [], removed: [], skipped: [], collected: [] });
+  await reclaimContext.close();
+  console.log("catalog reconciliation reclaims retired MLC objects and keeps what the catalog lists");
 } finally {
   await browser?.close();
   await server.close();

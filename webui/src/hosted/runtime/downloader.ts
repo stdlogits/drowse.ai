@@ -1605,7 +1605,10 @@ function descriptorFor(
   };
 }
 
-function validPartialOwnersForCatalog(
+/** What a catalog owns in the content store, by install: each variant's model install (its files
+ *  and its required core pack's) and each optional pack's install (every file of the pack, layer
+ *  files fetched on demand included). Partial downloads and installs are kept to these closures. */
+export function validPartialOwnersForCatalog(
   catalog: VerifiedCatalog,
 ): ValidPartialOwner[] {
   const owners: ValidPartialOwner[] = [];
