@@ -21,7 +21,8 @@ import { loadSaeDescription } from "@stdlogits/drowse/webui/lib/saeDescriptions"
 import { UnsupportedBlockError } from "./modelBackend";
 import { isUnitsServiceMethod, type BrowserUnitsService, type UnitsPackSource } from "./units/unitsService";
 import { compilerUnitsPackSource } from "./units/packSource";
-import { DEFAULT_LENS_BAND, type LensBand } from "./units/lensReads";
+import { DEFAULT_LENS_BAND, LensNotFittedError, type LensBand } from "./units/lensReads";
+import { noLensText } from "./units/referenceContext";
 
 type TokenLookup = (
   nodeId: string,
@@ -587,7 +588,15 @@ export class BrowserInstrumentRuntime {
     const nodeId = nonemptyString(args[1], "node id");
     const rawIndex = nonnegativeInteger(args[2], "raw token index");
     const options = tokenReadoutOptions(args[3]);
-    replayLayersForFamily(family, options, this.compiler.instrumentDescriptor().jlens?.layers ?? []);
+    // Native's order: the request's own shape, then whether the family's instrument is installed
+    // (`LensNotFittedError`, `SaeNotLoadedError`: 404), then the layers against the fitted lens.
+    const descriptor = this.compiler.instrumentDescriptor();
+    if (family === "sae" && options.layers !== undefined) replayLayersForFamily(family, options, []);
+    if (family === "lens" && descriptor.jlens === null) {
+      throw new LensNotFittedError(noLensText("R", this.compiler.sessionModelId()));
+    }
+    if (family === "sae" && descriptor.sae === null) throw saeNotLoaded(this.compiler.sessionModelId());
+    replayLayersForFamily(family, options, descriptor.jlens?.layers ?? []);
     const captured = lookup(nodeId, rawIndex);
     const changesCapture = options.steered === false ||
       options.topK !== undefined ||
@@ -902,6 +911,14 @@ function nullableString(value: unknown, label: string): string | null {
 
 /** Lens and SAE live readouts (and their token readouts) need resident lens and SAE matrices on
  *  the device, which the melatonin backend does not hold yet. */
+/** Native `SaeNotLoadedError` (404): no SAE is resident for the session. */
+function saeNotLoaded(modelId: string): Error & { code: string; status: number; recoverable: boolean } {
+  return Object.assign(
+    new Error(`no SAE is installed for ${modelId} (install the model's SAE pack)`),
+    { name: "SaeNotLoadedError", code: "SaeNotLoadedError", status: 404, recoverable: true },
+  );
+}
+
 function liveReadoutUnavailable(): Error & { code: string; status: number; recoverable: boolean } {
   return Object.assign(
     new Error("live lens and SAE readouts do not run on the melatonin engine yet"),

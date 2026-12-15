@@ -1122,6 +1122,27 @@ try {
   }
   assert.equal(exactReplayEngine.plans.length, 0);
   assert.deepEqual(replayLive, { geometry: false, lens: false, sae: false });
+  // Without the family's pack a readout answers native's not-installed refusal (404) before it
+  // looks at layers: no R lens is `LensNotFittedError`, no SAE `SaeNotLoadedError`.
+  {
+    const bare = new BrowserInstrumentRuntime({
+      ...replayCompiler,
+      instrumentDescriptor: () => ({ jlens: null, sae: null }),
+      sessionModelId: () => "qwen35-2b-base",
+    });
+    for (const [family, options, code, text] of [
+      ["lens", { topK: 1, layers: "all" }, "LensNotFittedError", "no R-family lens is selected for qwen35-2b-base"],
+      ["lens", {}, "LensNotFittedError", "install the model's R lens pack"],
+      ["sae", { topK: 1 }, "SaeNotLoadedError", "no SAE is installed for qwen35-2b-base"],
+    ]) {
+      await assert.rejects(Promise.resolve().then(() => bare.request({
+        service: "instruments", method: "tokenReadout", args: [family, branchA.id, 0, options],
+      }, () => null)), (error) => error.code === code && error.status === 404 && error.message.includes(text));
+    }
+    await assert.rejects(Promise.resolve().then(() => bare.request({
+      service: "instruments", method: "tokenReadout", args: ["sae", branchA.id, 0, { layers: "1" }],
+    }, () => null)), (error) => error.code === "INVALID_INSTRUMENT_REQUEST");
+  }
 
   const joint = await exactReplayRuntime.request({
     service: "tree", method: "jointLogprobs", args: [branchA.id, branchB.id],
