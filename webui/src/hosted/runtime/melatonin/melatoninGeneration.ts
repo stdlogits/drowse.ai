@@ -51,8 +51,8 @@ export interface CompiledMelatoninSteering {
   readonly gates: SteeringGateBindings;
   activeRole?: string | null;
   steeringExpression?: string;
-  steeringParts?: unknown[];
-  steeringTerms?: unknown[];
+  steeringParts?: readonly unknown[];
+  steeringTerms?: readonly unknown[];
   steeringDepth?: number;
 }
 

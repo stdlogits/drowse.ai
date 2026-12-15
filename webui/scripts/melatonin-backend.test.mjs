@@ -1,0 +1,229 @@
+// The melatonin backend over a scripted runtime: load builds the loom session from the runtime's
+// capabilities and the core pack compiler, a submit generates through the host loop with the
+// expression compiled on drowse-core and its unit gates bound once per program, the stop flag
+// cancels, and the members melatonin does not serve yet refuse in their own words.
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { createServer } from "vite";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const server = await createServer({
+  root,
+  configFile: false,
+  appType: "custom",
+  logLevel: "silent",
+  server: { middlewareMode: true, watch: null },
+});
+
+// Token 0 is "a", 1 is "b", 2 is EOS.
+const TEXT = ["a", "b", ""];
+const EOS = 2;
+
+class ScriptedRuntime {
+  constructor({ answer = [0, 1, EOS], gate = null } = {}) {
+    this.answer = answer;
+    this.vocabSize = TEXT.length;
+    this.maxSequence = 64;
+    this.prefillChunkSize = 4;
+    this.stopTokenIds = new Set([EOS]);
+    this.specialTokenIds = [EOS];
+    this.baseModel = false;
+    this.forwards = [];
+    this.prepared = [];
+    this.boundGates = [];
+    this.freed = false;
+    this.gate = gate;
+    this.onForward = null;
+  }
+  renderPrompt(plan) {
+    const text = plan.input.kind === "raw" ? plan.input.prompt : plan.input.messages.map((m) => m.content).join("");
+    return { ids: [...text].map(() => 0), thinking: false };
+  }
+  stopStrings(_plan, stop) { return [...stop]; }
+  decode(ids) { return ids.map((id) => TEXT[id]).join(""); }
+  tokenize(text) { return [...text].map(() => 0); }
+  resetSession() { this.decodeStep = 0; }
+  async forward(ids, hooks, logits) {
+    this.forwards.push({ ids: [...ids], logits, hooks });
+    await this.onForward?.(this.forwards.length);
+    if (logits === "none") return { logits: null, reads: {} };
+    const out = new Float32Array(TEXT.length).fill(-8);
+    out[this.answer[Math.min(this.decodeStep, this.answer.length - 1)]] = 8;
+    this.decodeStep += 1;
+    return { logits: out, reads: {} };
+  }
+  async prepareSteering(compiled) {
+    if (compiled.program === null) return null;
+    this.prepared.push(compiled);
+    return { hooks: { compiled }, hasGates: false, reset() {}, begin() { return new Uint8Array(); }, async score() { return new Map(); }, free() {} };
+  }
+  capabilities(baseModel) {
+    return {
+      positionSpans: false, topK: true, forcedReplay: false, replayScoring: false, tokenizer: true,
+      namedRoles: false, userSeatGeneration: false, sceneStitching: false, baseModel,
+      defaultUserRole: null, defaultAssistantRole: null,
+    };
+  }
+  thinkingProfile() { return null; }
+  async unitGates(specs) {
+    this.boundGates.push([...specs.keys()]);
+    return new Map([...specs.keys()].map((name) => [name, { value: () => 0 }]));
+  }
+  free() { this.freed = true; }
+}
+
+/** A compiler whose programs are drowse-core's, on a 2-layer, 4-wide toy model. */
+function scriptedCompiler(core) {
+  const compiled = [];
+  const means = { 0: new Float32Array(4), 1: new Float32Array(4) };
+  const factors = new core.WhitenerFactors();
+  const eye = new Float64Array(16);
+  for (let i = 0; i < 4; i += 1) eye[i * 4 + i] = 1;
+  for (const layer of [0, 1]) factors.addLayer(layer, means[layer], eye, new Float64Array(4).fill(1), 1e-3);
+  const whitener = factors.finish();
+  const cache = new Map();
+  return {
+    compiled,
+    compileMelatonin(expression) {
+      compiled.push(expression);
+      if (cache.has(expression)) return cache.get(expression);
+      const composer = new core.Composer(2, means, whitener);
+      composer.addVector("x", { 0: Float32Array.from([1, 0, 0, 0]) }, 0.5, {});
+      const steering = {
+        program: composer.finish(),
+        unitGates: new Map([["neuron/L1n0", { unit: { kind: "neuron", layer: 1, index: 0 }, scale: [1, 1] }]]),
+        residualGates: new Map(),
+        activeRole: null,
+        steeringExpression: expression.replace(/\s+/gu, " ").trim(),
+        steeringParts: [],
+        steeringTerms: [],
+        steeringDepth: 2,
+      };
+      cache.set(expression, steering);
+      return steering;
+    },
+    steeringDelta: (parent, child) => `${parent ?? "none"}->${child ?? "none"}`,
+    steeringManifolds: () => [],
+  };
+}
+
+function loadRequest(overrides = {}) {
+  return {
+    model: { id: "fixture-model", displayName: "Fixture", description: "fixture", sourceUrl: "https://example.test/model", license: "Apache-2.0", languages: ["en"], variants: [] },
+    variant: { id: "fixture-f16", thinkingProfile: null, runtimeIdentity: { quantization: "f16" } },
+    requiredCorePack: { id: "fixture-core" },
+    contextTokens: 64,
+    adapter: {},
+    artifacts: [],
+    optionalPacks: [],
+    activationSpool: {},
+    signal: new AbortController().signal,
+    onDeviceLost() {},
+    ...overrides,
+  };
+}
+
+const service = (name, method, args = []) => ({ service: name, method, args });
+
+try {
+  const { MelatoninBackend } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/melatoninBackend.ts");
+  const { loadDrowseCore } = await server.ssrLoadModule("/src/hosted/runtime/drowseCore.ts");
+  const core = await loadDrowseCore();
+
+  const runtime = new ScriptedRuntime();
+  const compiler = scriptedCompiler(core);
+  const progress = [];
+  const backend = new MelatoninBackend({
+    drowseVersion: "0.0.0-test",
+    compilerFor: async () => compiler,
+    loadRuntime: async () => runtime,
+    now: () => 1_000,
+  });
+  const request = loadRequest({ onProgress: (event) => progress.push(event.data.phase) });
+  assert.deepEqual(await backend.load(request), { prefillTokensPerSecond: null, decodeTokensPerSecond: null });
+  assert.deepEqual(progress, ["runtime_loading", "runtime_ready", "core_pack_preparing", "core_pack_ready"]);
+
+  const session = await backend.request(service("sessions", "get", ["default"]), () => {}, new AbortController().signal);
+  assert.equal(session.model_id, "fixture-model");
+  assert.equal(session.supports_thinking, false);
+  assert.equal(session.is_base_model, false);
+  assert.equal(session.role_substitution_supported, false);
+
+  // A steered submit: compiled once, gates bound once, the program reaches the host loop.
+  const events = [];
+  const performance = await backend.generate(
+    { type: "submit", text: "hi", authored_role: "user", generated_role: "assistant", steering: "0.5  x", sampling: { temperature: 0, max_tokens: 8 } },
+    (event) => events.push(event),
+  );
+  assert.ok(performance.decodeTokensPerSecond === null || performance.decodeTokensPerSecond > 0);
+  assert.deepEqual(events.filter((event) => event.type === "token").map((event) => event.data?.text ?? event.text), ["a", "b"]);
+  assert.equal(events.at(-1).type, "done");
+  assert.ok(compiler.compiled.includes("0.5  x"));
+  assert.deepEqual(runtime.boundGates, [["neuron/L1n0"]]);
+  assert.equal(runtime.prepared.length, 1);
+  assert.equal(runtime.prepared[0].steeringExpression, "0.5 x");
+  assert.ok(runtime.prepared[0].gates.units.has("neuron/L1n0"));
+  const tree = await backend.request(service("tree", "get"), () => {}, new AbortController().signal);
+  assert.equal(tree.nodes.at(-1).text, "ab");
+  assert.equal(tree.nodes.at(-1).recipe.steering, "0.5 x");
+
+  // The same expression again binds nothing new (the compiler answers the same program).
+  await backend.generate(
+    { type: "submit", text: "again", authored_role: "user", generated_role: "assistant", steering: "0.5  x", sampling: { temperature: 0, max_tokens: 8 } },
+    () => {},
+  );
+  assert.deepEqual(runtime.boundGates, [["neuron/L1n0"]]);
+
+  // An unsteered submit prepares nothing.
+  const preparedBefore = runtime.prepared.length;
+  await backend.generate(
+    { type: "submit", text: "plain", authored_role: "user", generated_role: "assistant", sampling: { temperature: 0, max_tokens: 8 } },
+    () => {},
+  );
+  assert.equal(runtime.prepared.length, preparedBefore);
+
+  // A user stop mid-decode cancels the generation.
+  const stopping = new ScriptedRuntime({ answer: [0, 0, 0, 0, 0, 0, 0, 0] });
+  const stopBackend = new MelatoninBackend({ drowseVersion: "0.0.0-test", compilerFor: async () => compiler, loadRuntime: async () => stopping });
+  await stopBackend.load(loadRequest());
+  stopping.onForward = async (count) => { if (count === 3) await stopBackend.stop("user"); };
+  const stopEvents = [];
+  await stopBackend.generate(
+    { type: "submit", text: "go", authored_role: "user", generated_role: "assistant", sampling: { temperature: 0, max_tokens: 8 } },
+    (event) => stopEvents.push(event),
+  ).catch(() => undefined);
+  assert.ok(stopping.forwards.length < 8, "the stop ends the decode");
+
+  // What melatonin does not serve yet refuses.
+  await assert.rejects(
+    backend.request(service("manifolds", "fit", []), () => {}, new AbortController().signal),
+    (error) => error.code === "FITTING_UNAVAILABLE" && error.status === 422,
+  );
+  assert.equal(backend.blockSites().capabilities(), null);
+  await assert.rejects(
+    backend.blockSites().residentHeadGrams({}),
+    (error) => error.status === 422 && /block-sites surface does not run on melatonin yet/u.test(error.message),
+  );
+
+  // Unloading frees the runtime; the session is gone.
+  await backend.unload();
+  assert.equal(runtime.freed, true);
+  await assert.rejects(
+    backend.request(service("sessions", "get", ["default"]), () => {}, new AbortController().signal),
+    (error) => error.code === "MODEL_NOT_LOADED",
+  );
+
+  // A failing compiler load frees the runtime it loaded.
+  const orphan = new ScriptedRuntime();
+  const failing = new MelatoninBackend({
+    drowseVersion: "0.0.0-test",
+    compilerFor: async () => { throw Object.assign(new Error("no core pack"), { code: "CORE_PACK_MISSING" }); },
+    loadRuntime: async () => orphan,
+  });
+  await assert.rejects(failing.load(loadRequest()), (error) => error.code === "CORE_PACK_MISSING");
+  assert.equal(orphan.freed, true);
+
+  console.log("melatonin backend: ok");
+} finally {
+  await server.close();
+}

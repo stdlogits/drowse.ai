@@ -39,7 +39,7 @@ import {
   type UnitGatePort,
 } from "./steering";
 import type { UnitRef } from "../units/unitReader";
-import type { WebLlmRuntimeCapabilities } from "../webLlmGeneration";
+import type { WebLlmRuntimeCapabilities, WebLlmThinkingProfile } from "../webLlmGeneration";
 
 /** The weight formats a melatonin variant names in its identity. */
 export const MELATONIN_WEIGHT_FORMATS = ["safetensors-f16", "mlc-q4f32_1"] as const;
@@ -309,6 +309,19 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
 
   tokenize(text: string): number[] {
     return this.tokenizer.encode(text);
+  }
+
+  /** The family's think pair (its grammar's `think_open`/`think_close`), or null for a family
+   *  that does not think. A generation starts in the state its rendered prompt ends in. */
+  thinkingProfile(): WebLlmThinkingProfile | null {
+    if (this.promptFormat?.kind !== "grammar") return null;
+    const { think_open: start, think_close: end } = this.promptFormat.grammar;
+    if (start == null || end == null) return null;
+    const ids = (text: string) => {
+      const id = this.settings.addedTokens.get(text);
+      return id === undefined ? this.tokenizer.encode(text) : [id];
+    };
+    return { start, end, startTokenIds: ids(start), endTokenIds: ids(end), startsInThinking: false };
   }
 
   decode(tokenIds: readonly number[]): string {
