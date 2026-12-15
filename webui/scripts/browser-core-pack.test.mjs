@@ -3181,6 +3181,29 @@ try {
     assert.equal(compiler.compileMelatonin("").program, null);
   });
 
+  test("composes curved manifold terms for melatonin as drowse-core's curved kernel", async () => {
+    const { request } = await fixture({ withWhitener: true, curved: true });
+    const compiler = await BrowserFeasibilityCorePackCompiler.load(request);
+    const expression = "0.1 local/demo%alert";
+    const structured = compiler.compile(expression);
+    const steering = compiler.compileMelatonin(expression);
+    assert.deepEqual(steering.steeringTerms, structured.steeringTerms);
+    const wire = steering.program.toMelatoninWire({ dModel: 2, layers: [{ headDim: 0 }, { headDim: 0 }] });
+    try {
+      const payload = JSON.parse(wire.json);
+      const curved = payload.actions.filter((action) => action.op === "custom_wgsl");
+      // One curved write per fitted layer, each dispatched per row over its own foot slot.
+      assert.deepEqual(curved.map((action) => action.site).sort(), ["blocks.0.resid_post", "blocks.1.resid_post"]);
+      for (const action of curved) {
+        assert.equal(action.workgroups.kind, "per_row");
+        assert.ok(action.state_slot in payload.state_slots, `${action.state_slot} is declared`);
+      }
+      assert.equal(payload.actions.filter((action) => action.op === "add").length, 0);
+    } finally {
+      wire.free();
+    }
+  });
+
   test("binds melatonin gates on units and attached geometry probes", async () => {
     const { request } = await fixture({ withWhitener: true, withSecondManifold: true });
     const compiler = await BrowserFeasibilityCorePackCompiler.load(request);

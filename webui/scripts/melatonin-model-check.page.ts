@@ -4,7 +4,7 @@
 
 import { HttpRangeWeightSource } from "@stdlogits/melatonin";
 import { loadDrowseCore, type DrowseCore } from "../src/hosted/runtime/drowseCore";
-import type { Program, Whitener } from "@stdlogits/drowse/core";
+import type { ManifoldParts, Program, Whitener } from "@stdlogits/drowse/core";
 import {
   streamMelatoninGeneration,
   type CompiledMelatoninSteering,
@@ -22,7 +22,8 @@ type Control = {
 type Call =
   | { op: "init"; n_layers: number; means: Record<string, number[]>; whitener: number[] | null }
   | { op: "vector" | "ablation"; name: string; alpha?: number; coeff?: number; directions: Record<string, number[]>; control: Control; layers: number[] | "workspace" | null }
-  | { op: "unit"; name: string; coeff: number; control: Control; unit: { layer: number; point: "mlp.act" | "attn.z" | "mlp.experts"; start: number; stop: number; width: number; mean: number[]; expert: boolean } };
+  | { op: "unit"; name: string; coeff: number; control: Control; unit: { layer: number; point: "mlp.act" | "attn.z" | "mlp.experts"; start: number; stop: number; width: number; mean: number[]; expert: boolean } }
+  | { op: "manifold"; name: string; term: string | null; position: string | number[]; along: number; onto: number; control: Control; layers: number[] | "workspace" | null; manifold: ManifoldParts };
 
 interface ReferenceCase {
   id: string;
@@ -100,6 +101,10 @@ function buildProgram(core: DrowseCore, calls: Call[], whitener: Whitener | null
       composer.addAblation(call.name, call.directions, call.coeff!, { control: call.control, layers: call.layers });
     } else if (call.op === "unit") {
       composer.addUnit(call.name, call.unit, call.coeff, { control: call.control });
+    } else if (call.op === "manifold") {
+      composer.addManifold(call.name, core.Manifold.fromParts(call.manifold), call.position, call.along, {
+        onto: call.onto, control: call.control, layers: call.layers, term: call.term ?? undefined,
+      });
     }
   }
   return composer.finish();

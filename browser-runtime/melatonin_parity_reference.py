@@ -69,6 +69,13 @@ CASES = [
     # writes (drowse decision 12), so the gate sees the unablated activation.
     ("self-gated", "!neuron/L1n3@when:neuron/L1n3>=0.05 + !head/L2h0@when:head/L2h0>0.5 + 4 a@after:2"),
 ]
+#: Curved `%` writes on an authored three-node open curve (drowse's tests/melatonin fixture: a
+#: periodic loop sits near its cut locus on a small model and is ill-conditioned in both
+#: executors). The write rides the wire as drowse-core's curved.wgsl `custom_wgsl` action.
+CURVED_CASES = [
+    ("curved", "0.5 local/temp%hot"),
+    ("curved-gated", "0.5 local/temp%hot@when:neuron/L1n3>=0.1 + 0.3 a@response"),
+]
 
 
 def f32(values) -> list[float]:
@@ -142,7 +149,35 @@ def record_builder() -> None:
         })
         unit(self, name, site, coeff, trigger=trigger)
 
-    for attr in ("add_manifold", "add_push", "add_ablate"):
+    def _manifold(self, name, manifold, position, along, onto=0.0, *, trigger=None, layers=None, term=None):
+        from drowse.geometry.coreconv import subspace_to_core
+        from drowse.steering.triggers import Trigger
+        trigger = trigger or Trigger.BOTH
+        rows = lambda value: None if value is None else np.asarray(value, np.float32).tolist()  # noqa: E731
+        CALLS.append({
+            "op": "manifold", "name": name, "term": term,
+            "position": position if isinstance(position, str) else [float(c) for c in position],
+            "along": float(along), "onto": float(onto),
+            "control": trigger_json(trigger), "layers": scope_json(layers),
+            # `Manifold.fromParts` as drowse-core-wasm takes it (coreconv.manifold_to_core's fields).
+            "manifold": {
+                "name": manifold.name, "domain": manifold.domain.to_spec(),
+                "node_labels": list(manifold.node_labels), "node_coords": rows(manifold.node_coords.float()),
+                "layers": {
+                    str(int(layer)): {key: rows(value) for key, value in subspace_to_core(sub).items()}
+                    for layer, sub in manifold.layers.items()
+                },
+                "feature_space": manifold.feature_space,
+                "node_roles": list(manifold.node_roles), "node_kinds": list(manifold.node_kinds),
+                "shares": {str(int(k)): float(v) for k, v in manifold.mahalanobis_share.items()},
+                "origins": {str(int(k)): f32(v) for k, v in manifold.origin.items()},
+            },
+        })
+        add_manifold(self, name, manifold, position, along, onto, trigger=trigger, layers=layers, term=term)
+
+    add_manifold = builder.add_manifold
+    builder.add_manifold = _manifold
+    for attr in ("add_push", "add_ablate"):
         def refuse(self, *args, __attr=attr, **kwargs):
             raise RuntimeError(f"parity_ref does not record PlanBuilder.{__attr}")
         setattr(builder, attr, refuse)
@@ -224,6 +259,27 @@ def mlc_session(name: str) -> tuple[pathlib.Path, DrowseSession]:
     model.config._name_or_path = MLC_MODELS[name].removeprefix("models--").replace("--", "/")
     tokenizer = AutoTokenizer.from_pretrained(str(snapshot))
     return target, DrowseSession(model, tokenizer, probes=[])
+
+
+def fit_curve(session) -> None:
+    """Fit `local/temp`: an authored open curve, cold → mild → hot on t ∈ [0, 2]."""
+    from drowse.base.paths import manifold_dir
+    from drowse.fit.capture import _load_baseline_prompts
+    from drowse.store.manifold_authoring import create_manifold_folder
+
+    if not manifold_dir("local", "temp").exists():
+        prompts = len(_load_baseline_prompts())
+        domain = {"type": "box", "axes": [{"name": "t", "periodic": False, "period": 1.0, "lo": 0.0, "hi": 2.0}]}
+        nodes = [
+            {"label": label, "coords": [float(i)], "statements": [text] * prompts}
+            for i, (label, text) in enumerate([
+                ("cold", "It is freezing outside."),
+                ("mild", "The weather is mild."),
+                ("hot", "It is scorching hot outside."),
+            ])
+        ]
+        create_manifold_folder("local", "temp", "", domain, nodes)
+    session.fit(manifold_dir("local", "temp"))
 
 
 def f16_copy(name: str) -> pathlib.Path:
@@ -338,7 +394,11 @@ def main() -> None:
             acts.float().cpu().numpy().astype(np.float32).tofile(path)
             neutral[str(int(layer))] = {"rows": int(acts.shape[0]), "dim": int(acts.shape[1])}
         cases = []
-        for case_id, expr in CASES:
+        curved: list[tuple[str, str]] = []
+        if name not in MLC_MODELS:
+            fit_curve(session)
+            curved = CURVED_CASES
+        for case_id, expr in CASES + curved:
             try:
                 cases.append(run_case(session, expr, model_dir, case_id, 32, name in CHAT_MODELS))
                 print(f"{name} {case_id}: {cases[-1]['text']!r}", flush=True)
