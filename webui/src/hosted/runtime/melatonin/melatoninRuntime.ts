@@ -111,8 +111,28 @@ export function tokenizerSettings(
   chatTemplate: string | null,
 ): TokenizerSettings {
   const tokenizer = JSON.parse(tokenizerJson) as TokenizerJson;
+  const tokenizerConfiguration = tokenizerConfig === null
+    ? {}
+    : JSON.parse(tokenizerConfig) as {
+        eos_token?: unknown;
+        chat_template?: unknown;
+        added_tokens_decoder?: Record<string, { content?: unknown; special?: unknown }>;
+      };
+  // The added tokens `AutoTokenizer` sees: tokenizer.json's, merged with tokenizer_config.json's
+  // `added_tokens_decoder` (Qwen3.5's tokenizer.json leaves out `<think>`, `</think>` and others
+  // that only its config lists).
+  const addedTokens = new Map<number, { id: number; content: string; special: boolean }>();
+  for (const token of tokenizer.added_tokens ?? []) {
+    addedTokens.set(token.id, { id: token.id, content: token.content, special: token.special === true });
+  }
+  for (const [rawId, token] of Object.entries(tokenizerConfiguration.added_tokens_decoder ?? {})) {
+    const id = Number(rawId);
+    if (!Number.isSafeInteger(id) || id < 0 || typeof token.content !== "string") continue;
+    addedTokens.set(id, { id, content: token.content, special: token.special === true });
+  }
+  const added = [...addedTokens.values()].sort((a, b) => a.id - b.id);
   const idOf = (content: string): number | null =>
-    tokenizer.added_tokens?.find((token) => token.content === content)?.id ??
+    added.find((token) => token.content === content)?.id ??
     tokenizer.model?.vocab?.[content] ?? null;
   const templates = [tokenizer.post_processor, ...(tokenizer.post_processor?.processors ?? [])];
   let bosTokenId: number | null = null;
@@ -131,12 +151,9 @@ export function tokenizerSettings(
   const eos = new Set<number>(ids(
     (JSON.parse(generationConfig ?? config) as { eos_token_id?: unknown }).eos_token_id,
   ));
-  for (const token of tokenizer.added_tokens ?? []) {
+  for (const token of added) {
     if (END_OF_TURN_TOKENS.has(token.content)) eos.add(token.id);
   }
-  const tokenizerConfiguration = tokenizerConfig === null
-    ? {}
-    : JSON.parse(tokenizerConfig) as { eos_token?: unknown; chat_template?: unknown };
   const eosToken = tokenizerConfiguration.eos_token;
   const eosContent = typeof eosToken === "string"
     ? eosToken
@@ -150,9 +167,9 @@ export function tokenizerSettings(
   return {
     bosTokenId,
     eosTokenIds: [...eos].sort((a, b) => a - b),
-    specialTokenIds: (tokenizer.added_tokens ?? []).filter((token) => token.special).map((token) => token.id),
+    specialTokenIds: added.filter((token) => token.special).map((token) => token.id),
     baseModel: tokenizerConfiguration.chat_template == null && chatTemplate === null,
-    addedTokens: new Map((tokenizer.added_tokens ?? []).map((token) => [token.content, token.id])),
+    addedTokens: new Map(added.map((token) => [token.content, token.id])),
   };
 }
 

@@ -402,6 +402,22 @@ try {
     // oracle's config from it), so its EOS list counts.
     const mlcGemma = tokenizerSettings(tokenizerJson, JSON.stringify({ eos_token: "<eos>", chat_template: "x" }), JSON.stringify({ model_type: "gemma3_text", eos_token_id: [1, 106] }), null, null);
     assert.deepEqual(mlcGemma.eosTokenIds, [1, 106]);
+    // tokenizer_config.json's added_tokens_decoder adds what tokenizer.json leaves out, as
+    // AutoTokenizer merges it (Qwen3.5's think pair).
+    const qwen = tokenizerSettings(
+      JSON.stringify({ added_tokens: [{ id: 10, content: "<|im_end|>", special: true }], model: { vocab: {} } }),
+      JSON.stringify({ chat_template: "x", added_tokens_decoder: {
+        10: { content: "<|im_end|>", special: true },
+        11: { content: "<think>", special: false },
+        12: { content: "</think>", special: false },
+        13: { content: "<|vision_pad|>", special: true },
+      } }),
+      JSON.stringify({ eos_token_id: 10 }), null, null,
+    );
+    assert.equal(qwen.addedTokens.get("<think>"), 11);
+    assert.equal(qwen.addedTokens.get("</think>"), 12);
+    assert.deepEqual(qwen.specialTokenIds, [10, 13]);
+    assert.deepEqual(qwen.eosTokenIds, [10]);
   }
 
   // An MLC repository is told apart by its tensor cache, as melatonin's loader tells it.
