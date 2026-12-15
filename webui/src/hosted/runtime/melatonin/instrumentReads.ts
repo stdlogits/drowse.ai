@@ -27,6 +27,7 @@ import type {
 } from "@stdlogits/drowse/webui/lib/types";
 import type { AggregateSource } from "../generationPlan";
 import { MEASUREMENTS_VERSION, roundReading } from "../measurementRows";
+import { lastContentIndex } from "./promptIds";
 import type { ExtraReadAction, TensorReadPort } from "./steering";
 
 /** One host action appended to a hook program's wire (melatonin wire format 1). */
@@ -243,24 +244,28 @@ function readingsOnly(parts: MeasurementParts): MeasurementParts {
 export interface GenerationMeasurementsPort {
   /** The host actions every forward runs (appended to the steering program's). */
   readonly actions: readonly WireAction[];
-  /** The forward `reads` sampled the token at `rawIndex`: its envelope and its aggregate offer. */
+  /** The forward `reads` sampled `tokenId`, the reply's token at `rawIndex`: its envelope and its
+   *  aggregate offer. */
   token(
     reads: Readonly<Record<string, TensorReadPort>>,
     rawIndex: number,
+    tokenId: number,
   ): Promise<{ measurements?: MeasurementsEnvelopeJSON; aggregateSource?: AggregateSource }>;
-  /** An emitted token (text or not) with what its forward offered. */
-  observe(tokenId: number | null, source: AggregateSource | undefined): void;
-  /** The reply's `scope: "aggregate"` envelope (undefined when nothing was measured or the plan
-   *  asked for no aggregate). */
-  finish(): Promise<MeasurementsEnvelopeJSON | undefined>;
+  /** An emitted piece of text with what its forward offered. */
+  observe(source: AggregateSource | undefined, thinking: boolean): void;
+  /** The reply's `scope: "aggregate"` envelope (undefined when nothing was measured, the plan
+   *  asked for no aggregate, or a stop sequence ended the reply before any response text). */
+  finish(end: { stopSequence: boolean }): Promise<MeasurementsEnvelopeJSON | undefined>;
 }
 
 export interface GenerationMeasurementsOptions {
   bindings: MeasurementBindings;
   /** Native `return_probe_readings` (default on): off, the reply has no aggregate. */
   returnAggregate: boolean;
-  /** The ids the aggregate walks back past (the model's special tokens). */
-  specialTokenIds: readonly number[];
+  /** The ids native's `last_content_index` walks back past: every special and added token. */
+  contentSkipIds: Iterable<number>;
+  /** A token id's text (the whitespace a template appends after a closing id is trimmed). */
+  decode(id: number): string;
   /** A fork's preserved prefix: tokens before it are not measured. */
   startRawIndex?: number;
   /** A token replay's token: the only one measured. */
@@ -272,9 +277,13 @@ export class GenerationMeasurements implements GenerationMeasurementsPort {
   readonly actions: readonly WireAction[];
   private readonly layers: number[];
   private readonly deferred = new WeakMap<AggregateSource, { rows: ForwardRows; families: FamilyReads[] }>();
-  private readonly special: ReadonlySet<number>;
-  private first: AggregateSource | undefined;
-  private lastContent: AggregateSource | undefined;
+  private readonly skip: ReadonlySet<number>;
+  /** Every generated token, by raw index (native's `generated_ids`). */
+  private readonly generated: number[] = [];
+  /** What each measured forward offered the aggregate, by the raw index of the token it sampled. */
+  private readonly offers = new Map<number, AggregateSource>();
+  /** The last piece of response text's offer (native `_last_response_emit_index`). */
+  private lastResponse: AggregateSource | undefined;
 
   constructor(
     private readonly families: readonly FamilyReads[],
@@ -283,7 +292,7 @@ export class GenerationMeasurements implements GenerationMeasurementsPort {
     this.layers = [...new Set(families.flatMap((family) => [...family.layers]))].sort((a, b) => a - b);
     const extra = families.flatMap((family) => [...(family.actions ?? [])]);
     this.actions = [...this.layers.map(residReadAction), ...dedupeByTag(extra)];
-    this.special = new Set(options.specialTokenIds);
+    this.skip = new Set(options.contentSkipIds);
   }
 
   /** Whether any family reads anything (otherwise a generation runs without it). */
@@ -294,7 +303,9 @@ export class GenerationMeasurements implements GenerationMeasurementsPort {
   async token(
     reads: Readonly<Record<string, TensorReadPort>>,
     rawIndex: number,
+    tokenId: number,
   ): Promise<{ measurements?: MeasurementsEnvelopeJSON; aggregateSource?: AggregateSource }> {
+    this.generated[rawIndex] = tokenId;
     if (this.families.length === 0) return {};
     const display = rawIndex >= (this.options.startRawIndex ?? 0) &&
       (this.options.targetRawIndex === undefined || rawIndex === this.options.targetRawIndex);
@@ -316,18 +327,32 @@ export class GenerationMeasurements implements GenerationMeasurementsPort {
     const offered = buildMeasurements(mergeParts(readingsOnly(token), readingsOnly(offer)), bindings);
     const aggregateSource: AggregateSource = { envelope: offered };
     if (deferred.length > 0) this.deferred.set(aggregateSource, { rows: rows.detach(), families: deferred });
+    this.offers.set(rawIndex, aggregateSource);
     return { ...(measurements === undefined ? {} : { measurements }), aggregateSource };
   }
 
-  observe(tokenId: number | null, source: AggregateSource | undefined): void {
-    if (source === undefined || !this.options.returnAggregate) return;
-    if (source.envelope === undefined && !this.deferred.has(source)) return;
-    this.first ??= source;
-    if (tokenId !== null && !this.special.has(tokenId)) this.lastContent = source;
+  observe(source: AggregateSource | undefined, thinking: boolean): void {
+    if (source !== undefined && !thinking) this.lastResponse = source;
   }
 
-  async finish(): Promise<MeasurementsEnvelopeJSON | undefined> {
-    const selected = this.lastContent ?? this.first;
+  /** Native `ReadPlane.aggregate_index`: a reply a stop sequence ended reads its last piece of
+   *  response text's forward (none without one); any other reads its last content token
+   *  (`last_content_index` over every generated id). A token measured without display (a fork's
+   *  preserved prefix, a token replay's other tokens) offers nothing, so the selection falls back
+   *  to the nearest measured token before it, else the first. */
+  private selected(end: { stopSequence: boolean }): AggregateSource | undefined {
+    if (end.stopSequence) return this.lastResponse;
+    if (this.generated.length === 0) return undefined;
+    const index = lastContentIndex(this.generated, this.skip, (id) => this.options.decode(id));
+    const exact = this.offers.get(index);
+    if (exact !== undefined) return exact;
+    const before = [...this.offers.keys()].filter((raw) => raw < index);
+    return this.offers.get(before.length > 0 ? Math.max(...before) : Math.min(...this.offers.keys()));
+  }
+
+  async finish(end: { stopSequence: boolean }): Promise<MeasurementsEnvelopeJSON | undefined> {
+    if (!this.options.returnAggregate) return undefined;
+    const selected = this.selected(end);
     if (selected === undefined) return undefined;
     let parts: MeasurementParts = partsOf(selected.envelope);
     const pending = this.deferred.get(selected);

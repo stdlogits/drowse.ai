@@ -73,7 +73,7 @@ export type MelatoninBackendRuntime = Pick<
   | "renderPrompt" | "stopStrings" | "decode" | "tokenize" | "resetSession" | "forward" | "prepareSteering"
   | "capabilities" | "thinkingProfile" | "unitGates" | "prepareCaptureRows" | "capturePreparedRow" | "free"
   | "unembeddingRows"
-> & Partial<Pick<MelatoninRuntime, "context" | "model" | "modelConfig">>;
+> & Partial<Pick<MelatoninRuntime, "context" | "model" | "modelConfig" | "contentSkipIds">>;
 
 /** A fitting request's context on melatonin. */
 export type MelatoninAuthoringContext = BrowserManifoldFittingContext<CompiledMelatoninSteering>;
@@ -379,7 +379,7 @@ export class MelatoninBackend implements BrowserModelBackend {
             tokenText: (id) => runtime.decode([id]),
             unitGates: (specs) => runtime.unitGates(specs),
           },
-          runtime.specialTokenIds,
+          { skipIds: runtime.contentSkipIds ?? runtime.specialTokenIds, decode: (id) => runtime.decode([id]) },
         );
         const result = await streamMelatoninGeneration(runtime, plan, onToken, () => this.stopRequested, measurements);
         this.performance = {

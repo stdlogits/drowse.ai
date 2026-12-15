@@ -20,6 +20,7 @@ import { roundReading } from "../src/hosted/runtime/measurementRows";
 import { generationMeasurements, type InstrumentFamilyContext } from "../src/hosted/runtime/melatonin/instrumentFamilies";
 import { streamMelatoninGeneration, type MelatoninGenerationPlan } from "../src/hosted/runtime/melatonin/melatoninGeneration";
 import { MelatoninRuntime } from "../src/hosted/runtime/melatonin/melatoninRuntime";
+import { lastContentIndex } from "../src/hosted/runtime/melatonin/promptIds";
 import { ResidentReadouts, type ReadoutPacks } from "../src/hosted/runtime/melatonin/residentReadouts";
 import { lensReadout, rlensFamily } from "../src/hosted/runtime/melatonin/rlensReads";
 import { saeFamily, saeProbeValue } from "../src/hosted/runtime/melatonin/saeReads";
@@ -348,7 +349,7 @@ export async function readouts(base: string, options: { prefillChunk: number; co
     const instruments = { lensLiveEnabled: () => true, lensLiveLayers: () => null, saeLiveEnabled: () => true } as unknown as InstrumentFamilyContext["instruments"];
     const measurements = await generationMeasurements(
       { compiler, instruments, model: runtime.model, plan, readouts: readoutsState, tokenText },
-      runtime.specialTokenIds,
+      { skipIds: runtime.contentSkipIds, decode: (id) => runtime.decode([id]) },
       [rlensFamily, saeFamily],
     );
     const rows: { tokenId: number | null; measurements?: MeasurementsEnvelopeJSON; ms: number }[] = [];
@@ -383,11 +384,8 @@ export async function readouts(base: string, options: { prefillChunk: number; co
         compareSae(e2e, reference.sae.forwards[k], envelope.sae.readout.features, probes);
       }
     }
-    // The aggregate: the last content token's forward, every probe layer.
-    const special = new Set(runtime.specialTokenIds);
-    let aggregateIndex = -1;
-    reference.tokens.forEach((token, index) => { if (!special.has(token)) aggregateIndex = index; });
-    if (aggregateIndex === -1) aggregateIndex = 0;
+    // The aggregate: native's last content token's forward (`last_content_index`), every probe layer.
+    const aggregateIndex = lastContentIndex(reference.tokens, runtime.contentSkipIds, (id) => runtime.decode([id]));
     const aggregate = new Tally();
     if (firstDivergence === -1 && measured.measurements !== undefined) {
       if (reference.lens !== null) compareReadings(aggregate, reference.lens.forwards[aggregateIndex].readings, measured.measurements.instruments.lens?.readings ?? {});

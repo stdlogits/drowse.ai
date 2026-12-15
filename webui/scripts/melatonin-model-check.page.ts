@@ -1289,7 +1289,8 @@ export async function unitReadings(base: string, options: { prefillChunk: number
       const measurements = new GenerationMeasurements(families, {
         bindings: { steering: entry.expr || null, lensSources: { S: "pack:slens" } },
         returnAggregate: true,
-        specialTokenIds: runtime.specialTokenIds,
+        contentSkipIds: runtime.contentSkipIds,
+        decode: (id) => runtime.decode([id]),
       });
       let prepared: PreparedSteering | null = null;
       const engine: MelatoninGenerationEngine = Object.create(runtime, {

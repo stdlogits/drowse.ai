@@ -125,19 +125,19 @@ try {
     for (const isLive of [true, false]) {
       const family = units.unitReads(probes, raw, { live: isLive, nLayers: 4, sites });
       const generation = new GenerationMeasurements([family], {
-        bindings: { steering: "0.5 x" }, returnAggregate: true, specialTokenIds: [9],
+        bindings: { steering: "0.5 x" }, returnAggregate: true, contentSkipIds: [9], decode: () => "x",
       });
       assert.deepEqual(generation.actions, family.actions);
-      const first = await generation.token(forwardReads, 0);
-      generation.observe(3, first.aggregateSource);
-      const second = await generation.token({ ...forwardReads, "instr.unit.neuron/L0n4": read([0.6]) }, 1);
-      generation.observe(9, second.aggregateSource);
+      const first = await generation.token(forwardReads, 0, 3);
+      generation.observe(first.aggregateSource, false);
+      const second = await generation.token({ ...forwardReads, "instr.unit.neuron/L0n4": read([0.6]) }, 1, 9);
+      generation.observe(second.aggregateSource, false);
       assert.equal(first.measurements !== undefined, isLive);
       if (isLive) {
         assert.deepEqual(first.measurements.instruments.units.binding, { source: null, steering: "0.5 x" });
         assert.equal(first.measurements.scores.n, -0.357143);
       }
-      const aggregate = await generation.finish();
+      const aggregate = await generation.finish({ stopSequence: false });
       assert.equal(aggregate.scope, "aggregate");
       assert.equal(aggregate.instruments.units.readings.n.value, -0.357143);
     }
@@ -244,12 +244,12 @@ try {
 
     // The envelope names the S source for S readings.
     const generation = new GenerationMeasurements([offFamily], {
-      bindings: { steering: null, lensSources: { R: "r-pack", S: "s-pack" } }, returnAggregate: true, specialTokenIds: [],
+      bindings: { steering: null, lensSources: { R: "r-pack", S: "s-pack" } }, returnAggregate: true, contentSkipIds: [], decode: () => "x",
     });
-    const token = await generation.token(Object.fromEntries([...hidden].map(([layer, row]) => [`instr.resid_post.${layer}`, read(row)])), 0);
+    const token = await generation.token(Object.fromEntries([...hidden].map(([layer, row]) => [`instr.resid_post.${layer}`, read(row)])), 0, 1);
     assert.equal(token.measurements, undefined);
-    generation.observe(1, token.aggregateSource);
-    const aggregate = await generation.finish();
+    generation.observe(token.aggregateSource, false);
+    const aggregate = await generation.finish({ stopSequence: false });
     assert.deepEqual(aggregate.instruments.lens.binding, { sources: { S: "s-pack" }, steering: null });
     assert.equal(aggregate.scores.sea, measured.token.lensReadings.sea.value);
 

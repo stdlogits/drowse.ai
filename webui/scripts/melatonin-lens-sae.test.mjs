@@ -329,7 +329,7 @@ try {
     const measurements = await generationMeasurements({
       compiler: compiled, instruments, model: null, readouts, tokenText,
       plan: { input: { kind: "raw", prompt: "" }, sampling: { return_top_k: 3 }, steeringExpression: "0.5 jlens/cat" },
-    }, [99], [rlensFamily, saeFamily]);
+    }, { skipIds: [99], decode: tokenText }, [rlensFamily, saeFamily]);
     assert.deepEqual(measurements.actions.map((action) => action.tag), [0, 1, 2].map((layer) => `instr.resid_post.${layer}`));
     const gates = probeGateSource({ compiler: () => compiled, model: null, readouts: () => readouts }, [jlensGate, saeGate]);
     const catGate = gates(probes[0]);
@@ -353,7 +353,7 @@ try {
     assert.equal(saeOneGate.gateValue(hidden, "sae/1"), saeProbeValue(saeFeature(1), rows.get(2)).value);
     close(saeOneGate.gateValue(hidden, "sae/1"), acts[1] / 4, 1e-6, "sae gate");
 
-    const token = await measurements.token(reads(rows), 0);
+    const token = await measurements.token(reads(rows), 0, 5);
     // Pass 1 came from the gate's reads (only pass 2 read again, at top-1).
     assert.ok(model.calls.reads.slice(readsAfterGate).every((call) => call.topK === 1));
     const lens = token.measurements.instruments.lens;
@@ -387,8 +387,8 @@ try {
 
     // The aggregate: its forward's readings, every probe layer (`jlens/cat` was fitted beyond the
     // live layers), and no readouts.
-    measurements.observe(5, token.aggregateSource);
-    const aggregate = await measurements.finish();
+    measurements.observe(token.aggregateSource, false);
+    const aggregate = await measurements.finish({ stopSequence: false });
     assert.equal(aggregate.scope, "aggregate");
     assert.equal(aggregate.instruments.lens.readout, undefined);
     assert.equal(aggregate.instruments.sae.readout, undefined);
@@ -410,20 +410,18 @@ try {
       instruments: { lensLiveEnabled: () => false, lensLiveLayers: () => null, saeLiveEnabled: () => false },
       model: null, readouts, tokenText,
       plan: { input: { kind: "raw", prompt: "" }, sampling: {} },
-    }, [99], [rlensFamily, saeFamily]);
+    }, { skipIds: [99], decode: tokenText }, [rlensFamily, saeFamily]);
     const forwards = [0, 1, 2].map(() => new Map(fitted.map((layer) => [layer, randomMatrix(random, 1, d)])));
     const tokens = [];
     for (const [index, rows] of forwards.entries()) {
-      const token = await measurements.token(reads(rows), index);
+      const token = await measurements.token(reads(rows), index, [5, 6, 99][index]);
       assert.equal(token.measurements, undefined);
       tokens.push(token);
     }
     assert.equal(model.calls.reads.length, 0);
     assert.equal(model.calls.saes.length, 0);
-    measurements.observe(5, tokens[0].aggregateSource);
-    measurements.observe(6, tokens[1].aggregateSource);
-    measurements.observe(99, tokens[2].aggregateSource);
-    const aggregate = await measurements.finish();
+    for (const token of tokens) measurements.observe(token.aggregateSource, false);
+    const aggregate = await measurements.finish({ stopSequence: false });
     const selected = forwards[1];
     const p = fitted.map((layer) => model.probsOf(transport(jacobians.get(layer), selected.get(layer), d)).probs[7]);
     close(aggregate.instruments.lens.readings["jlens/cat"].value, p.reduce((a, b) => a + b, 0) / 3, 1e-5, "deferred cat");
@@ -434,7 +432,7 @@ try {
     assert.equal(await generationMeasurements({
       compiler: compiler(probes, registry), instruments: null, model: null, readouts: null,
       plan: { input: { kind: "raw", prompt: "" } },
-    }, [], [rlensFamily, saeFamily]), null);
+    }, { skipIds: [], decode: tokenText }, [rlensFamily, saeFamily]), null);
   }
 
   // A token readout's replay: the requested family's readout at the target token whatever its
@@ -452,11 +450,11 @@ try {
         input: { kind: "raw", prompt: "" }, readoutFamily: "lens", readoutLayers: [2], readoutTopK: 2,
         measurementTargetRawIndex: 1,
       },
-    }, [], [rlensFamily, saeFamily]);
+    }, { skipIds: [], decode: tokenText }, [rlensFamily, saeFamily]);
     const rows = new Map(fitted.map((layer) => [layer, randomMatrix(random, 1, d)]));
-    assert.deepEqual(await measurements.token(reads(rows), 0), {});
+    assert.deepEqual(await measurements.token(reads(rows), 0, 5), {});
     assert.equal(model.calls.reads.length, 0);
-    const token = await measurements.token(reads(rows), 1);
+    const token = await measurements.token(reads(rows), 1, 6);
     const lens = token.measurements.instruments.lens;
     assert.equal(token.measurements.instruments.sae, undefined);
     assert.deepEqual(lens.readout.layers.map((row) => [row.layer, row.tokens.length]), [[2, 2]]);

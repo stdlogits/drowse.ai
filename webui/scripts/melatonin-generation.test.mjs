@@ -700,13 +700,14 @@ try {
       },
       aggregate(rows) { return { geometry: { p: probe(rows) } }; },
     });
-    const measure = async ({ live, plan = {}, special = [2], options = {} }) => {
-      const model = new ScriptedModel({ next: (step) => [0, 1, 2, EOS][step], unit: (index) => index });
+    const measure = async ({ live, plan = {}, special = [2], options = {}, reply = [0, 1, 2] }) => {
+      const model = new ScriptedModel({ next: (step) => [...reply, EOS][step], unit: (index) => index });
       const seen = [];
       const measurements = new GenerationMeasurements([family(live, seen)], {
         bindings: { steering: null },
         returnAggregate: plan.sampling?.return_probe_readings !== false,
-        specialTokenIds: special,
+        contentSkipIds: special,
+        decode: (id) => decode([id]),
         ...options,
       });
       const tokens = [];
@@ -735,6 +736,17 @@ try {
     const deferred = await measure({ live: false, special: [] });
     assert.ok(deferred.tokens.every((token) => token.measurements === undefined));
     assert.deepEqual(deferred.result.measurements.scores, { p: 4 });
+
+    // Native last_content_index: whitespace after a closing id is trimmed before the walk back
+    // ("a", "c" special, " " → "a", forward 2), and a stop sequence's reply reads its last piece
+    // of response text ("c" stops it: "b", forward 3; deferred families read that forward cold).
+    const trailing = await measure({ live: true, reply: [0, 2, 3] });
+    assert.deepEqual(trailing.result.measurements.scores, { p: 2 });
+    const stopped = await measure({ live: false, special: [], plan: { sampling: { ...greedy, stop: ["c"] } } });
+    assert.equal(stopped.result.terminalReason, "stop_sequence");
+    assert.deepEqual(stopped.result.measurements.scores, { p: 3 });
+    const stoppedEarly = await measure({ live: true, special: [], plan: { sampling: { ...greedy, stop: ["a"] } } });
+    assert.equal(stoppedEarly.result.measurements, undefined);
 
     const none = await measure({ live: true, plan: { sampling: { ...greedy, return_probe_readings: false } } });
     assert.equal(none.result.measurements, undefined);

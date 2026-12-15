@@ -191,7 +191,7 @@ export async function streamMelatoninGeneration(
       );
       (token.thinking ? thinkingText : text).push(token.text);
       if (token.text === "") continue;
-      measuring?.observe(token.tokenId, piece.aggregateSource);
+      measuring?.observe(piece.aggregateSource, token.thinking);
       if (!token.thinking) {
         responseRows.push({ text: token.text, tokenId: token.tokenId, logprob: piece.logprob });
       }
@@ -249,7 +249,7 @@ export async function streamMelatoninGeneration(
         totalTokens: promptIds.length + completion,
       };
       if (plan.onRawTokenStart) await plan.onRawTokenStart(step);
-      const measured = measuring === null ? {} : await measuring.token(forward!.reads, step);
+      const measured = measuring === null ? {} : await measuring.token(forward!.reads, step, tokenId);
       const row: CapturedGenerationRow = {
         text: decoder.push(tokenId),
         tokenId,
@@ -307,7 +307,7 @@ export async function streamMelatoninGeneration(
       meanSurprise: meanLogprob === null ? null : -meanLogprob,
       prefillTokensPerSecond: rate(promptIds.length - reused, prefillSeconds),
       decodeTokensPerSecond: rate(decodeForwards, decodeSeconds),
-      ...await aggregate(measuring),
+      ...await aggregate(measuring, terminalReason),
     };
   } catch (error) {
     rememberGenerationErrorUsage(error, usage);
@@ -348,8 +348,9 @@ function inSpans(spans: readonly SteeringPositionSpan[] | null, position: number
 
 async function aggregate(
   measuring: GenerationMeasurementsPort | null,
+  terminalReason: TerminalReason,
 ): Promise<{ measurements?: MeasurementsEnvelopeJSON }> {
-  const envelope = await measuring?.finish();
+  const envelope = await measuring?.finish({ stopSequence: terminalReason === "stop_sequence" });
   return envelope === undefined ? {} : { measurements: envelope };
 }
 

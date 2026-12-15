@@ -140,7 +140,7 @@ export function probeGateSource(
 /** One generation's measurements, or null when no family reads anything. */
 export async function generationMeasurements(
   context: InstrumentFamilyContext,
-  specialTokenIds: readonly number[],
+  content: { readonly skipIds: Iterable<number>; decode(id: number): string },
   factories: readonly InstrumentFamilyFactory[] = INSTRUMENT_FAMILIES,
 ): Promise<GenerationMeasurements | null> {
   const families: FamilyReads[] = [];
@@ -159,7 +159,8 @@ export async function generationMeasurements(
   const measurements = new GenerationMeasurements(families, {
     bindings,
     returnAggregate: plan.sampling?.return_probe_readings !== false,
-    specialTokenIds: plan.measurementSpecialTokenIds ?? specialTokenIds,
+    contentSkipIds: plan.measurementSpecialTokenIds ?? content.skipIds,
+    decode: content.decode,
     ...(plan.measurementStartRawIndex === undefined ? {} : { startRawIndex: plan.measurementStartRawIndex }),
     ...(plan.measurementTargetRawIndex === undefined ? {} : { targetRawIndex: plan.measurementTargetRawIndex }),
   });

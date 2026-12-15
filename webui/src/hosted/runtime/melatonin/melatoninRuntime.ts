@@ -219,6 +219,8 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
   readonly vocabSize: number;
   readonly stopTokenIds: ReadonlySet<number>;
   readonly specialTokenIds: readonly number[];
+  /** Every special and added token: what native's `last_content_index` walks back past. */
+  readonly contentSkipIds: ReadonlySet<number>;
   readonly baseModel: boolean;
   /** How a chat input renders, or null when drowse-core has no grammar for this family. */
   readonly promptFormat: PromptFormat | null;
@@ -248,6 +250,7 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     this.vocabSize = model.info.vocab_size;
     this.stopTokenIds = new Set(settings.eosTokenIds);
     this.specialTokenIds = settings.specialTokenIds;
+    this.contentSkipIds = new Set([...settings.specialTokenIds, ...settings.addedTokens.values()]);
     this.baseModel = baseModel;
     this.sessionPrefix = new SessionPrefix(session);
     const grammar = baseModel ? null : grammarName(model.info.model_type);
@@ -408,7 +411,7 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
    *  model without a chat template its directive, history and response one per line. */
   async prepareCaptureRows(rows: readonly CaptureRowInput[]): Promise<PreparedCaptureRow[]> {
     const grammar = this.settings.baseModel ? null : this.captureGrammar();
-    const skip = new Set([...this.settings.specialTokenIds, ...this.settings.addedTokens.values()]);
+    const skip = this.contentSkipIds;
     const decode = (id: number) => this.tokenizer.decode([id]);
     return rows.map((row) => {
       const scene = captureScene(row);
