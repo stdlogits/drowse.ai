@@ -334,3 +334,73 @@ test("rejects malformed fitting matrices without crashing the page", async ({ pa
   expect(failure?.message).toContain("expected 4");
 });
 
+// The specs above import the worker from Vite's dev server, which once hid a hosted build that
+// dropped the fitting worker while its runtime worker still named it (a 404 in production). This
+// one runs the built output on the preview server: the worker the built runtime worker names must
+// start, load drowse-core's built wasm (served as application/wasm), and fit.
+test("the built runtime worker names a fitting worker that starts and fits", async ({ page }) => {
+  await page.goto("/");
+  const result = await page.evaluate(async () => {
+    const { assets } = await (await fetch("/runtime-assets.json")).json() as { assets: string[] };
+    const runtimeWorker = assets.find((path) => /^\/assets\/browser\.worker-[\w-]+\.js$/u.test(path));
+    if (!runtimeWorker) throw new Error("the offline closure lists no runtime worker");
+    const source = await (await fetch(runtimeWorker)).text();
+    const named = [...new Set(source.match(/fitting\.worker-[\w-]+\.js/gu) ?? [])];
+    if (named.length !== 1) throw new Error(`the runtime worker names ${named.length} fitting workers`);
+    const url = `/assets/${named[0]}`;
+    const worker = new Worker(url, { type: "module" });
+    const stages: string[] = [];
+    try {
+      const response = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("the built fitting worker did not answer")), 30_000);
+        worker.onerror = (event) => {
+          clearTimeout(timer);
+          reject(new Error(event.message || "the built fitting worker failed to start"));
+        };
+        worker.onmessage = ({ data }) => {
+          if (data.kind === "progress") {
+            stages.push(data.stage);
+            return;
+          }
+          clearTimeout(timer);
+          resolve(data);
+        };
+        worker.postMessage({
+          protocolVersion: 1,
+          requestId: "built-fitting-worker",
+          kind: "run",
+          job: {
+            operation: "geometry",
+            request: { name: "trio", mode: "pca", node_labels: ["a", "b", "c"], max_dim: 1 },
+            nodeCount: 3,
+            layers: [{
+              layer: 0,
+              whitener: {
+                columns: 2, rank: 0, ridge: 1, mean: new Float64Array(2),
+                basis: new Float64Array(), eigenvalues: new Float64Array(), inverseScales: new Float64Array(),
+              },
+              centroids: new Float64Array([-1, 0, 0, 0.1, 1, 0]),
+            }],
+            sigma: null,
+          },
+        });
+      });
+      const output = response.result as { operation?: string; layers?: { rank: number }[] } | undefined;
+      return {
+        url,
+        stages,
+        kind: response.kind,
+        error: response.error ?? null,
+        operation: output?.operation,
+        rank: output?.layers?.[0]?.rank,
+      };
+    } finally {
+      worker.terminate();
+    }
+  });
+
+  expect(result.url).toMatch(/^\/assets\/fitting\.worker-[\w-]+\.js$/u);
+  expect(result.error).toBeNull();
+  expect(result).toMatchObject({ kind: "result", operation: "geometry", rank: 1 });
+  expect(result.stages).toEqual(["loading", "computing"]);
+});

@@ -164,6 +164,15 @@ const coreWasm = (await readdir(resolve(root, "assets"))).filter(name => /^drows
 assert.equal(coreWasm.length, 1, "hosted build must emit drowse-core's wasm once");
 const bundledWorkers = (await readdir(resolve(root, "assets"))).filter(name => /^fitting\.worker-.*\.js$/.test(name));
 assert.equal(bundledWorkers.length, 1, "hosted build must contain one fitting worker");
+// The runtime worker starts the fitting worker by its hashed name: that name must be the emitted file
+// (production once shipped a runtime worker naming a fitting worker the build had dropped).
+const runtimeWorkerNames = (await readdir(resolve(root, "assets"))).filter(name => /^browser\.worker-[A-Za-z0-9_-]+\.js$/u.test(name));
+assert.equal(runtimeWorkerNames.length, 1, "hosted build must contain one browser runtime worker");
+assert.deepEqual(
+  [...new Set((await readFile(resolve(root, "assets", runtimeWorkerNames[0]), "utf8")).match(/fitting\.worker-[A-Za-z0-9_-]+\.js/gu) ?? [])],
+  bundledWorkers,
+  "the runtime worker must start the emitted fitting worker",
+);
 assert.ok(
   (await readFile(resolve(root, "assets", bundledWorkers[0]), "utf8")).includes(coreWasm[0]),
   "the fitting worker must load drowse-core's wasm",
