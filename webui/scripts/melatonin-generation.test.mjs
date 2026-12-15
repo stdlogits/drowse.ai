@@ -398,6 +398,21 @@ try {
     const bare = tokenizerSettings(tokenizerJson, null, JSON.stringify({ eos_token_id: 1 }), null, null);
     assert.deepEqual(bare.eosTokenIds, [1, 106]);
     assert.equal(bare.baseModel, true);
+    // An MLC repository's mlc-chat-config.json stands in for config.json (mlc_q4_torch builds the
+    // oracle's config from it), so its EOS list counts.
+    const mlcGemma = tokenizerSettings(tokenizerJson, JSON.stringify({ eos_token: "<eos>", chat_template: "x" }), JSON.stringify({ model_type: "gemma3_text", eos_token_id: [1, 106] }), null, null);
+    assert.deepEqual(mlcGemma.eosTokenIds, [1, 106]);
+  }
+
+  // An MLC repository is told apart by its tensor cache, as melatonin's loader tells it.
+  {
+    const { BlobWeightSource, isMlcRepository } = await server.ssrLoadModule("/src/hosted/runtime/melatonin/melatoninRuntime.ts");
+    const blob = (text) => new Blob([text]);
+    assert.equal(await isMlcRepository(new BlobWeightSource(new Map([["tensor-cache.json", blob("{}")], ["mlc-chat-config.json", blob("{}")]]))), true);
+    assert.equal(await isMlcRepository(new BlobWeightSource(new Map([["config.json", blob("{}")]]))), false);
+    const readOnly = { readText: async (path) => { if (path === "tensor-cache.json") return "{}"; throw new Error("missing"); } };
+    assert.equal(await isMlcRepository(readOnly), true);
+    assert.equal(await isMlcRepository({ readText: async () => { throw new Error("missing"); } }), false);
   }
 
   console.log("melatonin generation: ok");

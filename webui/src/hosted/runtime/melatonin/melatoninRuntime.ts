@@ -35,7 +35,7 @@ import { PreparedSteering, type PreparedHooksPort, type SteeringModelPort } from
 import type { WebLlmRuntimeCapabilities } from "../webLlmGeneration";
 
 /** The weight formats a melatonin variant names in its identity. */
-export const MELATONIN_WEIGHT_FORMATS = ["safetensors-f16"] as const;
+export const MELATONIN_WEIGHT_FORMATS = ["safetensors-f16", "mlc-q4f32_1"] as const;
 export type MelatoninWeightFormat = (typeof MELATONIN_WEIGHT_FORMATS)[number];
 
 /** A `WeightSource` over files already in hand (the verified OPFS copies, by catalog path). */
@@ -211,8 +211,10 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     };
   }
 
-  /** Load the model `source` holds (`config.json`, its safetensors and `tokenizer.json`, with the
-   *  tokenizer and generation configs and a chat template when it has them). */
+  /** Load the model `source` holds: a safetensors checkpoint (`config.json`, its safetensors and
+   *  `tokenizer.json`, with the tokenizer and generation configs and a chat template when it has
+   *  them) or a published MLC q4f32_1 repository (`mlc-chat-config.json`, `tensor-cache.json`, its
+   *  `params_shard_*.bin`, `tokenizer.json` and `tokenizer_config.json`). */
   static async load(source: WeightSource, options: MelatoninLoadOptions): Promise<MelatoninRuntime> {
     if (!Number.isSafeInteger(options.maxSequence) || options.maxSequence < 2) {
       throw Object.assign(new Error("A melatonin session needs a context of at least two tokens"), {
@@ -227,13 +229,17 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     const context = options.context ?? await melatoninContext();
     const optional = async (path: string) =>
       await (source.hasFile?.(path) ?? Promise.resolve(true)) ? source.readText(path).catch(() => null) : null;
-    const config = await source.readText("config.json");
-    assertAdapterLimits(context, config, options.weightDtype ?? "f16");
+    // An MLC repository has no config.json: its mlc-chat-config.json is the model's config (and
+    // carries the EOS ids native drowse's mlc_q4_torch oracle reads), and melatonin shards its
+    // embedding itself under a small binding limit.
+    const mlc = await isMlcRepository(source);
+    const config = await source.readText(mlc ? "mlc-chat-config.json" : "config.json");
+    if (!mlc) assertAdapterLimits(context, config, options.weightDtype ?? "f16");
     const settings = tokenizerSettings(
       await source.readText("tokenizer.json"),
       await optional("tokenizer_config.json"),
       config,
-      await optional("generation_config.json"),
+      mlc ? null : await optional("generation_config.json"),
       await optional("chat_template.jinja"),
     );
     const tokenizer = Tokenizer.fromJson(await source.readText("tokenizer.json"));
@@ -374,6 +380,17 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     this.prepared = null;
     this.session.free();
     this.model.free();
+  }
+}
+
+/** Whether `source` holds a published MLC q4f32_1 repository (melatonin's own test). */
+export async function isMlcRepository(source: WeightSource): Promise<boolean> {
+  if (source.hasFile !== undefined) return source.hasFile("tensor-cache.json");
+  try {
+    await source.readText("tensor-cache.json");
+    return true;
+  } catch {
+    return false;
   }
 }
 
