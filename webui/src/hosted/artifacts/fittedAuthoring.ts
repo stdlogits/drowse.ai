@@ -1,12 +1,9 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import type {
-  FinalizedBrowserCurvedLayer,
-  FinalizedBrowserAffineLayer,
-} from "../fitting/coordinator";
-import type { AffineFisherResult, TopologyResult } from "../fitting/workerContracts";
+import type { GeometryResult } from "../fitting/workerContracts";
 import type { BrowserMergedDiscoverManifold } from "./authoring";
 import type { ManifoldDomain } from "@stdlogits/drowse/webui/lib/types";
+import { requireBrowserDomain } from "@stdlogits/drowse/webui/lib/manifolds/surfaceGeometry";
 import type { DrowseArchiveManifest } from "./types";
 import { buildDrowseArchive, jsonBytes } from "./builder";
 import { encodeFp32Safetensors, type Fp32TensorInput } from "./safetensors";
@@ -18,7 +15,7 @@ import {
 
 const SHA256 = /^[a-f0-9]{64}$/;
 
-export interface BrowserFlatFitIdentity {
+export interface BrowserFitIdentity {
   runtimeIdentitySha256: string;
   contextBindingSha256: string;
   modelSourceFingerprint: string | null;
@@ -61,138 +58,132 @@ export interface BrowserAuthoredFittableManifold {
   }>;
 }
 
-export interface BrowserFittedFlatDiscoverPackInput {
-  manifold: BrowserMergedDiscoverManifold;
+export type BrowserFittableManifold =
+  | BrowserMergedDiscoverManifold
+  | BrowserAuthoredFittableManifold;
+
+export interface BrowserFittedPackInput {
+  manifold: BrowserFittableManifold;
   closure: BrowserFittedSourceClosure;
   modelId: string;
   producerVersion: string;
   drowseVersion?: string;
-  identity: BrowserFlatFitIdentity;
-  topology: TopologyResult;
-  consensusGram: Float64Array;
-  nodeCoordinates: Float64Array;
-  evaluatedLayers: ReadonlyMap<number, AffineFisherResult>;
-  layers: ReadonlyMap<number, FinalizedBrowserAffineLayer>;
+  identity: BrowserFitIdentity;
+  /** drowse-core's fitted manifold and provenance, as the fitting worker returns them. */
+  geometry: GeometryResult;
   sae?: BrowserSaeFitIdentity | null;
 }
 
-export interface BrowserFittedCurvedDiscoverPackInput {
-  manifold: BrowserMergedDiscoverManifold;
-  closure: BrowserFittedSourceClosure;
-  modelId: string;
-  producerVersion: string;
-  drowseVersion?: string;
-  identity: BrowserFlatFitIdentity;
-  topology: TopologyResult;
-  consensusGram: Float64Array;
-  evaluatedLayers: ReadonlyMap<number, AffineFisherResult>;
-  layers: ReadonlyMap<number, FinalizedBrowserCurvedLayer>;
-  sae?: BrowserSaeFitIdentity | null;
-}
-
-export interface BrowserFittedAuthoredPackInput {
-  manifold: BrowserAuthoredFittableManifold;
-  closure: BrowserFittedSourceClosure;
-  modelId: string;
-  producerVersion: string;
-  drowseVersion?: string;
-  identity: BrowserFlatFitIdentity;
-  evaluatedLayers: ReadonlyMap<number, AffineFisherResult>;
-  layers: ReadonlyMap<number, FinalizedBrowserCurvedLayer>;
-  sae?: BrowserSaeFitIdentity | null;
-}
-
-export async function browserFittedFlatDiscoverPack(
-  input: BrowserFittedFlatDiscoverPackInput,
-): Promise<Blob> {
-  validateInput(input);
-  const { manifold, identity, topology } = input;
-  const closure = prepareClosure(input.closure, true);
+/**
+ * The drowse archive of one browser fit, written from drowse-core's manifold and provenance as
+ * drowse's `save_manifold` and `_fit_geometry` write a Python fit: every layer stores its mean
+ * and typed frame; a flat layer its anchored node coordinates (and the DLS affine map), a curved
+ * or authored one its RBF surface, normalization and σ-field. The sidecar records the core's
+ * provenance under Python's names.
+ */
+export async function browserFittedPack(input: BrowserFittedPackInput): Promise<Blob> {
+  const { manifold, identity, geometry } = input;
+  validateFit(input);
+  const authored = manifold.fitMode === "authored";
+  const closure = prepareClosure(input.closure, !authored);
   const primary = `manifolds/${manifold.namespace}/${manifold.name}`;
   const nodeBytes = manifold.nodes.map((node) => jsonBytes(node.statements));
   const roles = manifold.nodes.map((node) => node.role);
   const kinds = manifold.nodes.map((node) => node.kind);
   const nodeLabels = manifold.nodes.map((node) => node.label);
-  const fittedLayers = [...input.layers.keys()].sort((left, right) => left - right);
+  const nodeCount = nodeLabels.length;
+  const layers = [...geometry.layers].sort((left, right) => left.layer - right.layer);
+  const fittedLayers = layers.map((fit) => fit.layer);
   const provenance = fitProvenance(input.modelId, fittedLayers, input.sae);
-  const domain = {
-    type: "custom",
-    embed_dim: topology.intrinsicDimensions,
-    bounds: null,
-  };
+  const core = geometry.provenance;
   const tensors: Record<string, Fp32TensorInput> = {
-    node_coords: {
-      shape: [manifold.nodes.length, topology.intrinsicDimensions],
-      data: fp32(input.nodeCoordinates, "node coordinates"),
-    },
+    node_coords: { shape: [nodeCount, geometry.coordDim], data: geometry.nodeCoords },
   };
   const shares: Record<string, number> = {};
-  for (const layer of fittedLayers) {
-    const fit = input.layers.get(layer)!;
-    tensors[`layer_${layer}.mean`] = {
-      shape: [fit.columns],
-      data: fp32(fit.mean, `layer ${layer} mean`),
-    };
-    tensors[`layer_${layer}.basis`] = {
-      shape: [fit.components, fit.columns],
-      data: fp32(fit.basis, `layer ${layer} basis`),
-    };
-    tensors[`layer_${layer}.read`] = {
-      shape: [fit.components, fit.columns],
-      data: fp32(fit.read, `layer ${layer} read`),
-    };
-    tensors[`layer_${layer}.node_coords`] = {
-      shape: [fit.nodeCount, fit.components],
-      data: fp32(fit.nodeCoordinates, `layer ${layer} node coordinates`),
-    };
-    if (fit.affineMap !== null) {
-      tensors[`layer_${layer}.affine_map`] = {
-        shape: [topology.intrinsicDimensions, fit.components],
-        data: fp32(fit.affineMap, `layer ${layer} affine map`),
-      };
+  const origins: Record<string, number[]> = {};
+  for (const fit of layers) {
+    const prefix = `layer_${fit.layer}`;
+    tensors[`${prefix}.mean`] = { shape: [fit.dim], data: fit.mean };
+    tensors[`${prefix}.basis`] = { shape: [fit.rank, fit.dim], data: fit.basis };
+    tensors[`${prefix}.read`] = { shape: [fit.rank, fit.dim], data: fit.read };
+    if (fit.node_params === null) {
+      // A flat layer: no surface, and its coordinate normalization is the identity, which a
+      // reader rebuilds from the frame; the absence of node_params marks it.
+      if (fit.node_coords !== null) {
+        tensors[`${prefix}.node_coords`] = { shape: [nodeCount, fit.rank], data: fit.node_coords };
+      }
+      if (fit.affine_map !== null) {
+        tensors[`${prefix}.affine_map`] = {
+          shape: [geometry.coordDim, fit.rank],
+          data: fit.affine_map,
+        };
+      }
+    } else {
+      const inputs = fit.node_params.length / nodeCount;
+      tensors[`${prefix}.node_params`] = { shape: [nodeCount, inputs], data: fit.node_params };
+      tensors[`${prefix}.rbf_weights`] = { shape: [nodeCount, fit.rank], data: fit.rbf_weights! };
+      tensors[`${prefix}.poly_coeffs`] = { shape: [inputs + 1, fit.rank], data: fit.poly_coeffs! };
+      tensors[`${prefix}.coord_offset`] = { shape: [inputs], data: fit.coord_offset };
+      tensors[`${prefix}.coord_scale`] = { shape: [inputs], data: fit.coord_scale };
+      if (fit.sigma_rbf_weights !== null && fit.sigma_poly_coeffs !== null) {
+        tensors[`${prefix}.sigma_rbf_weights`] = {
+          shape: [nodeCount, 1],
+          data: fit.sigma_rbf_weights,
+        };
+        tensors[`${prefix}.sigma_poly_coeffs`] = {
+          shape: [inputs + 1, 1],
+          data: fit.sigma_poly_coeffs,
+        };
+      }
     }
-    shares[String(layer)] = fit.mahalanobisShare;
+    shares[String(fit.layer)] = fit.share;
+    if (fit.origin !== null) origins[String(fit.layer)] = [...fit.origin];
   }
   const tensorName = provenance.tensorName;
   const sidecarName = tensorName.replace(/\.safetensors$/, ".json");
-  const tensorBytes = encodeFp32Safetensors(tensors, {
-    path: `${primary}/${tensorName}`,
-  });
+  const tensorBytes = encodeFp32Safetensors(tensors, { path: `${primary}/${tensorName}` });
+  const monopolar = core.effective_fit_mode === "monopolar";
   const isAuto = manifold.fitMode === "auto";
-  const isMonopolar = manifold.nodes.length === 1;
+  const sae = provenance.sae !== null;
+  const hyperparams: Record<string, unknown> = authored ? {} : { ...manifold.hyperparams };
+  if (!authored && !monopolar && !isAuto && core.diagnostics?.kind === "spectral") {
+    // What the fit ran with: spectral's resolved neighbourhood, as drowse records it.
+    hyperparams.k_nn = core.diagnostics.k_nn;
+    hyperparams.bandwidth = core.diagnostics.bandwidth;
+  }
   const sidecar = {
     format_version: 10,
     name: manifold.name,
-    method: provenance.sae !== null
-      ? isMonopolar ? "manifold_monopolar_sae" : "manifold_discover_sae"
-      : isMonopolar
-        ? "manifold_monopolar"
-      : isAuto
-        ? "manifold_discover_auto"
-        : "manifold_discover_pca",
+    method: authored
+      ? sae ? "manifold_sae" : "manifold_pca"
+      : monopolar
+        ? sae ? "manifold_monopolar_sae" : "manifold_monopolar"
+        : sae ? "manifold_discover_sae" : `manifold_discover_${manifold.fitMode}`,
     drowse_version: input.drowseVersion ?? input.producerVersion,
     fit_mode: manifold.fitMode,
-    hyperparams: manifold.hyperparams,
-    diagnostics: topologyDiagnostics(topology),
-    node_count: manifold.nodes.length,
+    hyperparams,
+    diagnostics: authored || monopolar ? {} : sidecarDiagnostics(core.diagnostics),
+    node_count: nodeCount,
     node_labels: nodeLabels,
     node_roles: roles,
     node_kinds: kinds,
-    domain,
-    node_spread_per_layer: nodeSpreadPerLayer(input.evaluatedLayers),
+    domain: geometry.domain,
+    node_spread_per_layer: core.node_spread,
     fitted_layers: fittedLayers,
     mahalanobis_share_per_layer: shares,
-    origin_per_layer: {},
+    origin_per_layer: origins,
     feature_space: provenance.featureSpace,
-    nodes_sha256: discoverManifoldNodesSha256({
-      labels: nodeLabels,
-      nodeBytes,
-      fitMode: manifold.fitMode,
-      hyperparams: manifold.hyperparams,
-      roles,
-      kinds,
-      templateSha256: closure.templateSha256,
-    }),
+    nodes_sha256: authored
+      ? authoredNodesSha256(manifold, nodeBytes)
+      : discoverManifoldNodesSha256({
+          labels: nodeLabels,
+          nodeBytes,
+          fitMode: manifold.fitMode,
+          hyperparams: manifold.hyperparams,
+          roles,
+          kinds,
+          templateSha256: closure.templateSha256,
+        }),
     sae_release: provenance.sae?.release ?? null,
     sae_revision: provenance.sae?.revision ?? null,
     sae_fingerprint: provenance.sae?.fingerprint ?? null,
@@ -206,15 +197,15 @@ export async function browserFittedFlatDiscoverPack(
     capture_render_sha256: identity.captureRenderSha256 ?? null,
     baseline_prompts_sha256: identity.baselinePromptsSha256 ?? null,
     fit_policy_version: identity.fitPolicyVersion,
-    rbf_smoothing_per_layer: {},
-    sigma_field_per_layer: {},
-    resolved_fit_mode: isAuto ? "pca" : null,
-    topology_winner: isAuto ? topology.winnerName : null,
+    rbf_smoothing_per_layer: core.rbf_smoothing,
+    sigma_field_per_layer: core.sigma_field,
+    resolved_fit_mode: isAuto ? core.effective_fit_mode : null,
+    topology_winner: isAuto ? core.topology_winner : null,
     topology_candidates: isAuto
-      ? topology.candidates.map((candidate) => ({
+      ? (core.topology_candidates ?? []).map((candidate) => ({
           name: candidate.name,
-          fit_mode: candidate.fitMode,
-          intrinsic_dim: candidate.dimensions,
+          fit_mode: candidate.fit_mode,
+          intrinsic_dim: candidate.intrinsic_dimensions,
           score: candidate.score,
           viable: candidate.viable,
           reason: candidate.reason,
@@ -226,222 +217,38 @@ export async function browserFittedFlatDiscoverPack(
     source_model_fingerprint: null,
     transfer_quality_estimate: null,
   };
-  const sidecarBytes = jsonBytes(sidecar);
-  const manifoldPayload = {
-    format_version: 10,
-    name: manifold.name,
-    description: manifold.description,
-    fit_mode: manifold.fitMode,
-    hyperparams: manifold.hyperparams,
-    nodes: manifold.nodes.map((node) => ({
-      label: node.label,
-      role: node.role,
-      kind: node.kind,
-    })),
-    source: closure.source.uri,
-    tags: closure.tags,
-    template_ref: closure.templateReference,
-  };
-  const files: Record<string, Uint8Array> = {
-    [`${primary}/manifold.json`]: jsonBytes(manifoldPayload),
-    [`${primary}/${tensorName}`]: tensorBytes,
-    [`${primary}/${sidecarName}`]: sidecarBytes,
-  };
-  manifold.nodes.forEach((node, index) => {
-    files[`${primary}/nodes/${String(index).padStart(2, "0")}_${node.label}.json`] =
-      nodeBytes[index];
-  });
-  if (closure.templatePath !== null && closure.templateBytes !== null) {
-    files[`${closure.templatePath}/template.json`] = closure.templateBytes;
-  }
-  return buildDrowseArchive({
-    primary,
-    template: closure.templatePath,
-    producerVersion: input.producerVersion,
-    source: closure.source,
-    files,
-  });
-}
-
-export async function browserFittedCurvedDiscoverPack(
-  input: BrowserFittedCurvedDiscoverPackInput,
-): Promise<Blob> {
-  validateCurvedInput(input);
-  const { manifold, identity, topology } = input;
-  const closure = prepareClosure(input.closure, true);
-  const primary = `manifolds/${manifold.namespace}/${manifold.name}`;
-  const nodeBytes = manifold.nodes.map((node) => jsonBytes(node.statements));
-  const roles = manifold.nodes.map((node) => node.role);
-  const kinds = manifold.nodes.map((node) => node.kind);
-  const nodeLabels = manifold.nodes.map((node) => node.label);
-  const fittedLayers = [...input.layers.keys()].sort((left, right) => left - right);
-  const provenance = fitProvenance(input.modelId, fittedLayers, input.sae);
-  const domain = topology.periodicDimensions > 0
+  const manifoldPayload = authored
     ? {
-        type: "box",
-        axes: Array.from({ length: topology.intrinsicDimensions }, (_, index) => ({
-          name: `theta${index}`,
-          periodic: true,
-          period: 2 * Math.PI,
-          lo: 0,
-          hi: 1,
+        format_version: 10,
+        name: manifold.name,
+        description: manifold.description,
+        fit_mode: "authored",
+        domain: manifold.domain,
+        nodes: manifold.nodes.map((node) => ({
+          label: node.label,
+          coords: [...node.coords],
+          role: node.role,
+          kind: node.kind,
         })),
+        source: closure.source.uri,
+        tags: closure.tags,
+        template_ref: null,
       }
     : {
-        type: "custom",
-        embed_dim: topology.embeddedCoordinates.length / manifold.nodes.length,
-        bounds: null,
+        format_version: 10,
+        name: manifold.name,
+        description: manifold.description,
+        fit_mode: manifold.fitMode,
+        hyperparams: manifold.hyperparams,
+        nodes: manifold.nodes.map((node) => ({ label: node.label, role: node.role, kind: node.kind })),
+        source: closure.source.uri,
+        tags: closure.tags,
+        template_ref: closure.templateReference,
       };
-  const tensors: Record<string, Fp32TensorInput> = {
-    node_coords: {
-      shape: [manifold.nodes.length, topology.intrinsicDimensions],
-      data: fp32(topology.coordinates, "node coordinates"),
-    },
-  };
-  const shares: Record<string, number> = {};
-  const origins: Record<string, number[]> = {};
-  const smoothing: Record<string, { lambda: number; edf: number; gcv: number }> = {};
-  const sigma: Record<string, { sigma_mean: number; sigma_min: number; sigma_max: number; lambda: number }> = {};
-  for (const layer of fittedLayers) {
-    const fit = input.layers.get(layer)!;
-    const prefix = `layer_${layer}`;
-    tensors[`${prefix}.mean`] = { shape: [fit.columns], data: fp32(fit.mean, `${prefix} mean`) };
-    tensors[`${prefix}.basis`] = {
-      shape: [fit.components, fit.columns],
-      data: fp32(fit.basis, `${prefix} basis`),
-    };
-    tensors[`${prefix}.read`] = {
-      shape: [fit.components, fit.columns],
-      data: fp32(fit.read, `${prefix} read`),
-    };
-    tensors[`${prefix}.node_params`] = {
-      shape: [fit.nodeCount, fit.surface.inputDimensions],
-      data: fp32(fit.surface.nodes, `${prefix} node parameters`),
-    };
-    tensors[`${prefix}.rbf_weights`] = {
-      shape: [fit.nodeCount, fit.components],
-      data: fp32(fit.surface.weights, `${prefix} RBF weights`),
-    };
-    tensors[`${prefix}.poly_coeffs`] = {
-      shape: [fit.surface.inputDimensions + 1, fit.components],
-      data: fp32(fit.surface.polynomial, `${prefix} polynomial coefficients`),
-    };
-    tensors[`${prefix}.coord_offset`] = {
-      shape: [fit.surface.inputDimensions],
-      data: fp32(fit.surface.coordinateOffset, `${prefix} coordinate offset`),
-    };
-    tensors[`${prefix}.coord_scale`] = {
-      shape: [fit.surface.inputDimensions],
-      data: fp32(fit.surface.coordinateScale, `${prefix} coordinate scale`),
-    };
-    if (fit.sigmaSurface !== null) {
-      tensors[`${prefix}.sigma_rbf_weights`] = {
-        shape: [fit.nodeCount, 1],
-        data: fp32(fit.sigmaSurface.weights, `${prefix} sigma weights`),
-      };
-      tensors[`${prefix}.sigma_poly_coeffs`] = {
-        shape: [fit.surface.inputDimensions + 1, 1],
-        data: fp32(fit.sigmaSurface.polynomial, `${prefix} sigma polynomial coefficients`),
-      };
-    }
-    shares[String(layer)] = fit.mahalanobisShare;
-    origins[String(layer)] = [...fit.origin];
-    smoothing[String(layer)] = {
-      lambda: fit.surface.lambda,
-      edf: fit.surface.effectiveDegreesOfFreedom,
-      gcv: fit.surface.gcv,
-    };
-    if (fit.sigmaSummary !== null) {
-      sigma[String(layer)] = {
-        sigma_mean: fit.sigmaSummary.mean,
-        sigma_min: fit.sigmaSummary.min,
-        sigma_max: fit.sigmaSummary.max,
-        lambda: fit.sigmaSummary.lambda,
-      };
-    }
-  }
-  const tensorName = provenance.tensorName;
-  const sidecarName = tensorName.replace(/\.safetensors$/, ".json");
-  const tensorBytes = encodeFp32Safetensors(tensors, { path: `${primary}/${tensorName}` });
-  const isAuto = manifold.fitMode === "auto";
-  const sidecar = {
-    format_version: 10,
-    name: manifold.name,
-    method: provenance.sae !== null
-      ? "manifold_discover_sae"
-      : isAuto ? "manifold_discover_auto" : "manifold_discover_spectral",
-    drowse_version: input.drowseVersion ?? input.producerVersion,
-    fit_mode: manifold.fitMode,
-    hyperparams: manifold.hyperparams,
-    diagnostics: topologyDiagnostics(topology),
-    node_count: manifold.nodes.length,
-    node_labels: nodeLabels,
-    node_roles: roles,
-    node_kinds: kinds,
-    domain,
-    node_spread_per_layer: nodeSpreadPerLayer(input.evaluatedLayers),
-    fitted_layers: fittedLayers,
-    mahalanobis_share_per_layer: shares,
-    origin_per_layer: origins,
-    feature_space: provenance.featureSpace,
-    nodes_sha256: discoverManifoldNodesSha256({
-      labels: nodeLabels,
-      nodeBytes,
-      fitMode: manifold.fitMode,
-      hyperparams: manifold.hyperparams,
-      roles,
-      kinds,
-      templateSha256: closure.templateSha256,
-    }),
-    sae_release: provenance.sae?.release ?? null,
-    sae_revision: provenance.sae?.revision ?? null,
-    sae_fingerprint: provenance.sae?.fingerprint ?? null,
-    sae_ids_by_layer: provenance.saeIds,
-    sae_full_coverage: provenance.sae?.fullCoverage ?? false,
-    model_fingerprint: identity.runtimeIdentitySha256,
-    context_binding_sha256: identity.contextBindingSha256,
-    model_source_fingerprint: identity.modelSourceFingerprint,
-    capture_sha256: identity.captureSha256,
-    capture_version: identity.captureVersion,
-    capture_render_sha256: identity.captureRenderSha256 ?? null,
-    baseline_prompts_sha256: identity.baselinePromptsSha256 ?? null,
-    fit_policy_version: identity.fitPolicyVersion,
-    rbf_smoothing_per_layer: smoothing,
-    sigma_field_per_layer: sigma,
-    resolved_fit_mode: isAuto ? "spectral" : null,
-    topology_winner: isAuto ? topology.winnerName : null,
-    topology_candidates: isAuto
-      ? topology.candidates.map((candidate) => ({
-          name: candidate.name,
-          fit_mode: candidate.fitMode,
-          intrinsic_dim: candidate.dimensions,
-          score: candidate.score,
-          viable: candidate.viable,
-          reason: candidate.reason,
-        }))
-      : [],
-    components: null,
-    bake_policy: null,
-    source_model_id: null,
-    source_model_fingerprint: null,
-    transfer_quality_estimate: null,
-  };
-  const sidecarBytes = jsonBytes(sidecar);
-  const manifoldPayload = {
-    format_version: 10,
-    name: manifold.name,
-    description: manifold.description,
-    fit_mode: manifold.fitMode,
-    hyperparams: manifold.hyperparams,
-    nodes: manifold.nodes.map((node) => ({ label: node.label, role: node.role, kind: node.kind })),
-    source: closure.source.uri,
-    tags: closure.tags,
-    template_ref: closure.templateReference,
-  };
   const files: Record<string, Uint8Array> = {
     [`${primary}/manifold.json`]: jsonBytes(manifoldPayload),
     [`${primary}/${tensorName}`]: tensorBytes,
-    [`${primary}/${sidecarName}`]: sidecarBytes,
+    [`${primary}/${sidecarName}`]: jsonBytes(sidecar),
   };
   manifold.nodes.forEach((node, index) => {
     files[`${primary}/nodes/${String(index).padStart(2, "0")}_${node.label}.json`] = nodeBytes[index];
@@ -458,175 +265,74 @@ export async function browserFittedCurvedDiscoverPack(
   });
 }
 
-export async function browserFittedAuthoredPack(
-  input: BrowserFittedAuthoredPackInput,
-): Promise<Blob> {
-  validateAuthoredInput(input);
-  const { manifold, identity } = input;
-  const closure = prepareClosure(input.closure, false);
-  const primary = `manifolds/${manifold.namespace}/${manifold.name}`;
-  const nodeBytes = manifold.nodes.map((node) => jsonBytes(node.statements));
-  const roles = manifold.nodes.map((node) => node.role);
-  const kinds = manifold.nodes.map((node) => node.kind);
-  const nodeLabels = manifold.nodes.map((node) => node.label);
-  const fittedLayers = [...input.layers.keys()].sort((left, right) => left - right);
-  const provenance = fitProvenance(input.modelId, fittedLayers, input.sae);
-  const intrinsicDimensions = domainDimensions(manifold.domain);
-  const nodeCoordinates = Float64Array.from(manifold.nodes.flatMap((node) => [...node.coords]));
-  const tensors: Record<string, Fp32TensorInput> = {
-    node_coords: {
-      shape: [manifold.nodes.length, intrinsicDimensions],
-      data: fp32(nodeCoordinates, "node coordinates"),
-    },
+/** drowse's `_diagnostics_to_dict`: the core's diagnostics under the sidecar's names. */
+function sidecarDiagnostics(
+  diagnostics: GeometryResult["provenance"]["diagnostics"],
+): Record<string, unknown> {
+  if (diagnostics === null) return {};
+  if (diagnostics.kind === "pca") {
+    return {
+      per_component_variance: [...diagnostics.per_component_variance],
+      cumulative_variance: [...diagnostics.cumulative_variance],
+      picked_k: diagnostics.picked_k,
+      threshold: diagnostics.threshold,
+    };
+  }
+  return {
+    eigenvalues: [...diagnostics.eigenvalues],
+    picked_k: diagnostics.picked_k,
+    // `gap_index` aliases `picked_k`; a disconnected graph raises, so one component.
+    gap_index: diagnostics.picked_k,
+    gap_magnitude: diagnostics.gap_magnitude,
+    bandwidth: diagnostics.bandwidth,
+    k_nn: diagnostics.k_nn,
+    component_count: 1,
+    heuristic_k: diagnostics.heuristic_k,
+    pinned: diagnostics.pinned,
+    ...(diagnostics.min_dim === null ? {} : { min_dim: diagnostics.min_dim }),
   };
-  const shares: Record<string, number> = {};
-  const origins: Record<string, number[]> = {};
-  const smoothing: Record<string, { lambda: number; edf: number; gcv: number }> = {};
-  const sigma: Record<string, {
-    sigma_mean: number;
-    sigma_min: number;
-    sigma_max: number;
-    lambda: number;
-  }> = {};
-  for (const layer of fittedLayers) {
-    const fit = input.layers.get(layer)!;
-    const prefix = `layer_${layer}`;
-    tensors[`${prefix}.mean`] = {
-      shape: [fit.columns],
-      data: fp32(fit.mean, `${prefix} mean`),
-    };
-    tensors[`${prefix}.basis`] = {
-      shape: [fit.components, fit.columns],
-      data: fp32(fit.basis, `${prefix} basis`),
-    };
-    tensors[`${prefix}.read`] = {
-      shape: [fit.components, fit.columns],
-      data: fp32(fit.read, `${prefix} read`),
-    };
-    tensors[`${prefix}.node_params`] = {
-      shape: [fit.nodeCount, fit.surface.inputDimensions],
-      data: fp32(fit.surface.nodes, `${prefix} node parameters`),
-    };
-    tensors[`${prefix}.rbf_weights`] = {
-      shape: [fit.nodeCount, fit.components],
-      data: fp32(fit.surface.weights, `${prefix} RBF weights`),
-    };
-    tensors[`${prefix}.poly_coeffs`] = {
-      shape: [fit.surface.inputDimensions + 1, fit.components],
-      data: fp32(fit.surface.polynomial, `${prefix} polynomial coefficients`),
-    };
-    tensors[`${prefix}.coord_offset`] = {
-      shape: [fit.surface.inputDimensions],
-      data: fp32(fit.surface.coordinateOffset, `${prefix} coordinate offset`),
-    };
-    tensors[`${prefix}.coord_scale`] = {
-      shape: [fit.surface.inputDimensions],
-      data: fp32(fit.surface.coordinateScale, `${prefix} coordinate scale`),
-    };
-    if (fit.sigmaSurface !== null) {
-      tensors[`${prefix}.sigma_rbf_weights`] = {
-        shape: [fit.nodeCount, 1],
-        data: fp32(fit.sigmaSurface.weights, `${prefix} sigma weights`),
-      };
-      tensors[`${prefix}.sigma_poly_coeffs`] = {
-        shape: [fit.surface.inputDimensions + 1, 1],
-        data: fp32(fit.sigmaSurface.polynomial, `${prefix} sigma polynomial coefficients`),
-      };
-    }
-    shares[String(layer)] = fit.mahalanobisShare;
-    origins[String(layer)] = [...fit.origin];
-    smoothing[String(layer)] = {
-      lambda: fit.surface.lambda,
-      edf: fit.surface.effectiveDegreesOfFreedom,
-      gcv: fit.surface.gcv,
-    };
-    if (fit.sigmaSummary !== null) {
-      sigma[String(layer)] = {
-        sigma_mean: fit.sigmaSummary.mean,
-        sigma_min: fit.sigmaSummary.min,
-        sigma_max: fit.sigmaSummary.max,
-        lambda: fit.sigmaSummary.lambda,
-      };
+}
+
+function validateFit(input: BrowserFittedPackInput): void {
+  const { manifold, geometry } = input;
+  if (!input.modelId || !input.producerVersion) {
+    throw new TypeError("Browser fitted publication requires model and producer identities");
+  }
+  validateIdentity(input.identity, manifold.fitMode);
+  const nodeCount = manifold.nodes.length;
+  if (
+    geometry.nodeLabels.length !== nodeCount ||
+    geometry.nodeLabels.some((label, index) => label !== manifold.nodes[index].label) ||
+    geometry.nodeCoords.length !== nodeCount * geometry.coordDim ||
+    !geometry.nodeCoords.every(Number.isFinite) || geometry.layers.length === 0
+  ) {
+    throw new TypeError("Browser fitted publication has incomplete fitted geometry");
+  }
+  if (manifold.fitMode === "authored") {
+    const dimensions = domainDimensions(manifold.domain);
+    if (manifold.nodes.some((node) =>
+      node.coords.length !== dimensions || node.coords.some((value) => !Number.isFinite(value))
+    )) {
+      throw new TypeError("Browser authored fitted publication has invalid node geometry");
     }
   }
-  const tensorName = provenance.tensorName;
-  const sidecarName = tensorName.replace(/\.safetensors$/, ".json");
-  const tensorBytes = encodeFp32Safetensors(tensors, { path: `${primary}/${tensorName}` });
-  const sidecar = {
-    format_version: 10,
-    name: manifold.name,
-    method: provenance.sae === null ? "manifold_pca" : "manifold_sae",
-    drowse_version: input.drowseVersion ?? input.producerVersion,
-    fit_mode: "authored",
-    hyperparams: {},
-    diagnostics: {},
-    node_count: manifold.nodes.length,
-    node_labels: nodeLabels,
-    node_roles: roles,
-    node_kinds: kinds,
-    domain: manifold.domain,
-    node_spread_per_layer: nodeSpreadPerLayer(input.evaluatedLayers),
-    fitted_layers: fittedLayers,
-    mahalanobis_share_per_layer: shares,
-    origin_per_layer: origins,
-    feature_space: provenance.featureSpace,
-    nodes_sha256: authoredNodesSha256(manifold, nodeBytes),
-    sae_release: provenance.sae?.release ?? null,
-    sae_revision: provenance.sae?.revision ?? null,
-    sae_fingerprint: provenance.sae?.fingerprint ?? null,
-    sae_ids_by_layer: provenance.saeIds,
-    sae_full_coverage: provenance.sae?.fullCoverage ?? false,
-    model_fingerprint: identity.runtimeIdentitySha256,
-    context_binding_sha256: identity.contextBindingSha256,
-    model_source_fingerprint: identity.modelSourceFingerprint,
-    capture_sha256: identity.captureSha256,
-    capture_version: identity.captureVersion,
-    capture_render_sha256: identity.captureRenderSha256 ?? null,
-    baseline_prompts_sha256: identity.baselinePromptsSha256 ?? null,
-    fit_policy_version: identity.fitPolicyVersion,
-    rbf_smoothing_per_layer: smoothing,
-    sigma_field_per_layer: sigma,
-    resolved_fit_mode: null,
-    topology_winner: null,
-    topology_candidates: [],
-    components: null,
-    bake_policy: null,
-    source_model_id: null,
-    source_model_fingerprint: null,
-    transfer_quality_estimate: null,
-  };
-  const sidecarBytes = jsonBytes(sidecar);
-  const manifoldPayload = {
-    format_version: 10,
-    name: manifold.name,
-    description: manifold.description,
-    fit_mode: "authored",
-    domain: manifold.domain,
-    nodes: manifold.nodes.map((node) => ({
-      label: node.label,
-      coords: [...node.coords],
-      role: node.role,
-      kind: node.kind,
-    })),
-    source: closure.source.uri,
-    tags: closure.tags,
-    template_ref: null,
-  };
-  const files: Record<string, Uint8Array> = {
-    [`${primary}/manifold.json`]: jsonBytes(manifoldPayload),
-    [`${primary}/${tensorName}`]: tensorBytes,
-    [`${primary}/${sidecarName}`]: sidecarBytes,
-  };
-  manifold.nodes.forEach((node, index) => {
-    files[`${primary}/nodes/${String(index).padStart(2, "0")}_${node.label}.json`] = nodeBytes[index];
-  });
-  return buildDrowseArchive({
-    primary,
-    template: null,
-    producerVersion: input.producerVersion,
-    source: closure.source,
-    files,
-  });
+  const raw = input.sae == null;
+  for (const fit of geometry.layers) {
+    const arrays = [fit.mean, fit.basis, fit.read, fit.coord_offset, fit.coord_scale,
+      fit.node_params, fit.rbf_weights, fit.poly_coeffs, fit.sigma_rbf_weights,
+      fit.sigma_poly_coeffs, fit.node_coords, fit.affine_map, fit.origin];
+    const curved = fit.node_params !== null;
+    if (
+      !Number.isSafeInteger(fit.layer) || fit.layer < 0 || fit.rank <= 0 || fit.dim < fit.rank ||
+      !Number.isFinite(fit.share) || fit.share <= 0 ||
+      arrays.some((values) => values !== null && !values.every(Number.isFinite)) ||
+      // A curved raw fit carries its σ-field and its neutral origin; a feature-space fit
+      // models no raw tube.
+      (curved && (fit.origin === null || raw !== (fit.sigma_rbf_weights !== null)))
+    ) {
+      throw new TypeError(`Browser fitted publication has invalid layer ${fit.layer}`);
+    }
+  }
 }
 
 interface PreparedBrowserFittedSourceClosure {
@@ -693,286 +399,7 @@ function prepareClosure(
   };
 }
 
-function nodeSpreadPerLayer(
-  layers: ReadonlyMap<number, AffineFisherResult>,
-): Record<string, number> {
-  const result: Record<string, number> = {};
-  for (const [layer, fit] of [...layers].sort(([left], [right]) => left - right)) {
-    let spread = 0;
-    for (let node = 0; node < fit.nodeCount; node += 1) {
-      spread += fit.whitenedGram[node * fit.nodeCount + node];
-    }
-    if (!Number.isFinite(spread)) {
-      throw new TypeError(`Browser fitted publication has invalid node spread at layer ${layer}`);
-    }
-    result[String(layer)] = Math.max(0, spread);
-  }
-  return result;
-}
-
-function topologyDiagnostics(
-  topology: TopologyResult,
-): Record<string, unknown> {
-  const diagnostics = topology.diagnostics;
-  if (diagnostics.kind === "pca") {
-    return {
-      per_component_variance: [...diagnostics.perComponentVariance],
-      cumulative_variance: [...diagnostics.cumulativeVariance],
-      picked_k: diagnostics.pickedDimensions,
-      threshold: diagnostics.threshold,
-    };
-  }
-  return {
-    eigenvalues: [...diagnostics.eigenvalues],
-    picked_k: diagnostics.pickedDimensions,
-    gap_index: diagnostics.pickedDimensions,
-    gap_magnitude: diagnostics.gapMagnitude,
-    bandwidth: diagnostics.bandwidth,
-    k_nn: diagnostics.kNn,
-    component_count: diagnostics.componentCount,
-    heuristic_k: diagnostics.heuristicDimensions,
-    pinned: diagnostics.pinned,
-    ...(diagnostics.minDimensions === null ? {} : { min_dim: diagnostics.minDimensions }),
-  };
-}
-
-function validateEvaluatedLayers(
-  layers: ReadonlyMap<number, AffineFisherResult>,
-  nodeCount: number,
-  fittedLayers: ReadonlyMap<number, AffineFisherResult>,
-): void {
-  if (!(layers instanceof Map) || layers.size === 0) {
-    throw new TypeError("Browser fitted publication has no evaluated layer diagnostics");
-  }
-  for (const layer of fittedLayers.keys()) {
-    if (!layers.has(layer)) {
-      throw new TypeError(`Browser fitted publication is missing evaluated layer ${layer}`);
-    }
-  }
-  for (const [layer, fit] of layers) {
-    if (
-      !Number.isSafeInteger(layer) || layer < 0 || fit.nodeCount !== nodeCount ||
-      fit.whitenedGram.length !== nodeCount * nodeCount || !finiteValues(fit.whitenedGram)
-    ) {
-      throw new TypeError(`Browser fitted publication has invalid evaluated layer ${layer}`);
-    }
-  }
-}
-
-function validateInput(input: BrowserFittedFlatDiscoverPackInput): void {
-  if (input.manifold.fitMode !== "pca" && input.manifold.fitMode !== "auto") {
-    throw new TypeError("Browser flat fitted publication requires a pca or auto manifold");
-  }
-  if (input.topology.fitMode !== "pca" || input.topology.intrinsicDimensions <= 0) {
-    throw new TypeError("Browser flat fitted publication requires a flat PCA topology winner");
-  }
-  if (input.manifold.fitMode === "auto" && input.topology.candidates.length === 0) {
-    throw new TypeError("Browser automatic fitted publication requires topology candidates");
-  }
-  if (!input.modelId || !input.producerVersion) {
-    throw new TypeError("Browser flat fitted publication requires model and producer identities");
-  }
-  const { identity } = input;
-  for (const [label, value] of [
-    ["runtime identity", identity.runtimeIdentitySha256],
-    ["context binding", identity.contextBindingSha256],
-    ["capture identity", identity.captureSha256],
-  ] as const) {
-    if (!SHA256.test(value)) throw new TypeError(`Browser flat fit ${label} is invalid`);
-  }
-  for (const [label, value] of [
-    ["model source fingerprint", identity.modelSourceFingerprint],
-    ["capture render digest", identity.captureRenderSha256],
-    ["baseline prompt digest", identity.baselinePromptsSha256],
-  ] as const) {
-    if (value !== null && value !== undefined && !SHA256.test(value)) {
-      throw new TypeError(`Browser flat fit ${label} is invalid`);
-    }
-  }
-  for (const [label, value] of [
-    ["capture version", identity.captureVersion],
-    ["fit policy version", identity.fitPolicyVersion],
-  ] as const) {
-    if (!Number.isSafeInteger(value) || value < 0) {
-      throw new TypeError(`Browser flat fit ${label} is invalid`);
-    }
-  }
-  const nodeCount = input.manifold.nodes.length;
-  const dimensions = input.topology.intrinsicDimensions;
-  if (
-    input.nodeCoordinates.length !== nodeCount * dimensions || input.layers.size === 0 ||
-    input.consensusGram.length !== nodeCount * nodeCount || !finiteValues(input.consensusGram)
-  ) {
-    throw new TypeError("Browser flat fitted publication has incomplete fitted geometry");
-  }
-  validateEvaluatedLayers(input.evaluatedLayers, nodeCount, input.layers);
-  for (const [layer, fit] of input.layers) {
-    if (!Number.isSafeInteger(layer) || layer < 0 || fit.nodeCount !== nodeCount ||
-      fit.components <= 0 || fit.components > dimensions || fit.columns < fit.components ||
-      fit.mean.length !== fit.columns || fit.basis.length !== fit.components * fit.columns ||
-      fit.read.length !== fit.components * fit.columns ||
-      fit.nodeCoordinates.length !== nodeCount * fit.components ||
-      !Number.isFinite(fit.mahalanobisShare) || fit.mahalanobisShare <= 0 ||
-      (fit.affineMap === null
-        ? fit.components !== dimensions
-        : fit.affineMap.length !== dimensions * fit.components)
-    ) {
-      throw new TypeError(`Browser flat fitted publication has invalid layer ${layer}`);
-    }
-  }
-}
-
-function validateCurvedInput(input: BrowserFittedCurvedDiscoverPackInput): void {
-  if (input.manifold.fitMode !== "spectral" && input.manifold.fitMode !== "auto") {
-    throw new TypeError("Browser curved fitted publication requires a spectral or auto manifold");
-  }
-  if (input.topology.fitMode !== "spectral" || input.topology.intrinsicDimensions <= 0) {
-    throw new TypeError("Browser curved fitted publication requires a curved topology winner");
-  }
-  if (input.manifold.fitMode === "auto" && input.topology.candidates.length === 0) {
-    throw new TypeError("Browser automatic curved publication requires topology candidates");
-  }
-  if (!input.modelId || !input.producerVersion) {
-    throw new TypeError("Browser curved fitted publication requires model and producer identities");
-  }
-  const { identity } = input;
-  for (const [label, value] of [
-    ["runtime identity", identity.runtimeIdentitySha256],
-    ["context binding", identity.contextBindingSha256],
-    ["capture identity", identity.captureSha256],
-  ] as const) {
-    if (!SHA256.test(value)) throw new TypeError(`Browser curved fit ${label} is invalid`);
-  }
-  for (const [label, value] of [
-    ["model source fingerprint", identity.modelSourceFingerprint],
-    ["capture render digest", identity.captureRenderSha256],
-    ["baseline prompt digest", identity.baselinePromptsSha256],
-  ] as const) {
-    if (value !== null && value !== undefined && !SHA256.test(value)) {
-      throw new TypeError(`Browser curved fit ${label} is invalid`);
-    }
-  }
-  for (const [label, value] of [
-    ["capture version", identity.captureVersion],
-    ["fit policy version", identity.fitPolicyVersion],
-  ] as const) {
-    if (!Number.isSafeInteger(value) || value < 0) {
-      throw new TypeError(`Browser curved fit ${label} is invalid`);
-    }
-  }
-  const nodeCount = input.manifold.nodes.length;
-  const intrinsicDimensions = input.topology.intrinsicDimensions;
-  const embeddedDimensions = input.topology.embeddedCoordinates.length / nodeCount;
-  if (
-    !Number.isSafeInteger(intrinsicDimensions) || intrinsicDimensions <= 0 ||
-    input.topology.coordinates.length !== nodeCount * intrinsicDimensions ||
-    input.consensusGram.length !== nodeCount * nodeCount ||
-    !finiteValues(input.consensusGram) ||
-    !Number.isSafeInteger(embeddedDimensions) || embeddedDimensions <= 0 ||
-    input.layers.size === 0 ||
-    (input.topology.periodicDimensions === 0
-      ? embeddedDimensions !== intrinsicDimensions
-      : input.topology.periodicDimensions !== intrinsicDimensions ||
-        embeddedDimensions !== 2 * intrinsicDimensions)
-  ) {
-    throw new TypeError("Browser curved fitted publication has incomplete topology geometry");
-  }
-  validateEvaluatedLayers(input.evaluatedLayers, nodeCount, input.layers);
-  for (const [layer, fit] of input.layers) {
-    const surface = fit.surface;
-    const sigma = fit.sigmaSurface;
-    const sigmaSummary = fit.sigmaSummary;
-    const sigmaValid = sigma !== null && sigmaSummary !== null &&
-      sigma.nodeCount === nodeCount && sigma.inputDimensions === embeddedDimensions &&
-      sigma.outputDimensions === 1 && sigma.weights.length === nodeCount &&
-      sigma.polynomial.length === embeddedDimensions + 1 &&
-      sameValues(surface.nodes, sigma.nodes) &&
-      sameValues(surface.coordinateOffset, sigma.coordinateOffset) &&
-      sameValues(surface.coordinateScale, sigma.coordinateScale) &&
-      [sigma.weights, sigma.polynomial].every(finiteValues) &&
-      [sigma.lambda, sigma.effectiveDegreesOfFreedom, sigma.gcv,
-        sigmaSummary.mean, sigmaSummary.min, sigmaSummary.max,
-        sigmaSummary.lambda].every(Number.isFinite) &&
-      sigmaSummary.min > 0 && sigmaSummary.mean > 0 &&
-      sigmaSummary.max >= sigmaSummary.min && sigmaSummary.lambda === sigma.lambda;
-    if (
-      !Number.isSafeInteger(layer) || layer < 0 || fit.nodeCount !== nodeCount ||
-      fit.components <= 0 || fit.columns < fit.components ||
-      fit.mean.length !== fit.columns || fit.basis.length !== fit.components * fit.columns ||
-      fit.read.length !== fit.components * fit.columns ||
-      !Number.isFinite(fit.mahalanobisShare) || fit.mahalanobisShare <= 0 ||
-      surface.nodeCount !== nodeCount || surface.inputDimensions !== embeddedDimensions ||
-      surface.outputDimensions !== fit.components ||
-      surface.nodes.length !== nodeCount * embeddedDimensions ||
-      surface.weights.length !== nodeCount * fit.components ||
-      surface.polynomial.length !== (embeddedDimensions + 1) * fit.components ||
-      surface.coordinateOffset.length !== embeddedDimensions ||
-      surface.coordinateScale.length !== embeddedDimensions ||
-      (input.sae == null ? !sigmaValid : sigma !== null || sigmaSummary !== null) ||
-      fit.origin.length !== intrinsicDimensions || !Number.isFinite(fit.originDistance) ||
-      fit.originDistance < 0 ||
-      ![fit.origin, fit.mean, fit.basis, fit.read, surface.nodes, surface.weights,
-        surface.polynomial, surface.coordinateOffset, surface.coordinateScale].every(finiteValues) ||
-      !surface.coordinateScale.every((value) => value > 0) ||
-      ![surface.lambda, surface.effectiveDegreesOfFreedom, surface.gcv].every(Number.isFinite)
-    ) {
-      throw new TypeError(`Browser curved fitted publication has invalid layer ${layer}`);
-    }
-  }
-}
-
-function validateAuthoredInput(input: BrowserFittedAuthoredPackInput): void {
-  if (!input.modelId || !input.producerVersion || input.manifold.nodes.length < 3) {
-    throw new TypeError("Browser authored fitted publication is incomplete");
-  }
-  validateIdentity(input.identity, "authored");
-  const intrinsicDimensions = domainDimensions(input.manifold.domain);
-  const embeddedDimensions = embeddedDomainDimensions(input.manifold.domain);
-  if (input.layers.size === 0 || input.manifold.nodes.some((node) =>
-    node.coords.length !== intrinsicDimensions || node.coords.some((value) => !Number.isFinite(value))
-  )) {
-    throw new TypeError("Browser authored fitted publication has invalid node geometry");
-  }
-  validateEvaluatedLayers(input.evaluatedLayers, input.manifold.nodes.length, input.layers);
-  for (const [layer, fit] of input.layers) {
-    const surface = fit.surface;
-    const sigma = fit.sigmaSurface;
-    const sigmaSummary = fit.sigmaSummary;
-    const sigmaValid = sigma !== null && sigmaSummary !== null &&
-      sigma.nodeCount === fit.nodeCount && sigma.inputDimensions === embeddedDimensions &&
-      sigma.outputDimensions === 1 && sigma.weights.length === fit.nodeCount &&
-      sigma.polynomial.length === embeddedDimensions + 1 &&
-      sameValues(surface.nodes, sigma.nodes) &&
-      sameValues(surface.coordinateOffset, sigma.coordinateOffset) &&
-      sameValues(surface.coordinateScale, sigma.coordinateScale) &&
-      sigmaSummary.lambda === sigma.lambda && sigmaSummary.min > 0 &&
-      sigmaSummary.mean > 0 && sigmaSummary.max >= sigmaSummary.min;
-    if (
-      !Number.isSafeInteger(layer) || layer < 0 || fit.nodeCount !== input.manifold.nodes.length ||
-      fit.components <= 0 || fit.columns < fit.components ||
-      fit.mean.length !== fit.columns || fit.basis.length !== fit.components * fit.columns ||
-      fit.read.length !== fit.components * fit.columns ||
-      !Number.isFinite(fit.mahalanobisShare) || fit.mahalanobisShare <= 0 ||
-      surface.nodeCount !== fit.nodeCount || surface.inputDimensions !== embeddedDimensions ||
-      surface.outputDimensions !== fit.components ||
-      surface.nodes.length !== fit.nodeCount * embeddedDimensions ||
-      surface.weights.length !== fit.nodeCount * fit.components ||
-      surface.polynomial.length !== (embeddedDimensions + 1) * fit.components ||
-      surface.coordinateOffset.length !== embeddedDimensions ||
-      surface.coordinateScale.length !== embeddedDimensions ||
-      fit.origin.length !== intrinsicDimensions || !Number.isFinite(fit.originDistance) ||
-      fit.originDistance < 0 ||
-      (input.sae == null ? !sigmaValid : sigma !== null || sigmaSummary !== null) ||
-      ![fit.origin, fit.mean, fit.basis, fit.read, surface.nodes, surface.weights,
-        surface.polynomial, surface.coordinateOffset, surface.coordinateScale].every(finiteValues) ||
-      !surface.coordinateScale.every((value) => value > 0)
-    ) {
-      throw new TypeError(`Browser authored fitted publication has invalid layer ${layer}`);
-    }
-  }
-}
-
-function validateIdentity(identity: BrowserFlatFitIdentity, kind: string): void {
+function validateIdentity(identity: BrowserFitIdentity, kind: string): void {
   for (const [label, value] of [
     ["runtime identity", identity.runtimeIdentitySha256],
     ["context binding", identity.contextBindingSha256],
@@ -1064,14 +491,6 @@ function domainDimensions(domain: ManifoldDomain): number {
     throw new TypeError("Browser authored custom domain has an invalid embed_dim");
   }
   return dimensions as number;
-}
-
-function embeddedDomainDimensions(domain: ManifoldDomain): number {
-  if (domain.type === "box") {
-    return domain.axes.reduce((total, axis) => total + (axis.periodic ? 2 : 1), 0);
-  }
-  if (domain.type === "sphere") return domain.dim + 1;
-  return domainDimensions(domain);
 }
 
 function authoredNodesSha256(
@@ -1202,23 +621,3 @@ function pythonFloatRepr(value: number): string {
   const mantissa = digits.length === 1 ? digits : `${digits[0]}.${digits.slice(1)}`;
   return `${sign}${mantissa}e${exponent >= 0 ? "+" : "-"}${Math.abs(exponent).toString().padStart(2, "0")}`;
 }
-
-function sameValues(left: Float64Array, right: Float64Array): boolean {
-  return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
-function finiteValues(values: Float64Array): boolean {
-  return values.every(Number.isFinite);
-}
-
-function fp32(values: Float64Array, label: string): Float32Array {
-  const output = new Float32Array(values.length);
-  for (let index = 0; index < values.length; index += 1) {
-    output[index] = values[index];
-    if (!Number.isFinite(values[index]) || !Number.isFinite(output[index])) {
-      throw new TypeError(`Browser fitted ${label} contains a non-finite fp32 value`);
-    }
-  }
-  return output;
-}
-import { requireBrowserDomain } from "@stdlogits/drowse/webui/lib/manifolds/surfaceGeometry";

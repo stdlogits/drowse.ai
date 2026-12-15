@@ -9,11 +9,10 @@ export {
   verifyDrowseArchive,
 } from "./drowseArchive";
 export {
-  browserFittedCurvedDiscoverPack,
-  browserFittedFlatDiscoverPack,
-  type BrowserFittedCurvedDiscoverPackInput,
-  type BrowserFittedFlatDiscoverPackInput,
-  type BrowserFlatFitIdentity,
+  browserFittedPack,
+  type BrowserFitIdentity,
+  type BrowserFittableManifold,
+  type BrowserFittedPackInput,
 } from "./fittedAuthoring";
 export type { BrowserMergedDiscoverManifold } from "./authoring";
 export type { ParsedDrowseTensorFilename } from "./drowseArchive";

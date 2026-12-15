@@ -175,21 +175,22 @@ try {
   assert.ok(transformed.code.includes("for (const context of contexts)"));
   assert.ok(transformed.code.includes("contextTokens: context.contextTokens"));
   assert.ok(transformed.code.includes("fittingWorker.dispose()"));
-  assert.ok(transformed.code.includes("consensusGram: foundation.consensusGram"));
-  assert.ok(transformed.code.includes("evaluatedLayers: foundation.layers"));
-  // One-node concepts fold monopolar; the whitener comes from the native neutral rows when given.
-  assert.ok(transformed.code.includes("manifold.nodes.length === 1"));
-  assert.ok(transformed.code.includes("monopolarFoundation(centroids, whiteners)"));
+  // drowse-core fits every concept (a one-node one folds monopolar) and one builder writes the
+  // pack; the whitener comes from the native neutral rows when given.
+  assert.ok(transformed.code.includes("coordinator.fitGeometry("));
+  assert.ok(transformed.code.includes("geometry: fitted.geometry"));
+  assert.ok(transformed.code.includes("browserFittedPack(packInput)"));
   assert.ok(transformed.code.includes('fetch("/neutral-rows"'));
   assert.ok(transformed.code.includes("fitNeutralWhitener(fitting, native.matrices, native.rows, columns, layerMap)"));
 
-  // The monopolar fold against drowse's own (`_fit_monopolar`, `fold_directions_to_subspace`):
-  // the kernel's whitener over neutral rows, a concept centroid, and drowse's fp32 whitener over
-  // the same rows give the same ray and share.
-  const [{ monopolarFoundation }, { fitNeutralWhitener }, { loadDrowseCore }] = await Promise.all([
-    vite.ssrLoadModule("/src/hosted/fitting/monopolar.ts"),
+  // drowse-core's monopolar fold from the browser's whitener, against drowse's own
+  // (`_fit_monopolar`, `fold_directions_to_subspace`): the kernel's whitener over neutral rows,
+  // handed to the core as factors, and drowse's fp32 whitener over the same rows give the same
+  // ray and share.
+  const [{ fitNeutralWhitener }, { loadDrowseCore }, { runGeometryJob }] = await Promise.all([
     vite.ssrLoadModule("/src/hosted/fitting/neutralWhitener.ts"),
     vite.ssrLoadModule("/src/hosted/runtime/drowseCore.ts"),
+    vite.ssrLoadModule("/src/hosted/fitting/geometry.ts"),
   ]);
   const kernel = await loadDrowseCore();
   const N = 12;
@@ -200,12 +201,19 @@ try {
   const neutralRows = layerMap.map((layer) => Array.from({ length: N * D }, (_, i) => noise() * (1 + (i % D)) + layer));
   const concept = layerMap.map((layer) => Array.from({ length: D }, (_, i) => (i === layer ? 3 : 0.5) + noise()));
   const fitted = fitNeutralWhitener(kernel, neutralRows.map((rows) => Float64Array.from(rows)), N, D, layerMap);
-  const foundation = monopolarFoundation({
-    identity: {},
-    captureRetained: false,
-    layers: new Map(layerMap.map((layer, slot) =>
-      [layer, { rows: 1, columns: D, values: Float64Array.from(concept[slot]) }])),
-  }, fitted.whiteners);
+  const geometry = (name, labels, centroids) => runGeometryJob(kernel, {
+    operation: "geometry",
+    request: { name, mode: "pca", node_labels: labels, max_dim: 1, var_threshold: 0.7 },
+    nodeCount: labels.length,
+    layers: layerMap.map((layer, slot) => ({
+      layer,
+      whitener: fitted.whiteners.get(layer),
+      centroids: Float64Array.from(centroids(slot)),
+    })),
+    sigma: null,
+  }, null);
+  const folded = await geometry("c", ["c"], (slot) => concept[slot]);
+  assert.equal(folded.provenance.effective_fit_mode, "monopolar");
   const scratch = await mkdtemp(join(tmpdir(), "drowse-monopolar-"));
   try {
     await writeFile(join(scratch, "inputs.json"), JSON.stringify({ neutralRows, concept, N, D }));
@@ -219,7 +227,7 @@ try {
       "w = LayerWhitener.from_neutral_activations(rows, means)",
       "d = {L: torch.tensor(c, dtype=torch.float32) - means[L] for L, c in enumerate(x['concept'])}",
       "m = fold_directions_to_subspace('c', d, means, whitener=w, label='c')",
-      "print(json.dumps({str(L): {'basis': s.basis.reshape(-1).tolist(), 'read': s.read.reshape(-1).tolist(), 'mean': s.mean.tolist(), 'coord': float(s.node_coords.reshape(-1)[0]), 'share': m.mahalanobis_share[L]} for L, s in m.layers.items()}))",
+      "print(json.dumps({str(L): {'basis': s.basis.reshape(-1).tolist(), 'read': s.read.reshape(-1).tolist(), 'mean': s.mean.tolist(), 'share': m.mahalanobis_share[L]} for L, s in m.layers.items()}))",
     ].join("\n"), join(scratch, "inputs.json")], {
       cwd: repositoryRoot,
     })).stdout);
@@ -229,112 +237,60 @@ try {
       }
     };
     for (const layer of layerMap) {
-      const ours = foundation.finalAffineLayers.get(layer);
+      const ours = folded.layers.find((entry) => entry.layer === layer);
       const theirs = reference[String(layer)];
       close(ours.basis, theirs.basis, `L${layer} basis`);
       close(ours.read, theirs.read, `L${layer} read`);
       close(ours.mean, theirs.mean, `L${layer} mean`);
-      close(ours.nodeCoordinates, [theirs.coord], `L${layer} pole`);
-      close([ours.mahalanobisShare], [theirs.share], `L${layer} share`);
-      assert.equal(ours.nodeCount, 1);
+      close([ours.share], [theirs.share], `L${layer} share`);
+      assert.equal(ours.rank, 1);
     }
+    assert.deepEqual([...folded.nodeCoords], [1]);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
-  assert.throws(
-    () => monopolarFoundation({
-      identity: {},
-      captureRetained: false,
-      layers: new Map([[0, { rows: 1, columns: D, values: fitted.whiteners.get(0).mean.slice() }]]),
-    }, fitted.whiteners),
-    /indistinguishable from the neutral baseline/,
+  await assert.rejects(
+    geometry("c", ["c"], (slot) => fitted.whiteners.get(layerMap[slot]).mean),
+    (error) => error.kind === "value" && /only zero vectors/.test(error.message),
   );
+  const { browserFittedPack } = await vite.ssrLoadModule("/src/hosted/artifacts/fittedAuthoring.ts");
+  const { validateDrowseArchive } = await vite.ssrLoadModule("/src/hosted/artifacts/drowseArchive.ts");
+  const identity = {
+    runtimeIdentitySha256: "1".repeat(64),
+    contextBindingSha256: "2".repeat(64),
+    modelSourceFingerprint: null,
+    captureSha256: "3".repeat(64),
+    captureVersion: 3,
+    captureRenderSha256: "4".repeat(64),
+    baselinePromptsSha256: "5".repeat(64),
+    fitPolicyVersion: 2,
+  };
   // A one-node core concept (6.0's deceptive) authors and validates as a monopolar archive.
   const deceptive = await readCoreManifoldSource(
     resolve(repositoryRoot, "browser-runtime/release-inputs/core-manifolds/deceptive"),
   );
-  const { browserFittedFlatDiscoverPack: buildFlat } = await vite.ssrLoadModule("/src/hosted/artifacts/fittedAuthoring.ts");
-  const { validateDrowseArchive: validateArchive } = await vite.ssrLoadModule("/src/hosted/artifacts/drowseArchive.ts");
-  const monopolarArchive = await buildFlat({
+  const monopolarArchive = await browserFittedPack({
     manifold: deceptive,
     closure: { source: deceptive.source, tags: deceptive.tags, template: null },
     modelId: "fixture/model",
     producerVersion: "browser-test",
-    identity: {
-      runtimeIdentitySha256: "1".repeat(64), contextBindingSha256: "2".repeat(64), modelSourceFingerprint: null,
-      captureSha256: "3".repeat(64), captureVersion: 3, captureRenderSha256: "4".repeat(64),
-      baselinePromptsSha256: "5".repeat(64), fitPolicyVersion: 1,
-    },
-    topology: foundation.topology,
-    consensusGram: foundation.consensusGram,
-    nodeCoordinates: foundation.anchoredNodeCoordinates,
-    evaluatedLayers: foundation.layers,
-    layers: foundation.finalAffineLayers,
+    identity,
+    geometry: await geometry(deceptive.name, deceptive.nodes.map((node) => node.label), (slot) => concept[slot]),
   });
-  const monopolar = await validateArchive(monopolarArchive);
+  const monopolar = await validateDrowseArchive(monopolarArchive);
   assert.deepEqual(monopolar.primaryIdentity, ["default", "deceptive"]);
   assert.equal(monopolar.fittedArtifacts.length, 1);
-  const { browserFittedFlatDiscoverPack } = await vite.ssrLoadModule(
-    "/src/hosted/artifacts/fittedAuthoring.ts",
-  );
-  const { validateDrowseArchive } = await vite.ssrLoadModule(
-    "/src/hosted/artifacts/drowseArchive.ts",
-  );
-  const evaluated = {
-    operation: "affine_fisher",
-    nodeCount: 2,
-    columns: 2,
-    components: 1,
-    centroidMean: new Float64Array(2),
-    mean: new Float64Array(2),
-    basis: new Float64Array([1, 0]),
-    read: new Float64Array([1, 0]),
-    nodeCoordinates: new Float64Array([-1, 1]),
-    muCoordinates: new Float64Array([-1, 1]),
-    whitenedGram: new Float64Array([1, -1, -1, 1]),
-    neutralCrossGram: new Float64Array(2),
-    explainedVariance: 1,
-    mahalanobisShare: 2,
-  };
-  const archive = await browserFittedFlatDiscoverPack({
+  // The hosted starter, a two-node pca concept, authors as a flat discover archive.
+  const archive = await browserFittedPack({
     manifold: seed,
     closure: { source: seed.source, tags: seed.tags, template: null },
     modelId: "fixture/model",
     producerVersion: "browser-test",
-    identity: {
-      runtimeIdentitySha256: "1".repeat(64),
-      contextBindingSha256: "2".repeat(64),
-      modelSourceFingerprint: null,
-      captureSha256: "3".repeat(64),
-      captureVersion: 3,
-      captureRenderSha256: "4".repeat(64),
-      baselinePromptsSha256: "5".repeat(64),
-      fitPolicyVersion: 1,
-    },
-    topology: {
-      operation: "topology",
-      winnerName: "flat-pca",
-      fitMode: "pca",
-      intrinsicDimensions: 1,
-      periodicDimensions: 0,
-      persistentLoops: 0,
-      usedFaintCycle: false,
-      coordinates: new Float64Array([-1, 1]),
-      embeddedCoordinates: new Float64Array([-1, 1]),
-      candidates: [],
-      diagnostics: {
-        kind: "pca",
-        perComponentVariance: new Float64Array([1]),
-        cumulativeVariance: new Float64Array([1]),
-        pickedDimensions: 1,
-        threshold: 0.7,
-      },
-      winnerPlan: null,
-    },
-    consensusGram: new Float64Array([1, -1, -1, 1]),
-    nodeCoordinates: new Float64Array([-1, 1]),
-    evaluatedLayers: new Map([[0, evaluated]]),
-    layers: new Map([[0, { ...evaluated, affineMap: null }]]),
+    identity,
+    geometry: await geometry(seed.name, seed.nodes.map((node) => node.label), (slot) => [
+      ...concept[slot],
+      ...concept[slot].map((value, column) => -value + column),
+    ]),
   });
   const verified = await validateDrowseArchive(archive);
   assert.deepEqual(verified.primaryIdentity, ["default", "welcoming.detached"]);

@@ -1,3 +1,5 @@
+// The browser's share of a fit: capture into the spool, pool each node's centroid, and hand
+// drowse-core's geometry stage one job, keeping the capture exactly as long as the σ-field needs it.
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
@@ -14,12 +16,13 @@ const server = await createServer({
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
 
+const ROWS = [
+  [0, new Float32Array([1, 10, 3, 14, 8, 20, 12, 24])],
+  [1, new Float32Array([2, 4, 4, 8, 10, 20, 14, 28])],
+];
+
 try {
-  const {
-    BrowserFittingCoordinator,
-    embedBrowserAuthoredCoordinates,
-    fitBrowserCurvedSurfaceLayers,
-  } = await server.ssrLoadModule(
+  const { BrowserFittingCoordinator } = await server.ssrLoadModule(
     "/src/hosted/fitting/coordinator.ts",
   );
 
@@ -28,10 +31,7 @@ try {
     const events = [];
     const result = await harness.coordinator.captureNodeCentroids(
       plan(),
-      captureSource([
-        [0, new Float32Array([1, 10, 3, 14, 8, 20, 12, 24])],
-        [1, new Float32Array([2, 4, 4, 8, 10, 20, 14, 28])],
-      ]),
+      captureSource(ROWS),
       { onProgress: (event) => events.push(event) },
     );
     assert.deepEqual([...result.layers.get(0).values], [2, 12, 10, 22]);
@@ -45,282 +45,78 @@ try {
     assert.equal(events.filter((event) => event.stage === "pooling").at(-1).completed, 2);
   });
 
-  test("fits pooled layers against verified serialized whiteners", async () => {
+  test("hands the core one geometry job and keeps the capture for the σ-field", async () => {
     const harness = coordinatorHarness(BrowserFittingCoordinator);
-    const progress = [];
-    const sourceWhitener = identityWhitener(2);
-    const result = await harness.coordinator.captureAffineLayers(
-      {
-        ...plan(),
-        whiteners: new Map([
-          [0, sourceWhitener],
-          [1, identityWhitener(2)],
-        ]),
-        maxComponents: 1,
-      },
-      captureSource([
-        [0, new Float32Array([1, 10, 3, 14, 8, 20, 12, 24])],
-        [1, new Float32Array([2, 4, 4, 8, 10, 20, 14, 28])],
-      ]),
-      { onProgress: (event) => progress.push(event) },
+    const events = [];
+    const whitener = identityWhitener(2, 0.5);
+    const request = geometryRequest();
+    const result = await harness.coordinator.fitGeometry(
+      { ...geometryPlan(), whiteners: new Map([[0, whitener], [1, identityWhitener(2)]]), request },
+      captureSource(ROWS),
+      { onProgress: (event) => events.push(event) },
     );
-    assert.deepEqual([...result.layers.keys()], [0, 1]);
-    assert.deepEqual([...result.layers.get(0).centroidMean], [6, 17]);
-    assert.deepEqual([...result.layers.get(1).centroidMean], [7.5, 15]);
-    assert.deepEqual(harness.lifecycle.slice(-3), ["remove", "fit", "fit"]);
-    assert.equal(progress.filter((event) => event.stage === "fitting").at(-1).completed, 2);
-    assert.equal(sourceWhitener.mean.byteLength, 16);
-    const fitTransfer = harness.transferRuns.find(({ job }) => job.operation === "affine_fisher");
-    assert.ok(fitTransfer);
-    assert.equal(fitTransfer.views.includes(fitTransfer.job.source.values), true);
-    assert.equal(fitTransfer.views.includes(fitTransfer.job.whitener.mean), true);
-    assert.equal(fitTransfer.views.includes(sourceWhitener.mean), false);
+    assert.deepEqual(harness.lifecycle.slice(-4), ["run:0", "run:1", "geometry", "remove"]);
+    const [{ job, views }] = harness.geometryRuns;
+    assert.deepEqual(job.request, request);
+    assert.notEqual(job.request, request);
+    assert.equal(job.nodeCount, 2);
+    assert.deepEqual(job.layers.map((entry) => entry.layer), [0, 1]);
+    assert.deepEqual([...job.layers[0].centroids], [2, 12, 10, 22]);
+    assert.deepEqual([...job.layers[0].whitener.mean], [0.5, 0]);
+    assert.notEqual(job.layers[0].whitener.mean, whitener.mean);
+    assert.deepEqual(job.sigma.identity, identity());
+    assert.deepEqual([...job.sigma.offsets], [0, 2, 4]);
+    assert.ok(views.includes(job.layers[0].centroids));
+    assert.ok(views.includes(job.layers[0].whitener.mean));
+    assert.ok(views.includes(job.sigma.offsets));
+    assert.equal(views.includes(whitener.mean), false);
+    assert.equal(result.captureRetained, false);
+    assert.equal(result.geometry.name, "ring");
+    assert.deepEqual(result.identity, identity());
+    assert.deepEqual(events.filter((event) => event.stage === "fitting").map((event) => event.completed), [0, 1]);
   });
 
-  test("parallel affine fitting preserves layer order and drains failed siblings", async () => {
-    for (const fail of [false, true]) {
-      const harness = coordinatorHarness(BrowserFittingCoordinator);
-      harness.worker.parallelism = 2;
-      const original = harness.worker.run.bind(harness.worker);
-      const pending = [];
-      let bothStarted;
-      const started = new Promise(resolve => { bothStarted = resolve; });
-      let aborted = false;
-      harness.worker.run = async (job, options) => {
-        if (job.operation !== "affine_fisher") return original(job, options);
-        return new Promise((resolve, reject) => {
-          const onAbort = () => { aborted = true; reject(options.signal.reason); };
-          options.signal.addEventListener("abort", onAbort, { once: true });
-          pending.push({
-            finish: async () => {
-              options.signal.removeEventListener("abort", onAbort);
-              resolve(await original(job, options));
-            },
-            fail: () => reject(new Error("parallel fit failed")),
-          });
-          if (pending.length === 2) bothStarted();
-        });
-      };
-      const result = harness.coordinator.captureAffineLayers({
-        ...plan(), maxComponents: 1,
-        whiteners: new Map([[0, identityWhitener(2)], [1, identityWhitener(2)]]),
-      }, captureSource([
-        [0, new Float32Array([1, 10, 3, 14, 8, 20, 12, 24])],
-        [1, new Float32Array([2, 4, 4, 8, 10, 20, 14, 28])],
-      ]));
-      await started;
-      if (fail) {
-        const rejected = assert.rejects(result, /parallel fit failed/);
-        pending[1].fail();
-        await rejected;
-        assert.equal(aborted, true);
-        assert.equal(harness.lifecycle.at(-1), "remove");
-      } else {
-        await pending[1].finish();
-        await pending[0].finish();
-        assert.deepEqual([...(await result).layers.keys()], [0, 1]);
-      }
-    }
-  });
-
-  test("builds a consensus Gram and variable-width topology target envelope", async () => {
+  test("a fit without a σ-field releases the capture before the geometry job", async () => {
     const harness = coordinatorHarness(BrowserFittingCoordinator);
-    const result = await harness.coordinator.captureTopologyFoundation(
-      {
-        ...plan(),
-        whiteners: new Map([
-          [0, identityWhitener(2, 5)],
-          [1, identityWhitener(2, 100)],
-        ]),
-        maxComponents: 1,
-        fitMode: "pca",
-        maxDimensions: 2,
-        varianceThreshold: 0.7,
-        persistenceFraction: 0.5,
-      },
-      captureSource([
-        [0, new Float32Array([1, 10, 3, 14, 8, 20, 12, 24])],
-        [1, new Float32Array([2, 4, 4, 8, 10, 20, 14, 28])],
-      ]),
+    await harness.coordinator.fitGeometry(
+      { ...geometryPlan(), fitSigma: false },
+      captureSource(ROWS),
     );
-    assert.equal(result.topology.winnerName, "flat-pca");
-    assert.deepEqual([...result.neutralLayoutCoordinate], [0]);
-    assert.deepEqual([...result.anchoredNodeCoordinates], [-1, 1]);
-    assert.deepEqual([...result.dlsKept.get(0)], [0]);
-    assert.equal(result.dlsKept.has(1), false);
-    assert.deepEqual([...result.finalAffineLayers.keys()], [0]);
-    assert.equal(result.curvedSurfaceLayers, null);
-    assert.deepEqual([...result.finalAffineLayers.get(0).mean], [5, 0]);
-    assert.equal(result.finalAffineLayers.get(0).affineMap, null);
-    assert.ok(Math.abs(result.finalAffineLayers.get(0).mahalanobisShare - Math.sqrt(32)) < 1e-12);
-    assert.deepEqual([...result.consensusGram], [1.5, 1.5, 1.5, 1.5]);
-    assert.deepEqual([...harness.topologyJobs[0].targetOffsets], [0, 2, 4]);
-    const topologyTransfer = harness.transferRuns.find(({ job }) => job.operation === "topology");
-    assert.deepEqual(topologyTransfer.views, [
-      topologyTransfer.job.targets,
-      topologyTransfer.job.targetOffsets,
-    ]);
-    assert.equal(topologyTransfer.views.includes(topologyTransfer.job.consensusGram), false);
-    assert.deepEqual(harness.lifecycle.slice(-3), ["fit", "topology", "remove"]);
+    assert.deepEqual(harness.lifecycle.slice(-4), ["run:0", "run:1", "remove", "geometry"]);
+    assert.equal(harness.geometryRuns[0].job.sigma, null);
   });
 
-  test("fits every retained layer through the selected curved topology", async () => {
-    const harness = coordinatorHarness(BrowserFittingCoordinator, {
-      topologyFitMode: "spectral",
-    });
-    const result = await harness.coordinator.captureTopologyFoundation(
-      {
-        ...plan(),
-        whiteners: new Map([
-          [0, identityWhitener(2)],
-          [1, identityWhitener(2)],
-        ]),
-        maxComponents: 1,
-        fitMode: "spectral",
-        maxDimensions: 1,
-        varianceThreshold: 0.7,
-        persistenceFraction: 0.5,
-        smoothing: 0.25,
-      },
-      captureSource([
-        [0, new Float32Array([1, 10, 3, 14, 8, 20, 12, 24])],
-        [1, new Float32Array([2, 4, 4, 8, 10, 20, 14, 28])],
-      ]),
-    );
-    assert.equal(result.finalAffineLayers, null);
-    assert.equal(result.dlsKept, null);
-    assert.deepEqual([...result.curvedSurfaceLayers.keys()], [0, 1]);
-    assert.deepEqual([...result.curvedSurfaceLayers.get(0).surface.nodes], [-1, 1]);
-    assert.equal(result.curvedSurfaceLayers.get(0).sigmaSummary.mean, 1);
-    assert.deepEqual([...result.curvedSurfaceLayers.get(0).origin], [0]);
-    assert.equal(harness.topologyJobs[0].smoothing, 0.25);
-    assert.deepEqual(harness.rbfJobs.map((job) => job.smoothing), [0.25, 0.25]);
-    assert.equal(harness.rbfJobs.every((job) => job.plan !== undefined), true);
-    assert.equal(harness.sigmaJobs.every((job) => job.plan !== undefined), true);
-    assert.deepEqual(
-      harness.rbfJobs.map((job) => [...job.plan.nodes]),
-      [[-1, 1], [-1, 1]],
-    );
-    assert.deepEqual(
-      harness.sigmaJobs.map((job) => [...job.plan.nodes]),
-      [[-1, 1], [-1, 1]],
-    );
-    assert.deepEqual(
-      harness.lifecycle.slice(-7),
-      ["covariance", "sigma", "origin", "covariance", "sigma", "origin", "remove"],
-    );
-  });
-
-  test("reuses one curved winner plan across per-layer output widths", async () => {
+  test("an explicitly retained capture outlives the fit", async () => {
     const harness = coordinatorHarness(BrowserFittingCoordinator);
-    const topology = spectralTopology();
-    const layers = new Map([
-      [0, affineFit([-2, -1, 1, 2], 2)],
-      [1, affineFit([-3, 3], 1)],
-    ]);
-    const result = await fitBrowserCurvedSurfaceLayers(
-      layers,
-      topology,
-      harness.worker,
-      { smoothing: 0.25 },
+    const result = await harness.coordinator.fitGeometry(
+      { ...geometryPlan(), retainCapture: true },
+      captureSource(ROWS),
     );
-    assert.deepEqual([...result].map(([layer, fit]) => [layer, fit.surface.outputDimensions]), [
-      [0, 2],
-      [1, 1],
-    ]);
-    assert.deepEqual(harness.rbfJobs.map((job) => job.outputDimensions), [2, 1]);
-    assert.deepEqual(harness.rbfJobs.map((job) => job.smoothing), [0.25, 0.25]);
-    for (const job of harness.rbfJobs) {
-      assert.deepEqual([...job.plan.nodes], [...topology.winnerPlan.nodes]);
-      assert.deepEqual([...job.plan.kernel], [...topology.winnerPlan.kernel]);
-      assert.deepEqual([...job.plan.lambdas], [...topology.winnerPlan.lambdas]);
-    }
+    assert.equal(result.captureRetained, true);
+    assert.equal(harness.lifecycle.includes("remove"), false);
   });
 
-  test("fits authored coordinates as exact curved surfaces with raw sigma fields", async () => {
+  test("maps each layer's centroids into the fit's feature space and checks the map", async () => {
     const harness = coordinatorHarness(BrowserFittingCoordinator);
-    const domain = {
-      type: "box",
-      axes: [{ name: "phase", periodic: true, period: 4, lo: 0, hi: 4 }],
-    };
-    const coordinates = new Float64Array([0, 1, 2, 3]);
-    const embeddedCoordinates = embedBrowserAuthoredCoordinates(domain, coordinates, 4);
-    close(embeddedCoordinates, [1, 0, 0, 1, -1, 0, 0, -1], 1e-12);
-    const authoredPlan = {
-      descriptor: {
-        ...plan().descriptor,
-        layers: [
-          { layer: 0, rows: 4, width: 2, expectedBytes: 32 },
-          { layer: 1, rows: 4, width: 2, expectedBytes: 32 },
-        ],
+    const seen = [];
+    await harness.coordinator.fitGeometry({
+      ...geometryPlan(),
+      fitSigma: false,
+      transformCentroids(layer, centroids) {
+        seen.push(layer);
+        return { ...centroids, values: centroids.values.map((value) => value / 2) };
       },
-      groupOffsets: new Uint32Array([0, 1, 2, 3, 4]),
-      whiteners: new Map([
-        [0, identityWhitener(2)],
-        [1, identityWhitener(2)],
-      ]),
-      maxComponents: 2,
-      domain,
-      coordinates,
-      embeddedCoordinates,
-      intrinsicDimensions: 1,
-      fitSigma: true,
-    };
-    const result = await harness.coordinator.captureAuthoredFoundation(
-      authoredPlan,
-      captureSource([
-        [0, new Float32Array([1, 10, 3, 14, 8, 20, 12, 24])],
-        [1, new Float32Array([2, 4, 4, 8, 10, 20, 14, 28])],
-      ]),
-    );
-    assert.deepEqual([...result.curvedSurfaceLayers.keys()], [0, 1]);
-    assert.deepEqual(harness.rbfJobs.slice(0, 2).map((job) => job.smoothing), [0, 0]);
-    assert.deepEqual(harness.rbfJobs.slice(0, 2).map((job) => [...job.nodes]), [
-      [...embeddedCoordinates],
-      [...embeddedCoordinates],
-    ]);
-    assert.equal(result.curvedSurfaceLayers.get(0).surface.lambda, 0);
-    assert.ok(result.curvedSurfaceLayers.get(0).sigmaSummary.mean > 0);
-    assert.deepEqual([...result.curvedSurfaceLayers.get(0).origin], [0]);
-    assert.equal(harness.lifecycle.filter((entry) => entry === "covariance").length, 2);
-    assert.equal(harness.lifecycle.at(-1), "remove");
-  });
+    }, captureSource(ROWS));
+    assert.deepEqual(seen, [0, 1]);
+    assert.deepEqual([...harness.geometryRuns[0].job.layers[1].centroids], [1.5, 3, 6, 12]);
 
-  test("applies an exact centroid reconstruction port and omits raw sigma for SAE fits", async () => {
-    const harness = coordinatorHarness(BrowserFittingCoordinator);
-    const coordinates = new Float64Array([-1, 0, 1]);
-    const domain = { type: "custom", embed_dim: 1, bounds: null };
-    const result = await harness.coordinator.captureAuthoredFoundation(
-      {
-        descriptor: {
-          runtimeIdentitySha256: "1".repeat(64),
-          contextBindingSha256: "2".repeat(64),
-          captureSha256: "3".repeat(64),
-          layers: [{ layer: 0, rows: 3, width: 2, expectedBytes: 24 }],
-        },
-        groupOffsets: new Uint32Array([0, 1, 2, 3]),
-        whiteners: new Map([[0, identityWhitener(2)]]),
-        maxComponents: 2,
-        transformCentroids(layer, centroids) {
-          assert.equal(layer, 0);
-          return {
-            ...centroids,
-            values: Float64Array.from(centroids.values, (value) => value + 5),
-          };
-        },
-        domain,
-        coordinates,
-        embeddedCoordinates: coordinates.slice(),
-        intrinsicDimensions: 1,
-        fitSigma: false,
-      },
-      captureSource([[0, new Float32Array([1, 2, 3, 4, 5, 6])]]),
-    );
-    assert.deepEqual([...result.layers.get(0).centroidMean], [8, 9]);
-    assert.equal(result.curvedSurfaceLayers.get(0).sigmaSurface, null);
-    assert.equal(result.curvedSurfaceLayers.get(0).sigmaSummary, null);
-    assert.equal(harness.lifecycle.includes("covariance"), false);
-    assert.equal(harness.lifecycle.includes("remove"), true);
+    const invalid = coordinatorHarness(BrowserFittingCoordinator);
+    await assert.rejects(invalid.coordinator.fitGeometry({
+      ...geometryPlan(),
+      transformCentroids: (_layer, centroids) => ({ ...centroids, values: centroids.values.slice(1) }),
+    }, captureSource(ROWS)), /centroid transform returned invalid layer 0/);
+    assert.equal(invalid.lifecycle.at(-1), "remove");
+    assert.equal(invalid.geometryRuns.length, 0);
   });
 
   test("rolls back incomplete or cancelled captures before fitting", async () => {
@@ -351,10 +147,7 @@ try {
   test("removes committed captures when pooling fails and retains only by request", async () => {
     const failed = coordinatorHarness(BrowserFittingCoordinator, { failLayer: 1 });
     await assert.rejects(
-      failed.coordinator.captureNodeCentroids(plan(), captureSource([
-        [0, new Float32Array([1, 10, 3, 14, 8, 20, 12, 24])],
-        [1, new Float32Array([2, 4, 4, 8, 10, 20, 14, 28])],
-      ])),
+      failed.coordinator.captureNodeCentroids(plan(), captureSource(ROWS)),
       /pool failed/,
     );
     assert.deepEqual(failed.lifecycle.slice(-2), ["run:1", "remove"]);
@@ -362,80 +155,51 @@ try {
     const retained = coordinatorHarness(BrowserFittingCoordinator);
     const result = await retained.coordinator.captureNodeCentroids(
       { ...plan(), retainCapture: true },
-      captureSource([
-        [0, new Float32Array([1, 10, 3, 14, 8, 20, 12, 24])],
-        [1, new Float32Array([2, 4, 4, 8, 10, 20, 14, 28])],
-      ]),
+      captureSource(ROWS),
     );
     assert.equal(result.captureRetained, true);
     assert.equal(retained.lifecycle.includes("remove"), false);
   });
 
-  for (const method of ["captureAffineLayers", "captureTopologyFoundation", "captureAuthoredFoundation"]) {
-    test(`${method} removes retained capture when the affine worker fails`, async () => {
-      const harness = coordinatorHarness(BrowserFittingCoordinator);
-      const run = harness.worker.run;
-      harness.worker.run = async (job, options) => {
-        if (job.operation === "affine_fisher") throw new Error("affine worker failed");
-        return run(job, options);
-      };
-      await assert.rejects(harness.coordinator[method]({
-        ...plan(),
-        retainCapture: method === "captureAffineLayers",
-        whiteners: new Map([[0, identityWhitener(2)], [1, identityWhitener(2)]]),
-        maxComponents: 1,
-        fitMode: "pca", maxDimensions: 1, varianceThreshold: 0.7, persistenceFraction: 0.5,
-        domain: { type: "custom", embed_dim: 1, bounds: null },
-        coordinates: new Float64Array([-1, 1]),
-        embeddedCoordinates: new Float64Array([-1, 1]),
-        intrinsicDimensions: 1, fitSigma: true,
-      }, captureSource([
-        [0, new Float32Array([1, 10, 3, 14, 8, 20, 12, 24])],
-        [1, new Float32Array([2, 4, 4, 8, 10, 20, 14, 28])],
-      ])), /affine worker failed/);
-      assert.equal(harness.lifecycle.at(-1), "remove");
-      assert.equal(harness.lifecycle.filter(event => event === "remove").length, 1);
-    });
-  }
+  test("a failed geometry job removes the transient capture once", async () => {
+    const harness = coordinatorHarness(BrowserFittingCoordinator, { failGeometry: true });
+    await assert.rejects(
+      harness.coordinator.fitGeometry(geometryPlan(), captureSource(ROWS)),
+      /geometry failed/,
+    );
+    assert.equal(harness.lifecycle.at(-1), "remove");
+    assert.equal(harness.lifecycle.filter((event) => event === "remove").length, 1);
 
-  test("cancellation after the final affine layer removes the retained capture", async () => {
+    const retained = coordinatorHarness(BrowserFittingCoordinator, { failGeometry: true });
+    await assert.rejects(
+      retained.coordinator.fitGeometry({ ...geometryPlan(), retainCapture: true }, captureSource(ROWS)),
+      /geometry failed/,
+    );
+    assert.equal(retained.lifecycle.includes("remove"), false);
+  });
+
+  test("cancellation during the geometry job removes the transient capture", async () => {
     const harness = coordinatorHarness(BrowserFittingCoordinator);
     const controller = new AbortController();
-    await assert.rejects(harness.coordinator.captureAffineLayers({
-      ...plan(), retainCapture: true,
-      whiteners: new Map([[0, identityWhitener(2)], [1, identityWhitener(2)]]),
-      maxComponents: 1,
-    }, captureSource([
-      [0, new Float32Array([1, 10, 3, 14, 8, 20, 12, 24])],
-      [1, new Float32Array([2, 4, 4, 8, 10, 20, 14, 28])],
-    ]), {
+    await assert.rejects(harness.coordinator.fitGeometry(geometryPlan(), captureSource(ROWS), {
       signal: controller.signal,
       onProgress(event) {
-        if (event.stage === "fitting" && event.completed === event.total) controller.abort();
+        if (event.stage === "fitting" && event.completed === 1) controller.abort();
       },
     }), { name: "AbortError" });
     assert.equal(harness.lifecycle.at(-1), "remove");
   });
 
-  test("authored fits honor explicit capture retention without sigma fitting", async () => {
-    const harness = coordinatorHarness(BrowserFittingCoordinator);
-    const result = await harness.coordinator.captureAuthoredFoundation({
-      ...plan(), retainCapture: true,
-      whiteners: new Map([[0, identityWhitener(2)], [1, identityWhitener(2)]]),
-      maxComponents: 1,
-      domain: { type: "custom", embed_dim: 1, bounds: null },
-      coordinates: new Float64Array([-1, 1]),
-      embeddedCoordinates: new Float64Array([-1, 1]),
-      intrinsicDimensions: 1, fitSigma: false,
-    }, captureSource([
-      [0, new Float32Array([1, 10, 3, 14, 8, 20, 12, 24])],
-      [1, new Float32Array([2, 4, 4, 8, 10, 20, 14, 28])],
-    ]));
-    assert.equal(result.captureRetained, true);
-    assert.equal(harness.lifecycle.includes("remove"), false);
+  test("rejects a geometry result that is not this request's", async () => {
+    const harness = coordinatorHarness(BrowserFittingCoordinator, { geometryName: "other" });
+    await assert.rejects(
+      harness.coordinator.fitGeometry(geometryPlan(), captureSource(ROWS)),
+      /invalid geometry result/,
+    );
+    assert.equal(harness.lifecycle.at(-1), "remove");
   });
 
-  test("rejects invalid group boundaries before opening storage", async () => {
+  test("rejects invalid plans before opening storage", async () => {
     const harness = coordinatorHarness(BrowserFittingCoordinator);
     await assert.rejects(
       harness.coordinator.captureNodeCentroids(
@@ -444,21 +208,26 @@ try {
       ),
       /row count does not match/,
     );
-    assert.deepEqual(harness.lifecycle, []);
-  });
-
-  test("rejects incomplete affine whitener coverage before opening storage", async () => {
-    const harness = coordinatorHarness(BrowserFittingCoordinator);
     await assert.rejects(
-      harness.coordinator.captureAffineLayers(
-        {
-          ...plan(),
-          whiteners: new Map([[0, identityWhitener(2)]]),
-          maxComponents: 1,
-        },
+      harness.coordinator.fitGeometry(
+        { ...geometryPlan(), whiteners: new Map([[0, identityWhitener(2)]]) },
         captureSource([]),
       ),
       /missing a whitener for layer 1/,
+    );
+    await assert.rejects(
+      harness.coordinator.fitGeometry(
+        { ...geometryPlan(), whiteners: new Map([[0, identityWhitener(3)], [1, identityWhitener(2)]]) },
+        captureSource([]),
+      ),
+      /whitener for layer 0 is invalid/,
+    );
+    await assert.rejects(
+      harness.coordinator.fitGeometry(
+        { ...geometryPlan(), request: { ...geometryRequest(), node_labels: ["a"] } },
+        captureSource([]),
+      ),
+      /one node label per capture group/,
     );
     assert.deepEqual(harness.lifecycle, []);
   });
@@ -474,18 +243,37 @@ try {
   await server.close();
 }
 
+function identity() {
+  return {
+    runtimeIdentitySha256: "1".repeat(64),
+    contextBindingSha256: "2".repeat(64),
+    captureSha256: "3".repeat(64),
+  };
+}
+
 function plan() {
   return {
     descriptor: {
-      runtimeIdentitySha256: "1".repeat(64),
-      contextBindingSha256: "2".repeat(64),
-      captureSha256: "3".repeat(64),
+      ...identity(),
       layers: [
         { layer: 0, rows: 4, width: 2, expectedBytes: 32 },
         { layer: 1, rows: 4, width: 2, expectedBytes: 32 },
       ],
     },
     groupOffsets: new Uint32Array([0, 2, 4]),
+  };
+}
+
+function geometryRequest() {
+  return { name: "ring", mode: "pca", node_labels: ["a", "b"], max_dim: 1 };
+}
+
+function geometryPlan() {
+  return {
+    ...plan(),
+    request: geometryRequest(),
+    whiteners: new Map([[0, identityWhitener(2)], [1, identityWhitener(2)]]),
+    fitSigma: true,
   };
 }
 
@@ -517,76 +305,9 @@ function identityWhitener(columns, firstMean = 0) {
   };
 }
 
-function close(actual, expected, tolerance) {
-  assert.equal(actual.length, expected.length);
-  actual.forEach((value, index) => {
-    assert.ok(Math.abs(value - expected[index]) <= tolerance);
-  });
-}
-
-function spectralTopology() {
-  return {
-    operation: "topology",
-    winnerName: "spectral",
-    fitMode: "spectral",
-    intrinsicDimensions: 1,
-    periodicDimensions: 0,
-    persistentLoops: 0,
-    usedFaintCycle: false,
-    coordinates: new Float64Array([-1, 1]),
-    embeddedCoordinates: new Float64Array([-1, 1]),
-    candidates: [{
-      name: "spectral",
-      fitMode: "spectral",
-      dimensions: 1,
-      score: 0.1,
-      viable: true,
-      reason: "",
-    }],
-    diagnostics: {
-      kind: "spectral",
-      eigenvalues: new Float64Array([0.1, 0.8]),
-      pickedDimensions: 1,
-      gapMagnitude: 0.7,
-      bandwidth: 1,
-      kNn: 1,
-      componentCount: 1,
-      heuristicDimensions: 1,
-      minDimensions: null,
-      pinned: false,
-    },
-    winnerPlan: rbfPlan([-1, 1], 2, 1),
-  };
-}
-
-function affineFit(nodeCoordinates, components) {
-  const nodeCount = nodeCoordinates.length / components;
-  return {
-    operation: "affine_fisher",
-    nodeCount,
-    columns: components,
-    components,
-    centroidMean: new Float64Array(components),
-    mean: new Float64Array(components),
-    basis: Float64Array.from({ length: components * components }, (_, index) =>
-      index % (components + 1) === 0 ? 1 : 0),
-    read: Float64Array.from({ length: components * components }, (_, index) =>
-      index % (components + 1) === 0 ? 1 : 0),
-    nodeCoordinates: new Float64Array(nodeCoordinates),
-    muCoordinates: new Float64Array(nodeCount * components),
-    whitenedGram: new Float64Array(nodeCount * nodeCount),
-    neutralCrossGram: new Float64Array(nodeCount),
-    explainedVariance: 1,
-    mahalanobisShare: 1,
-  };
-}
-
 function coordinatorHarness(BrowserFittingCoordinator, options = {}) {
   const lifecycle = [];
-  const topologyJobs = [];
-  const rbfJobs = [];
-  const sigmaJobs = [];
-  const transferRuns = [];
+  const geometryRuns = [];
   const matrices = new Map();
   const widths = new Map();
   const spool = {
@@ -609,9 +330,8 @@ function coordinatorHarness(BrowserFittingCoordinator, options = {}) {
         async appendRows(layer, startRow, values) {
           lifecycle.push(`append:${layer}:${startRow}`);
           const entry = progress.find((item) => item.layer === layer);
-          const rowCount = values.length / entry.width;
           matrices.get(layer).push(...values);
-          entry.writtenRows += rowCount;
+          entry.writtenRows += values.length / entry.width;
           entry.writtenBytes += values.byteLength;
         },
         async checkpoint(layer) {
@@ -632,148 +352,21 @@ function coordinatorHarness(BrowserFittingCoordinator, options = {}) {
   };
   const worker = {
     async run(job, runOptions) {
-      transferRuns.push({ job, views: [...(runOptions?.transferOwnership ?? [])] });
-      if (job.operation === "topology") {
-        lifecycle.push("topology");
-        topologyJobs.push(job);
+      if (job.operation === "geometry") {
+        lifecycle.push("geometry");
+        geometryRuns.push({ job, views: [...(runOptions?.transferOwnership ?? [])] });
         runOptions?.onProgress?.("computing");
-        const fitMode = options.topologyFitMode ?? "pca";
+        if (options.failGeometry) throw new Error("geometry failed");
         return {
-          operation: "topology",
-          winnerName: fitMode === "pca" ? "flat-pca" : "spectral",
-          fitMode,
-          intrinsicDimensions: 1,
-          periodicDimensions: 0,
-          persistentLoops: 0,
-          usedFaintCycle: false,
-          coordinates: new Float64Array([-1, 1]),
-          embeddedCoordinates: new Float64Array([-1, 1]),
-          candidates: [{
-            name: fitMode === "pca" ? "flat-pca" : "spectral",
-            fitMode,
-            dimensions: 1,
-            score: 0,
-            viable: true,
-            reason: "",
-          }],
-          diagnostics: fitMode === "pca"
-            ? {
-                kind: "pca",
-                perComponentVariance: new Float64Array([1]),
-                cumulativeVariance: new Float64Array([1]),
-                pickedDimensions: 1,
-                threshold: 0.7,
-              }
-            : {
-                kind: "spectral",
-                eigenvalues: new Float64Array([0.1, 0.8]),
-                pickedDimensions: 1,
-                gapMagnitude: 0.7,
-                bandwidth: 1,
-                kNn: 1,
-                componentCount: 1,
-                heuristicDimensions: 1,
-                minDimensions: null,
-                pinned: false,
-              },
-          winnerPlan: fitMode === "pca" ? null : rbfPlan([-1, 1], 2, 1),
-        };
-      }
-      if (job.operation === "rbf") {
-        lifecycle.push("rbf");
-        rbfJobs.push(job);
-        runOptions?.onProgress?.("computing");
-        return {
-          operation: "rbf",
-          model: {
-            inputDimensions: job.inputDimensions,
-            outputDimensions: job.outputDimensions,
-            nodeCount: job.nodeCount,
-            lambda: job.smoothing ?? 0.1,
-            effectiveDegreesOfFreedom: job.nodeCount,
-            gcv: 0,
-            nodes: job.nodes.slice(),
-            coordinateOffset: new Float64Array(job.inputDimensions),
-            coordinateScale: new Float64Array(job.inputDimensions).fill(1),
-            weights: new Float64Array(job.nodeCount * job.outputDimensions),
-            polynomial: new Float64Array((job.inputDimensions + 1) * job.outputDimensions),
-          },
-          evaluated: null,
-          queryRows: null,
-        };
-      }
-      if (job.operation === "reduced_covariances") {
-        lifecycle.push("covariance");
-        runOptions?.onProgress?.("reading");
-        return {
-          operation: "reduced_covariances",
-          nodeCount: job.offsets.length - 1,
-          components: job.components,
-          covariances: new Float64Array(
-            (job.offsets.length - 1) * job.components * job.components,
-          ),
-        };
-      }
-      if (job.operation === "sigma_field") {
-        lifecycle.push("sigma");
-        sigmaJobs.push(job);
-        runOptions?.onProgress?.("computing");
-        return {
-          operation: "sigma_field",
-          model: {
-            ...job.surface,
-            outputDimensions: 1,
-            weights: new Float64Array(job.surface.nodeCount),
-            polynomial: new Float64Array(job.surface.inputDimensions + 1),
-          },
-          sigmaMean: 1,
-          sigmaMin: 1,
-          sigmaMax: 1,
-        };
-      }
-      if (job.operation === "rbf_origin") {
-        lifecycle.push("origin");
-        runOptions?.onProgress?.("computing");
-        return {
-          operation: "rbf_origin",
-          coordinates: new Float64Array(job.intrinsicDimensions),
-          distance: 0,
-        };
-      }
-      if (job.operation === "affine_fisher") {
-        lifecycle.push("fit");
-        runOptions?.onProgress?.("computing");
-        const nodeCount = job.source.rows;
-        const columns = job.source.columns;
-        const centroidMean = new Float64Array(columns);
-        for (let row = 0; row < nodeCount; row += 1) {
-          for (let column = 0; column < columns; column += 1) {
-            centroidMean[column] += job.source.values[row * columns + column] / nodeCount;
-          }
-        }
-        const nodeCoordinates = new Float64Array(nodeCount);
-        const muCoordinates = new Float64Array(nodeCount);
-        for (let row = 0; row < nodeCount; row += 1) {
-          nodeCoordinates[row] = job.source.values[row * columns] - job.whitener.mean[0];
-          muCoordinates[row] = job.source.values[row * columns] - centroidMean[0];
-        }
-        return {
-          operation: "affine_fisher",
-          nodeCount,
-          columns,
-          components: 1,
-          centroidMean,
-          mean: new Float64Array(columns),
-          basis: new Float64Array([1, ...new Array(columns - 1).fill(0)]),
-          read: new Float64Array([1, ...new Array(columns - 1).fill(0)]),
-          nodeCoordinates,
-          muCoordinates,
-          whitenedGram: new Float64Array(nodeCount * nodeCount).fill(
-            lifecycle.filter((event) => event === "fit").length,
-          ),
-          neutralCrossGram: new Float64Array(nodeCount),
-          explainedVariance: 1,
-          mahalanobisShare: 1,
+          operation: "geometry",
+          name: options.geometryName ?? job.request.name,
+          featureSpace: "raw",
+          nodeLabels: [...job.request.node_labels],
+          domain: { type: "custom", embed_dim: 1, bounds: null },
+          coordDim: 1,
+          nodeCoords: new Float32Array(job.nodeCount),
+          layers: [],
+          provenance: { effective_fit_mode: "pca" },
         };
       }
       lifecycle.push(`run:${job.source.layer}`);
@@ -803,26 +396,6 @@ function coordinatorHarness(BrowserFittingCoordinator, options = {}) {
     coordinator: new BrowserFittingCoordinator(spool, worker),
     worker,
     lifecycle,
-    topologyJobs,
-    rbfJobs,
-    sigmaJobs,
-    transferRuns,
-  };
-}
-
-function rbfPlan(rawNodes, nodeCount, inputDimensions) {
-  const nodes = new Float64Array(rawNodes);
-  return {
-    inputDimensions,
-    nodeCount,
-    nodes,
-    coordinateOffset: new Float64Array(inputDimensions),
-    coordinateScale: new Float64Array(inputDimensions).fill(1),
-    kernel: new Float64Array(nodeCount * nodeCount),
-    kernelScale: 1,
-    lambdas: Float64Array.from({ length: 40 }, (_, index) => 10 ** (-6 + 9 * index / 39)),
-    spectralBasis: new Float64Array(),
-    residualRatios: new Float64Array(),
-    residualTraces: new Float64Array(40),
+    geometryRuns,
   };
 }

@@ -2,30 +2,19 @@ import {
   ActivationSpoolError,
   withBrowserActivationSpool,
   type ActivationSpoolIdentity,
+  type ActivationSpoolReader,
 } from "./activationSpool";
 import {
   FITTING_WORKER_MAX_MATRIX_ELEMENTS,
   FITTING_WORKER_PROTOCOL_VERSION,
-  type CenteringResult,
-  type AffineFisherResult,
   type FittingMatrixSource,
   type FittingWorkerJob,
   type FittingWorkerRequest,
   type FittingWorkerResponse,
-  type MatrixResult,
-  type PcaResult,
-  type ReducedCovarianceResult,
-  type RbfResult,
-  type RbfOriginResult,
-  type SerializedRbfFitPlan,
-  type SerializedRbfModel,
-  type SigmaFieldResult,
-  type SpectralResult,
-  type TemplateScoreResult,
-  type TopologyResult,
-  type WhiteningResult,
+  type FittingWorkerResult,
 } from "./workerContracts";
 import { loadDrowseCore, type DrowseCore } from "../runtime/drowseCore";
+import { GeometryInputError, runGeometryJob, type GeometryRowSource } from "./geometry";
 
 interface WorkerScope {
   location: Location;
@@ -36,8 +25,6 @@ interface WorkerScope {
 // The kernel is drowse-core's fit surface (`@stdlogits/drowse/core`), which carries the browser
 // kernel's exports under their old names.
 type FittingWasmBindings = DrowseCore;
-type RbfWasm = InstanceType<DrowseCore["RbfModel"]>;
-type RbfFitPlanWasm = InstanceType<DrowseCore["RbfFitPlan"]>;
 
 interface ResolvedMatrix {
   values: Float64Array;
@@ -82,7 +69,7 @@ async function execute(
   bindings: FittingWasmBindings,
   job: FittingWorkerJob,
   onCompute: () => void,
-): Promise<CenteringResult | WhiteningResult | AffineFisherResult | ReducedCovarianceResult | PcaResult | MatrixResult | SpectralResult | TopologyResult | RbfResult | SigmaFieldResult | RbfOriginResult | TemplateScoreResult> {
+): Promise<FittingWorkerResult> {
   switch (job.operation) {
     case "center": {
       const source = await resolveMatrix(job.source);
@@ -169,99 +156,6 @@ async function execute(
       } finally {
         value.free();
       }
-    }
-    case "affine_fisher": {
-      const source = await resolveMatrix(job.source);
-      onCompute();
-      const whitener = new bindings.MahalanobisWhitener(
-        job.whitener.columns,
-        job.whitener.rank,
-        job.whitener.mean,
-        job.whitener.basis,
-        job.whitener.eigenvalues,
-        job.whitener.inverseScales,
-        job.whitener.ridge,
-      );
-      try {
-        const value = bindings.fitAffineFisher(
-          source.values,
-          source.rows,
-          source.columns,
-          whitener,
-          job.maxComponents,
-          job.orientTo,
-        );
-        try {
-          return {
-            operation: "affine_fisher",
-            nodeCount: value.nodeCount,
-            columns: value.columns,
-            components: value.components,
-            centroidMean: value.centroidMean(),
-            mean: value.mean(),
-            basis: value.basis(),
-            read: value.read(),
-            nodeCoordinates: value.nodeCoordinates(),
-            muCoordinates: value.muCoordinates(),
-            whitenedGram: value.whitenedGram(),
-            neutralCrossGram: value.neutralCrossGram(),
-            explainedVariance: value.explainedVariance,
-            mahalanobisShare: value.mahalanobisShare,
-          } satisfies AffineFisherResult;
-        } finally {
-          value.free();
-        }
-      } finally {
-        whitener.free();
-      }
-    }
-    case "reduced_covariances": {
-      return withBrowserActivationSpool(async (spool) => {
-        const reader = await spool.openCommitted(job.source.identity);
-        const spec = reader.layers.find((candidate) => candidate.layer === job.source.layer);
-        if (!spec) throw new FittingExecutionError(
-          "FITTING_LAYER_NOT_FOUND",
-          `Activation capture ${job.source.identity.captureSha256} has no layer ${job.source.layer}`,
-          false,
-        );
-        const accumulator = new bindings.GroupedReducedCovarianceAccumulator(
-          spec.width,
-          job.mean,
-          job.read,
-          job.components,
-          job.offsets,
-        );
-        try {
-          let nextRow = 0;
-          for await (const chunk of reader.readChunks(job.source.layer)) {
-            if (chunk.startRow !== nextRow || chunk.width !== spec.width) {
-              throw new FittingExecutionError(
-                "FITTING_SPOOL_DISCONTIGUOUS",
-                `Activation layer ${job.source.layer} is not a contiguous row matrix`,
-                false,
-              );
-            }
-            accumulator.append(chunk.values, chunk.startRow, chunk.rows);
-            nextRow += chunk.rows;
-          }
-          if (nextRow !== spec.rows) {
-            throw new FittingExecutionError(
-              "FITTING_SPOOL_INCOMPLETE",
-              `Activation layer ${job.source.layer} contains ${nextRow} of ${spec.rows} rows`,
-              false,
-            );
-          }
-          onCompute();
-          return {
-            operation: "reduced_covariances",
-            nodeCount: accumulator.nodeCount,
-            components: accumulator.components,
-            covariances: accumulator.finalize(),
-          };
-        } finally {
-          accumulator.free();
-        }
-      });
     }
     case "position": {
       onCompute();
@@ -355,201 +249,6 @@ async function execute(
         value.free();
       }
     }
-    case "topology": {
-      assertTopologyFitMode(job.requestedFitMode);
-      onCompute();
-      const value = bindings.selectTopologyFromTargets(
-        job.consensusGram,
-        job.nodeCount,
-        job.targets,
-        job.targetOffsets,
-        job.maxDimensions,
-        job.varianceThreshold,
-        job.requestedFitMode,
-        job.minDimensions,
-        job.kNn,
-        job.bandwidth,
-        job.persistenceFraction,
-        job.smoothing,
-      );
-      try {
-        const winnerPlanValue = value.winnerPlan();
-        const winnerPlan = winnerPlanValue === undefined
-          ? null
-          : (() => {
-              try {
-                return serializeRbfPlan(winnerPlanValue);
-              } finally {
-                winnerPlanValue.free();
-              }
-            })();
-        const candidates = Array.from({ length: value.candidateCount }, (_, index) => ({
-          name: required(value.candidateName(index), "topology candidate name"),
-          fitMode: required(value.candidateFitMode(index), "topology candidate fit mode"),
-          dimensions: required(value.candidateDimensions(index), "topology candidate dimensions"),
-          score: finiteOrNull(required(
-            value.candidateScore(index),
-            "topology candidate score",
-          )),
-          viable: required(value.candidateViable(index), "topology candidate viability"),
-          reason: required(value.candidateReason(index), "topology candidate reason"),
-        }));
-        return {
-          operation: "topology",
-          winnerName: value.winnerName,
-          fitMode: value.fitMode,
-          intrinsicDimensions: value.intrinsicDimensions,
-          periodicDimensions: value.periodicDimensions,
-          persistentLoops: value.persistentLoops,
-          usedFaintCycle: value.usedFaintCycle,
-          coordinates: value.coordinates(),
-          embeddedCoordinates: value.embeddedCoordinates(),
-          candidates,
-          diagnostics: value.diagnosticsKind === "pca"
-            ? {
-                kind: "pca",
-                perComponentVariance: value.diagnosticsPerComponentVariance(),
-                cumulativeVariance: value.diagnosticsCumulativeVariance(),
-                pickedDimensions: value.diagnosticsPickedDimensions,
-                threshold: required(value.diagnosticsThreshold, "PCA variance threshold"),
-              }
-            : {
-                kind: "spectral",
-                eigenvalues: value.diagnosticsEigenvalues(),
-                pickedDimensions: value.diagnosticsPickedDimensions,
-                gapMagnitude: required(value.diagnosticsGapMagnitude, "spectral gap"),
-                bandwidth: required(value.diagnosticsBandwidth, "spectral bandwidth"),
-                kNn: required(value.diagnosticsKNn, "spectral neighbor count"),
-                componentCount: 1,
-                heuristicDimensions: required(
-                  value.diagnosticsHeuristicDimensions,
-                  "spectral heuristic dimensions",
-                ),
-                minDimensions: value.diagnosticsMinDimensions ?? null,
-                pinned: required(value.diagnosticsPinned, "spectral pinned state"),
-              },
-          winnerPlan,
-        };
-      } finally {
-        value.free();
-      }
-    }
-    case "rbf": {
-      assertOptionalPair(job.queries, job.queryRows, "RBF queries");
-      onCompute();
-      const plan = job.plan ? deserializeRbfPlan(bindings, job.plan) : null;
-      let value: RbfWasm;
-      try {
-        value = plan === null
-          ? job.smoothing === undefined
-            ? bindings.fitRbfAutoSmoothed(
-                job.nodes,
-                job.nodeCount,
-                job.inputDimensions,
-                job.values,
-                job.outputDimensions,
-              )
-            : bindings.fitRbfSmoothed(
-                job.nodes,
-                job.nodeCount,
-                job.inputDimensions,
-                job.values,
-                job.outputDimensions,
-                job.smoothing,
-              )
-          : job.smoothing === undefined
-            ? plan.fitAutoSmoothed(job.values, job.outputDimensions)
-            : plan.fitSmoothed(job.values, job.outputDimensions, job.smoothing);
-      } finally {
-        plan?.free();
-      }
-      try {
-        return {
-          operation: "rbf",
-          model: serializeRbf(value),
-          evaluated: job.queries && job.queryRows !== undefined
-            ? value.evaluate(job.queries, job.queryRows)
-            : null,
-          queryRows: job.queryRows ?? null,
-        };
-      } finally {
-        value.free();
-      }
-    }
-    case "sigma_field": {
-      onCompute();
-      const surface = deserializeRbf(bindings, job.surface);
-      try {
-        const plan = job.plan ? deserializeRbfPlan(bindings, job.plan) : undefined;
-        const value = job.smoothing === undefined
-          ? bindings.fitSigmaFieldAutoSmoothed(
-              surface,
-              job.covariances,
-              job.coordinates,
-              job.embeddedCoordinates,
-              job.intrinsicDimensions,
-              job.periodicDimensions,
-              job.floorFraction,
-              plan,
-            )
-          : bindings.fitSigmaFieldSmoothed(
-              surface,
-              job.covariances,
-              job.coordinates,
-              job.embeddedCoordinates,
-              job.intrinsicDimensions,
-              job.periodicDimensions,
-              job.smoothing,
-              job.floorFraction,
-              plan,
-            );
-        try {
-          const model = value.model();
-          try {
-            return {
-              operation: "sigma_field",
-              model: serializeRbf(model),
-              sigmaMean: value.sigmaMean,
-              sigmaMin: value.sigmaMin,
-              sigmaMax: value.sigmaMax,
-            };
-          } finally {
-            model.free();
-          }
-        } finally {
-          value.free();
-        }
-      } finally {
-        surface.free();
-      }
-    }
-    case "rbf_origin": {
-      onCompute();
-      const surface = deserializeRbf(bindings, job.surface);
-      try {
-        const value = bindings.invertRbfOrigin(
-          surface,
-          job.coordinates,
-          job.embeddedCoordinates,
-          job.intrinsicDimensions,
-          job.periodicDimensions,
-          job.maxIterations,
-          job.restartCount,
-          job.damping,
-        );
-        try {
-          return {
-            operation: "rbf_origin",
-            coordinates: value.coordinates(),
-            distance: value.distance,
-          };
-        } finally {
-          value.free();
-        }
-      } finally {
-        surface.free();
-      }
-    }
     case "template_scores": {
       onCompute();
       const value = bindings.normalizeTemplateScores(
@@ -567,6 +266,14 @@ async function execute(
         value.free();
       }
     }
+    case "geometry":
+      return runGeometryJob(bindings, job, job.sigma === null ? null : spoolRows(job.sigma.identity), onCompute)
+        .catch((error: unknown) => {
+          if (error instanceof GeometryInputError) {
+            throw new FittingExecutionError("FITTING_INVALID_REQUEST", error.message, false);
+          }
+          throw error;
+        });
   }
 }
 
@@ -578,111 +285,74 @@ async function resolveMatrix(source: FittingMatrixSource): Promise<ResolvedMatri
   return readActivationLayer(source.identity, source.layer);
 }
 
+/** The retained capture's rows, read from the spool in its own chunks. */
+function spoolRows(identity: ActivationSpoolIdentity): GeometryRowSource {
+  return {
+    stream: (layers, sink) => withBrowserActivationSpool(async (spool) => {
+      const reader = await spool.openCommitted(identity);
+      for (const layer of layers) {
+        await streamActivationLayer(reader, identity, layer, (values, startRow, rows) => {
+          sink(layer, values, startRow, rows);
+        });
+      }
+    }),
+  };
+}
+
 async function readActivationLayer(
   identity: ActivationSpoolIdentity,
   layer: number,
 ): Promise<ResolvedMatrix> {
   return withBrowserActivationSpool(async (spool) => {
     const reader = await spool.openCommitted(identity);
-    const spec = reader.layers.find((candidate) => candidate.layer === layer);
-    if (!spec) throw new FittingExecutionError(
-      "FITTING_LAYER_NOT_FOUND",
-      `Activation capture ${identity.captureSha256} has no layer ${layer}`,
-      false,
-    );
-    const elements = checkedElements(spec.rows, spec.width);
-    const values = new Float64Array(elements);
-    let nextRow = 0;
-    for await (const chunk of reader.readChunks(layer)) {
-      if (chunk.startRow !== nextRow || chunk.width !== spec.width) {
-        throw new FittingExecutionError(
-          "FITTING_SPOOL_DISCONTIGUOUS",
-          `Activation layer ${layer} is not a contiguous row matrix`,
-          false,
-        );
-      }
-      values.set(chunk.values, chunk.startRow * spec.width);
-      nextRow += chunk.rows;
-    }
-    if (nextRow !== spec.rows) {
-      throw new FittingExecutionError(
-        "FITTING_SPOOL_INCOMPLETE",
-        `Activation layer ${layer} contains ${nextRow} of ${spec.rows} rows`,
-        false,
-      );
-    }
+    const spec = layerSpec(reader, identity, layer);
+    const values = new Float64Array(checkedElements(spec.rows, spec.width));
+    await streamActivationLayer(reader, identity, layer, (chunk, startRow) => {
+      values.set(chunk, startRow * spec.width);
+    });
     return { values, rows: spec.rows, columns: spec.width };
   });
 }
 
-function serializeRbf(value: RbfWasm): SerializedRbfModel {
-  return {
-    inputDimensions: value.inputDimensions,
-    outputDimensions: value.outputDimensions,
-    nodeCount: value.nodeCount,
-    lambda: value.lambda,
-    effectiveDegreesOfFreedom: value.effectiveDegreesOfFreedom,
-    gcv: value.gcv,
-    nodes: value.nodes(),
-    coordinateOffset: value.coordinateOffset(),
-    coordinateScale: value.coordinateScale(),
-    weights: value.weights(),
-    polynomial: value.polynomial(),
-  };
-}
+type SpoolReader = ActivationSpoolReader;
 
-function serializeRbfPlan(value: RbfFitPlanWasm): SerializedRbfFitPlan {
-  return {
-    inputDimensions: value.inputDimensions,
-    nodeCount: value.nodeCount,
-    nodes: value.nodes(),
-    coordinateOffset: value.coordinateOffset(),
-    coordinateScale: value.coordinateScale(),
-    kernel: value.kernel(),
-    kernelScale: value.kernelScale,
-    lambdas: value.lambdas(),
-    spectralBasis: value.spectralBasis(),
-    residualRatios: value.residualRatios(),
-    residualTraces: value.residualTraces(),
-  };
-}
-
-function deserializeRbfPlan(
-  bindings: FittingWasmBindings,
-  value: SerializedRbfFitPlan,
-): RbfFitPlanWasm {
-  return new bindings.RbfFitPlan(
-    value.inputDimensions,
-    value.nodeCount,
-    value.nodes,
-    value.coordinateOffset,
-    value.coordinateScale,
-    value.kernel,
-    value.kernelScale,
-    value.lambdas,
-    value.spectralBasis,
-    value.residualRatios,
-    value.residualTraces,
+function layerSpec(reader: SpoolReader, identity: ActivationSpoolIdentity, layer: number) {
+  const spec = reader.layers.find((candidate) => candidate.layer === layer);
+  if (!spec) throw new FittingExecutionError(
+    "FITTING_LAYER_NOT_FOUND",
+    `Activation capture ${identity.captureSha256} has no layer ${layer}`,
+    false,
   );
+  return spec;
 }
 
-function deserializeRbf(
-  bindings: FittingWasmBindings,
-  value: SerializedRbfModel,
-): RbfWasm {
-  return new bindings.RbfModel(
-    value.inputDimensions,
-    value.outputDimensions,
-    value.nodeCount,
-    value.nodes,
-    value.coordinateOffset,
-    value.coordinateScale,
-    value.weights,
-    value.polynomial,
-    value.lambda,
-    value.effectiveDegreesOfFreedom,
-    value.gcv,
-  );
+/** Every row of one captured layer, in order, as the spool's contiguous chunks. */
+async function streamActivationLayer(
+  reader: SpoolReader,
+  identity: ActivationSpoolIdentity,
+  layer: number,
+  sink: (values: Float32Array, startRow: number, rows: number) => void,
+): Promise<void> {
+  const spec = layerSpec(reader, identity, layer);
+  let nextRow = 0;
+  for await (const chunk of reader.readChunks(layer)) {
+    if (chunk.startRow !== nextRow || chunk.width !== spec.width) {
+      throw new FittingExecutionError(
+        "FITTING_SPOOL_DISCONTIGUOUS",
+        `Activation layer ${layer} is not a contiguous row matrix`,
+        false,
+      );
+    }
+    sink(chunk.values, chunk.startRow, chunk.rows);
+    nextRow += chunk.rows;
+  }
+  if (nextRow !== spec.rows) {
+    throw new FittingExecutionError(
+      "FITTING_SPOOL_INCOMPLETE",
+      `Activation layer ${layer} contains ${nextRow} of ${spec.rows} rows`,
+      false,
+    );
+  }
 }
 
 function loadBindings(): Promise<FittingWasmBindings> {
@@ -712,23 +382,19 @@ const OPERATIONS = new Set([
   "group_means",
   "whiten",
   "pca",
-  "affine_fisher",
-  "reduced_covariances",
   "position",
   "project",
   "ablate",
   "correlations",
   "pairwise",
   "spectral",
-  "topology",
-  "rbf",
-  "sigma_field",
-  "rbf_origin",
   "template_scores",
+  "geometry",
 ]);
 
 function jobUsesSpool(job: FittingWorkerJob): boolean {
   if ("source" in job && job.source.kind === "activation_spool") return true;
+  if (job.operation === "geometry") return job.sigma !== null;
   return job.operation === "whiten" && job.transform?.kind === "activation_spool";
 }
 
@@ -767,45 +433,6 @@ function checkedElements(rows: number, columns: number): number {
     );
   }
   return elements;
-}
-
-function assertOptionalPair(
-  left: unknown,
-  right: unknown,
-  label: string,
-): void {
-  if ((left === undefined) !== (right === undefined)) {
-    throw new FittingExecutionError(
-      "FITTING_INVALID_REQUEST",
-      `${label} must provide both values or neither value`,
-      false,
-    );
-  }
-}
-
-function assertTopologyFitMode(value: unknown): asserts value is "pca" | "spectral" | "auto" {
-  if (value !== "pca" && value !== "spectral" && value !== "auto") {
-    throw new FittingExecutionError(
-      "FITTING_INVALID_REQUEST",
-      "Topology fitting requires pca, spectral, or auto mode",
-      false,
-    );
-  }
-}
-
-function finiteOrNull(value: number): number | null {
-  return Number.isFinite(value) ? value : null;
-}
-
-function required<T>(value: T | undefined, label: string): T {
-  if (value === undefined) {
-    throw new FittingExecutionError(
-      "FITTING_KERNEL_PROTOCOL_ERROR",
-      `The fitting kernel omitted ${label}`,
-      false,
-    );
-  }
-  return value;
 }
 
 function progress(requestId: string, stage: "loading" | "reading" | "computing"): void {
@@ -861,6 +488,11 @@ function fittingFailure(error: unknown): {
   }
   if (error instanceof ActivationSpoolError) {
     return { code: `ACTIVATION_${error.code}`, message: error.message, recoverable: false };
+  }
+  // drowse-core's errors carry the class Python raises (`value`, `poisedness`, `whitener`, …).
+  const kind = error instanceof Error ? (error as { kind?: unknown }).kind : undefined;
+  if (typeof kind === "string" && /^[a-z_]+$/u.test(kind)) {
+    return { code: `DROWSE_CORE_${kind.toUpperCase()}`, message: message(error), recoverable: false };
   }
   return {
     code: "FITTING_KERNEL_FAILED",

@@ -4,8 +4,8 @@ import {
   type FittedNeutralWhitener,
 } from "../src/hosted/fitting/neutralWhitener";
 import {
-  browserFittedFlatDiscoverPack,
-  type BrowserFittedFlatDiscoverPackInput,
+  browserFittedPack,
+  type BrowserFittedPackInput,
 } from "../src/hosted/artifacts/fittedAuthoring";
 import { BrowserActivationSpool } from "../src/hosted/fitting/activationSpool";
 import {
@@ -13,7 +13,6 @@ import {
   FIT_POLICY_VERSION,
   type BrowserFittingCoordinatorProgress,
 } from "../src/hosted/fitting/coordinator";
-import { monopolarFoundation } from "../src/hosted/fitting/monopolar";
 import { BrowserFittingWorkerClient } from "../src/hosted/fitting/fittingWorkerClient";
 import { loadDrowseCore } from "../src/hosted/runtime/drowseCore";
 import type { SerializedMahalanobisWhitener } from "../src/hosted/fitting/workerContracts";
@@ -297,27 +296,24 @@ async function fitCoreManifold(
       });
     },
   };
-  // drowse fits a one-node concept (6.0's deceptive, refusing, manipulative) against the
-  // neutral baseline (`_fit_monopolar`), not through the affine Fisher fit, which needs two
-  // nodes; the in-app fit takes the same branch.
-  const foundation = await (manifold.nodes.length === 1
-    ? coordinator.captureNodeCentroids({ descriptor, groupOffsets }, source, progress)
-      .then((centroids) => monopolarFoundation(centroids, whiteners))
-    : coordinator.captureTopologyFoundation({
-      descriptor,
-      groupOffsets,
-      whiteners,
-      fitMode: "pca",
-      maxComponents: Math.min(64, runtimeIdentity.hiddenSize),
-      maxDimensions: Number(manifold.hyperparams.max_dim ?? 1),
-      varianceThreshold: Number(manifold.hyperparams.var_threshold ?? 0.7),
-      persistenceFraction: 0.5,
-    }, source, progress)
-  ).finally(() => fittingWorker.dispose());
-  if (foundation.finalAffineLayers === null || foundation.anchoredNodeCoordinates === null) {
-    throw new Error("core PCA fitting returned incomplete geometry");
-  }
-  const packInput: BrowserFittedFlatDiscoverPackInput = {
+  // drowse-core folds a one-node concept (6.0's deceptive, refusing, manipulative) against the
+  // neutral baseline (`_fit_monopolar`) and fits the rest as flat pca layouts, as the in-app fit does.
+  const fitted = await coordinator.fitGeometry({
+    descriptor,
+    groupOffsets,
+    whiteners,
+    request: {
+      name: manifold.name,
+      mode: "pca",
+      node_labels: manifold.nodes.map((node) => node.label),
+      node_roles: manifold.nodes.map((node) => node.role),
+      node_kinds: manifold.nodes.map((node) => node.kind),
+      max_dim: Number(manifold.hyperparams.max_dim ?? 1),
+      var_threshold: Number(manifold.hyperparams.var_threshold ?? 0.7),
+    },
+    fitSigma: false,
+  }, source, progress).finally(() => fittingWorker.dispose());
+  const packInput: BrowserFittedPackInput = {
     manifold,
     closure: {
       source: manifold.source,
@@ -337,13 +333,9 @@ async function fitCoreManifold(
       baselinePromptsSha256: digest(baselinePrompts),
       fitPolicyVersion: FIT_POLICY_VERSION,
     },
-    topology: foundation.topology,
-    consensusGram: foundation.consensusGram,
-    nodeCoordinates: foundation.anchoredNodeCoordinates,
-    evaluatedLayers: foundation.layers,
-    layers: foundation.finalAffineLayers,
+    geometry: fitted.geometry,
   };
-  const archive = await browserFittedFlatDiscoverPack(packInput);
+  const archive = await browserFittedPack(packInput);
   const bytes = new Uint8Array(await archive.arrayBuffer());
   const archiveSha256 = bytesToHex(sha256(bytes));
   const response = await fetch(

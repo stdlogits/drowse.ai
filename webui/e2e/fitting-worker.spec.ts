@@ -138,7 +138,7 @@ test("pools contiguous activation rows into exact node centroids", async ({ page
   expect(result).toEqual({ rows: 2, columns: 2, values: [2, 12, 9, 23] });
 });
 
-test("streams reduced covariances and fits a curved sigma field", async ({ page }) => {
+test("fits a curved geometry with its σ-field streamed from a committed capture", async ({ page }) => {
   await page.goto(devUrl);
   const result = await page.evaluate(async ({ spoolUrl, clientUrl }) => {
     const [{ BrowserActivationSpool }, { BrowserFittingWorkerClient }] = await Promise.all([
@@ -152,245 +152,159 @@ test("streams reduced covariances and fits a curved sigma field", async ({ page 
       contextBindingSha256: "8".repeat(64),
       captureSha256: "9".repeat(64),
     };
+    // Eight nodes on an arc, three jittered rows each.
+    const nodes = 8;
+    const perNode = 3;
+    const width = 4;
+    const centroids = Array.from({ length: nodes }, (_, node) => {
+      const angle = (Math.PI * node) / (nodes - 1);
+      return [3 * Math.cos(angle), 3 * Math.sin(angle), 0.2 * Math.cos(2 * angle), 0];
+    });
+    const rows = new Float32Array(centroids.flatMap((centroid, node) =>
+      Array.from({ length: perNode }, (_, row) =>
+        centroid.map((value, column) => value + 0.05 * Math.sin(1 + node * 3 + row * 7 + column * 11))).flat()));
     const writer = await spool.begin({
       ...identity,
-      layers: [{ layer: 3, rows: 6, width: 2, expectedBytes: 48 }],
+      layers: [{ layer: 3, rows: nodes * perNode, width, expectedBytes: rows.byteLength }],
     });
-    await writer.appendRows(3, 0, new Float32Array([
-      -2, -1, 0, 1,
-      -1, -2, 1, 2,
-      0, -3, 2, 3,
-    ]));
+    await writer.appendRows(3, 0, rows);
     await writer.checkpoint(3);
     await writer.sealLayer(3);
     await writer.commit();
-    const client = new BrowserFittingWorkerClient();
+    const stages: string[] = [];
     try {
-      const covariance = await client.run({
-        operation: "reduced_covariances",
-        source: { kind: "activation_spool", identity, layer: 3 },
-        offsets: new Uint32Array([0, 2, 4, 6]),
-        mean: new Float64Array([0, 0]),
-        read: new Float64Array([1, 0, 0, 1]),
-        components: 2,
-      });
-      if (covariance.operation !== "reduced_covariances") {
-        throw new Error("unexpected covariance result");
-      }
-      const surface = await client.run({
-        operation: "rbf",
-        nodes: new Float64Array([-1, 0, 1]),
-        nodeCount: 3,
-        inputDimensions: 1,
-        values: new Float64Array([-1, 0, 0, 0, 1, 0]),
-        outputDimensions: 2,
-        smoothing: 0,
-      });
-      if (surface.operation !== "rbf") throw new Error("unexpected RBF result");
-      const sigma = await client.run({
-        operation: "sigma_field",
-        surface: surface.model,
-        covariances: covariance.covariances,
-        coordinates: new Float64Array([-1, 0, 1]),
-        embeddedCoordinates: new Float64Array([-1, 0, 1]),
-        intrinsicDimensions: 1,
-        periodicDimensions: 0,
-        smoothing: 0,
-        floorFraction: 1e-3,
-      });
-      if (sigma.operation !== "sigma_field") throw new Error("unexpected sigma result");
-      const origin = await client.run({
-        operation: "rbf_origin",
-        surface: surface.model,
-        coordinates: new Float64Array([-1, 0, 1]),
-        embeddedCoordinates: new Float64Array([-1, 0, 1]),
-        intrinsicDimensions: 1,
-        periodicDimensions: 0,
-        maxIterations: 12,
-        restartCount: 3,
-        damping: 1e-3,
-      });
-      if (origin.operation !== "rbf_origin") throw new Error("unexpected origin result");
+      const output = await new BrowserFittingWorkerClient().run({
+        operation: "geometry",
+        request: {
+          name: "arc",
+          mode: "spectral",
+          node_labels: centroids.map((_, node) => `n${node}`),
+          max_dim: 1,
+          max_subspace_dim: 2,
+          smoothing: "auto",
+        },
+        nodeCount: nodes,
+        layers: [{
+          layer: 3,
+          whitener: {
+            columns: width, rank: 0, ridge: 1, mean: new Float64Array(width),
+            basis: new Float64Array(), eigenvalues: new Float64Array(), inverseScales: new Float64Array(),
+          },
+          centroids: Float64Array.from(centroids.flat()),
+        }],
+        sigma: {
+          identity,
+          offsets: Uint32Array.from({ length: nodes + 1 }, (_, node) => node * perNode),
+        },
+      }, { onProgress: (stage: string) => stages.push(stage) });
+      if (output.operation !== "geometry") throw new Error("unexpected fitting result");
+      const [layer] = output.layers;
       return {
-        covariances: [...covariance.covariances],
-        sigma: [sigma.sigmaMean, sigma.sigmaMin, sigma.sigmaMax],
-        modelShape: [sigma.model.nodeCount, sigma.model.inputDimensions, sigma.model.outputDimensions],
-        origin: [...origin.coordinates],
+        stages,
+        name: output.name,
+        mode: output.provenance.effective_fit_mode,
+        layer: layer.layer,
+        rank: layer.rank,
+        nodeParams: layer.node_params?.length,
+        sigmaWeights: layer.sigma_rbf_weights?.length,
+        origin: layer.origin?.length,
+        share: layer.share,
+        smoothed: Object.keys(output.provenance.rbf_smoothing),
+        sigma: output.provenance.sigma_field["3"],
       };
     } finally {
       await spool.clear();
     }
   }, { spoolUrl: activationSpoolUrl, clientUrl: fittingClientUrl });
 
-  expect(result.covariances).toEqual([
-    2, 2, 2, 2,
-    2, 4, 4, 8,
-    2, 6, 6, 18,
-  ]);
-  expect(result.sigma[0]).toBeGreaterThan(0);
-  expect(result.sigma[1]).toBeGreaterThan(0);
-  expect(result.sigma[2]).toBeGreaterThanOrEqual(result.sigma[1]);
-  expect(result.modelShape).toEqual([3, 1, 1]);
-  expect(result.origin[0]).toBeCloseTo(0, 6);
-});
-
-test("serializes an unviable topology candidate without breaking the worker protocol", async ({ page }) => {
-  await page.goto(devUrl);
-  const candidate = await page.evaluate(async (clientUrl) => {
-    const { BrowserFittingWorkerClient } = await import(clientUrl);
-    const output = await new BrowserFittingWorkerClient().run({
-      operation: "topology",
-      consensusGram: new Float64Array([1, -1, -1, 1]),
-      nodeCount: 2,
-      targets: new Float64Array([-1, 1]),
-      targetOffsets: new Uint32Array([0, 2]),
-      maxDimensions: 2,
-      varianceThreshold: 0.7,
-      requestedFitMode: "auto",
-      persistenceFraction: 0.5,
-    });
-    if (output.operation !== "topology") throw new Error("unexpected fitting result");
-    return output.candidates.find((item) => item.name === "spectral");
-  }, fittingClientUrl);
-
-  expect(candidate).toMatchObject({
-    name: "spectral",
-    dimensions: 1,
-    score: null,
-    viable: false,
+  expect(result.stages).toEqual(["loading", "reading", "computing"]);
+  expect(result).toMatchObject({
+    name: "arc",
+    mode: "spectral",
+    layer: 3,
+    rank: 2,
+    nodeParams: 8,
+    sigmaWeights: 8,
+    origin: 1,
+    smoothed: ["3"],
   });
+  expect(result.share).toBeGreaterThan(0);
+  expect(result.sigma.sigma_min).toBeGreaterThan(0);
+  expect(result.sigma.sigma_max).toBeGreaterThanOrEqual(result.sigma.sigma_min);
 });
 
-test("reuses a fixed-smoothed topology plan across variable output widths", async ({ page }) => {
+test("serializes an auto fit's unviable topology candidates", async ({ page }) => {
   await page.goto(devUrl);
   const result = await page.evaluate(async (clientUrl) => {
     const { BrowserFittingWorkerClient } = await import(clientUrl);
-    const client = new BrowserFittingWorkerClient();
-    const nodeCount = 16;
-    const targets = new Float64Array(nodeCount * 2);
-    for (let index = 0; index < nodeCount; index += 1) {
-      const t = index / (nodeCount - 1);
-      targets[2 * index] = Math.sin(5 * t);
-      targets[2 * index + 1] = Math.cos(7 * t);
-    }
-    const means = [0, 1].map((column) => {
-      let sum = 0;
-      for (let row = 0; row < nodeCount; row += 1) sum += targets[2 * row + column];
-      return sum / nodeCount;
+    const output = await new BrowserFittingWorkerClient().run({
+      operation: "geometry",
+      request: { name: "trio", mode: "auto", node_labels: ["a", "b", "c"], max_dim: 2, score_dim: 2 },
+      nodeCount: 3,
+      layers: [{
+        layer: 0,
+        whitener: {
+          columns: 2, rank: 0, ridge: 1, mean: new Float64Array(2),
+          basis: new Float64Array(), eigenvalues: new Float64Array(), inverseScales: new Float64Array(),
+        },
+        centroids: new Float64Array([-1, 0, 0, 1, 1, 0]),
+      }],
+      sigma: null,
     });
-    const gram = new Float64Array(nodeCount * nodeCount);
-    for (let left = 0; left < nodeCount; left += 1) {
-      for (let right = 0; right < nodeCount; right += 1) {
-        gram[left * nodeCount + right] =
-          (targets[2 * left] - means[0]) * (targets[2 * right] - means[0]) +
-          (targets[2 * left + 1] - means[1]) * (targets[2 * right + 1] - means[1]);
-      }
-    }
-    const topology = await client.run({
-      operation: "topology",
-      consensusGram: gram,
-      nodeCount,
-      targets,
-      targetOffsets: new Uint32Array([0, targets.length]),
-      maxDimensions: 2,
-      varianceThreshold: 0.7,
-      requestedFitMode: "spectral",
-      minDimensions: 1,
-      persistenceFraction: 0.5,
-      smoothing: 0.25,
-    });
-    if (topology.operation !== "topology" || topology.winnerPlan === null) {
-      throw new Error("spectral topology returned no reusable plan");
-    }
-    const nodes = topology.embeddedCoordinates;
-    const widths = [];
-    let maxDifference = 0;
-    for (const [values, outputDimensions] of [
-      [targets, 2],
-      [Float64Array.from({ length: nodeCount }, (_, index) => targets[2 * index]), 1],
-    ] as const) {
-      const planned = await client.run({
-        operation: "rbf",
-        nodes,
-        nodeCount,
-        inputDimensions: topology.winnerPlan.inputDimensions,
-        values,
-        outputDimensions,
-        smoothing: 0.25,
-        plan: topology.winnerPlan,
-        queries: nodes,
-        queryRows: nodeCount,
-      });
-      const standalone = await client.run({
-        operation: "rbf",
-        nodes,
-        nodeCount,
-        inputDimensions: topology.winnerPlan.inputDimensions,
-        values,
-        outputDimensions,
-        smoothing: 0.25,
-        queries: nodes,
-        queryRows: nodeCount,
-      });
-      if (
-        planned.operation !== "rbf" || standalone.operation !== "rbf" ||
-        planned.evaluated === null || standalone.evaluated === null
-      ) throw new Error("RBF evaluation is missing");
-      widths.push(planned.model.outputDimensions);
-      for (let index = 0; index < planned.evaluated.length; index += 1) {
-        maxDifference = Math.max(
-          maxDifference,
-          Math.abs(planned.evaluated[index] - standalone.evaluated[index]),
-        );
-      }
-    }
+    if (output.operation !== "geometry") throw new Error("unexpected fitting result");
     return {
-      widths,
-      maxDifference,
-      diagnostics: topology.diagnostics,
-      planDimensions: [topology.winnerPlan.nodeCount, topology.winnerPlan.inputDimensions],
-      score: topology.candidates.find((candidate) => candidate.name === "spectral")?.score,
+      winner: output.provenance.topology_winner,
+      mode: output.provenance.effective_fit_mode,
+      candidates: output.provenance.topology_candidates,
     };
   }, fittingClientUrl);
 
-  expect(result.widths).toEqual([2, 1]);
-  expect(result.maxDifference).toBeLessThanOrEqual(1e-12);
-  expect(result.diagnostics.kind).toBe("spectral");
-  expect(result.diagnostics).toMatchObject({
-    componentCount: 1,
-    kNn: 5,
-    minDimensions: 1,
+  expect(result.winner).toBe("flat-pca");
+  expect(result.mode).toBe("pca");
+  expect(result.candidates[1]).toEqual({
+    name: "spectral",
+    fit_mode: "spectral",
+    intrinsic_dimensions: 1,
+    score: null,
+    viable: false,
+    reason: "spectral embedding needs >= 4 centroids to form a k-NN graph, got 3",
   });
-  expect(result.planDimensions[0]).toBe(16);
-  expect(result.score).toBeGreaterThanOrEqual(0);
 });
 
-test("rejects a topology job without an explicit fit mode", async ({ page }) => {
+test("reports drowse-core's error class and rejects mis-shaped geometry", async ({ page }) => {
   await page.goto(devUrl);
-  const failure = await page.evaluate(async (clientUrl) => {
+  const failures = await page.evaluate(async (clientUrl) => {
     const { BrowserFittingWorkerClient } = await import(clientUrl);
-    try {
-      await new BrowserFittingWorkerClient().run({
-        operation: "topology",
-        consensusGram: new Float64Array([1, -1, -1, 1]),
-        nodeCount: 2,
-        targets: new Float64Array([-1, 1]),
-        targetOffsets: new Uint32Array([0, 2]),
-        maxDimensions: 2,
-        varianceThreshold: 0.7,
-        persistenceFraction: 0.5,
-      } as never);
-      return null;
-    } catch (error) {
-      return {
-        code: (error as { code?: string }).code,
-        message: error instanceof Error ? error.message : String(error),
-      };
-    }
+    const client = new BrowserFittingWorkerClient();
+    const whitener = {
+      columns: 2, rank: 0, ridge: 1, mean: new Float64Array([1, 1]),
+      basis: new Float64Array(), eigenvalues: new Float64Array(), inverseScales: new Float64Array(),
+    };
+    const failure = async (centroids: Float64Array) => {
+      try {
+        await client.run({
+          operation: "geometry",
+          request: { name: "pole", mode: "pca", node_labels: ["pole"], max_dim: 1 },
+          nodeCount: 1,
+          layers: [{ layer: 0, whitener, centroids }],
+          sigma: null,
+        });
+        return null;
+      } catch (error) {
+        return {
+          code: (error as { code?: string }).code,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    };
+    // A one-node concept at the neutral mean has no direction to fold.
+    return [await failure(new Float64Array([1, 1])), await failure(new Float64Array([1, 1, 1]))];
   }, fittingClientUrl);
 
-  expect(failure?.code).toBe("FITTING_INVALID_REQUEST");
-  expect(failure?.message).toContain("pca, spectral, or auto");
+  expect(failures[0]?.code).toBe("DROWSE_CORE_VALUE");
+  expect(failures[0]?.message).toContain("only zero vectors");
+  expect(failures[1]?.code).toBe("FITTING_INVALID_REQUEST");
+  expect(failures[1]?.message).toContain("do not match 1 × 2");
 });
 
 test("rejects malformed fitting matrices without crashing the page", async ({ page }) => {
@@ -419,3 +333,4 @@ test("rejects malformed fitting matrices without crashing the page", async ({ pa
   expect(failure?.code).toBe("FITTING_INVALID_MATRIX");
   expect(failure?.message).toContain("expected 4");
 });
+

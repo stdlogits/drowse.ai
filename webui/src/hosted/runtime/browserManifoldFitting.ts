@@ -12,15 +12,13 @@ import type {
   VectorInfo,
 } from "@stdlogits/drowse/webui/lib/types.gen";
 import {
-  browserFittedCurvedDiscoverPack,
-  browserFittedFlatDiscoverPack,
   readVerifiedDrowseArchiveFile,
   validateDrowseArchive,
   type BrowserMergedDiscoverManifold,
 } from "../artifacts";
 import {
-  browserFittedAuthoredPack,
-  type BrowserAuthoredFittableManifold,
+  browserFittedPack,
+  type BrowserFittableManifold,
   type BrowserFittedSourceClosure,
   type BrowserSaeFitIdentity,
 } from "../artifacts/fittedAuthoring";
@@ -31,19 +29,16 @@ import {
 import {
   BrowserFittingCoordinator,
   FIT_POLICY_VERSION,
-  embedBrowserAuthoredCoordinates,
-  type BrowserAuthoredFittingPlan,
   type BrowserCentroidTransform,
-  type BrowserFittingAuthoredFoundation,
-  type BrowserFittingCentroids,
+  type BrowserFittedGeometry,
   type BrowserFittingCoordinatorProgress,
   type BrowserFittingLayerCentroids,
-  type BrowserFittingTopologyFoundation,
-  type BrowserTopologyFittingPlan,
+  type BrowserGeometryFittingPlan,
 } from "../fitting/coordinator";
 import { BrowserFittingWorkerPool } from "../fitting/fittingWorkerPool";
-import { monopolarFoundation } from "../fitting/monopolar";
-import type { SerializedMahalanobisWhitener } from "../fitting/workerContracts";
+import type { GeometryRequest, SerializedMahalanobisWhitener } from "../fitting/workerContracts";
+import { requireBrowserDomain } from "@stdlogits/drowse/webui/lib/manifolds/surfaceGeometry";
+import type { ManifoldDomain } from "@stdlogits/drowse/webui/lib/types";
 import type { BrowserModelLoadRequest } from "./modelBackend";
 import { BrowserFeasibilityCorePackCompiler } from "./browserCorePack";
 import {
@@ -106,30 +101,14 @@ export interface BrowserManifoldFittingContext {
 }
 
 interface BrowserFittingCoordinatorPort {
-  captureNodeCentroids(
-    plan: Pick<BrowserTopologyFittingPlan, "descriptor" | "groupOffsets">,
+  fitGeometry(
+    plan: BrowserGeometryFittingPlan,
     source: WebLlmActivationCaptureSource,
     options: {
       signal?: AbortSignal;
       onProgress?: (progress: BrowserFittingCoordinatorProgress) => void;
     },
-  ): Promise<BrowserFittingCentroids>;
-  captureTopologyFoundation(
-    plan: BrowserTopologyFittingPlan,
-    source: WebLlmActivationCaptureSource,
-    options: {
-      signal?: AbortSignal;
-      onProgress?: (progress: BrowserFittingCoordinatorProgress) => void;
-    },
-  ): Promise<BrowserFittingTopologyFoundation>;
-  captureAuthoredFoundation(
-    plan: BrowserAuthoredFittingPlan,
-    source: WebLlmActivationCaptureSource,
-    options: {
-      signal?: AbortSignal;
-      onProgress?: (progress: BrowserFittingCoordinatorProgress) => void;
-    },
-  ): Promise<BrowserFittingAuthoredFoundation>;
+  ): Promise<BrowserFittedGeometry>;
 }
 
 export interface BrowserExactSaeFittingPort {
@@ -137,10 +116,6 @@ export interface BrowserExactSaeFittingPort {
   transformCentroids: BrowserCentroidTransform;
   provenance: BrowserSaeFitIdentity;
 }
-
-type BrowserFittableManifold =
-  | BrowserMergedDiscoverManifold
-  | BrowserAuthoredFittableManifold;
 
 export interface BrowserManifoldFittingDependencies {
   allowAutomaticTopologyDiscovery: boolean;
@@ -153,9 +128,7 @@ export interface BrowserManifoldFittingDependencies {
     selector: string,
     runtime: BrowserAuthoringRuntimePort,
   ): Promise<BrowserExactSaeFittingPort | null>;
-  buildFlatPack: typeof browserFittedFlatDiscoverPack;
-  buildCurvedPack: typeof browserFittedCurvedDiscoverPack;
-  buildAuthoredPack: typeof browserFittedAuthoredPack;
+  buildFittedPack: typeof browserFittedPack;
   buildDiscoverPack: typeof mergedDiscoverManifoldPack;
   validateFittedPack(request: BrowserModelLoadRequest, archive: Blob): Promise<void>;
 }
@@ -174,9 +147,7 @@ const DEFAULT_DEPENDENCIES: BrowserManifoldFittingDependencies = {
   async loadExactSae(_request, selector, runtime) {
     return runtime.exactSaeFitting?.(selector) ?? null;
   },
-  buildFlatPack: browserFittedFlatDiscoverPack,
-  buildCurvedPack: browserFittedCurvedDiscoverPack,
-  buildAuthoredPack: browserFittedAuthoredPack,
+  buildFittedPack: browserFittedPack,
   buildDiscoverPack: mergedDiscoverManifoldPack,
   async validateFittedPack(request, archive) {
     await BrowserFeasibilityCorePackCompiler.load(request, {
@@ -479,107 +450,29 @@ export class BrowserManifoldFitting {
       baselinePromptsSha256: rowsAndOffsets.baselinePromptsSha256,
       fitPolicyVersion: FIT_POLICY_VERSION,
     };
-    let archive: Blob;
-    if (manifold.fitMode === "authored") {
-      const coordinates = Float64Array.from(
-        manifold.nodes.flatMap((node) => [...node.coords]),
-      );
-      const intrinsicDimensions = manifold.nodes[0].coords.length;
-      const embeddedCoordinates = embedBrowserAuthoredCoordinates(
-        manifold.domain,
-        coordinates,
-        manifold.nodes.length,
-      );
-      const authored = await coordinator.captureAuthoredFoundation({
-        descriptor,
-        groupOffsets: rowsAndOffsets.groupOffsets,
-        whiteners,
-        maxComponents: Math.min(hookProfile.maxRank, hiddenSize),
-        transformCentroids: sae?.transformCentroids,
-        domain: manifold.domain,
-        coordinates,
-        embeddedCoordinates,
-        intrinsicDimensions,
-        fitSigma: sae === null,
-      }, source, progressOptions);
-      archive = await this.dependencies.buildAuthoredPack({
-        manifold,
-        closure,
-        modelId: context.loadRequest.variant.runtimeIdentity.sourceModel,
-        producerVersion: this.producerVersion,
-        drowseVersion: this.drowseVersion,
-        identity,
-        evaluatedLayers: authored.layers,
-        layers: authored.curvedSurfaceLayers,
-        sae: saeProvenance,
-      });
-    } else {
-      const topology = manifold.nodes.length === 1
-        ? monopolarFoundation(
-            transformCapturedCentroids(
-              await coordinator.captureNodeCentroids({
-                descriptor,
-                groupOffsets: rowsAndOffsets.groupOffsets,
-              }, source, progressOptions),
-              sae?.transformCentroids,
-            ),
-            whiteners,
-          )
-        : await coordinator.captureTopologyFoundation({
-            descriptor,
-            groupOffsets: rowsAndOffsets.groupOffsets,
-            whiteners,
-            transformCentroids: sae?.transformCentroids,
-            fitSigma: sae === null,
-            fitMode: manifold.fitMode,
-            maxComponents: integerHyperparameter(
-              manifold.hyperparams.max_subspace_dim,
-              Math.min(hookProfile.maxRank, hiddenSize),
-              hookProfile.maxRank,
-            ),
-            maxDimensions: integerHyperparameter(
-              manifold.hyperparams.max_dim,
-              hookProfile.maxIntrinsicDim,
-              hookProfile.maxIntrinsicDim,
-            ),
-            minDimensions: optionalInteger(manifold.hyperparams.min_dim),
-            varianceThreshold: numberHyperparameter(manifold.hyperparams.var_threshold, 0.7),
-            kNn: optionalInteger(manifold.hyperparams.k_nn),
-            bandwidth: optionalNumber(manifold.hyperparams.bandwidth),
-            persistenceFraction: numberHyperparameter(manifold.hyperparams.persistence_frac, 0.5),
-            smoothing: smoothingHyperparameter(manifold.hyperparams.smoothing),
-          }, source, progressOptions);
-      const common = {
-        manifold,
-        closure,
-        modelId: context.loadRequest.variant.runtimeIdentity.sourceModel,
-        producerVersion: this.producerVersion,
-        drowseVersion: this.drowseVersion,
-        identity,
-        topology: topology.topology,
-        consensusGram: topology.consensusGram,
-        evaluatedLayers: topology.layers,
-        sae: saeProvenance,
-      };
-      if (topology.topology.fitMode === "pca") {
-        if (topology.finalAffineLayers === null || topology.anchoredNodeCoordinates === null) {
-          throw fittingError("BROWSER_FIT_RESULT_INVALID", "Browser PCA fitting returned incomplete geometry");
-        }
-        archive = await this.dependencies.buildFlatPack({
-          ...common,
-          nodeCoordinates: topology.anchoredNodeCoordinates,
-          layers: topology.finalAffineLayers,
-        });
-      } else {
-        if (topology.curvedSurfaceLayers === null) {
-          throw fittingError("BROWSER_FIT_RESULT_INVALID", "Browser spectral fitting returned incomplete geometry");
-        }
-        archive = await this.dependencies.buildCurvedPack({
-          ...common,
-          layers: topology.curvedSurfaceLayers,
-        });
-      }
-    }
+    const maxComponents = Math.min(hookProfile.maxRank, hiddenSize);
+    const fitted = await coordinator.fitGeometry({
+      descriptor,
+      groupOffsets: rowsAndOffsets.groupOffsets,
+      whiteners,
+      request: geometryRequest(manifold, hookProfile, maxComponents, sae === null
+        ? "raw"
+        : `sae-${sae.provenance.release}`),
+      transformCentroids: sae === null ? undefined : checkedSaeTransform(sae.transformCentroids),
+      // drowse fits the σ-field of a curved raw fit from the capture; a feature-space fit
+      // models no raw tube, and a one-node fold has no surface.
+      fitSigma: sae === null && manifold.nodes.length > 1,
+    }, source, progressOptions);
+    const archive = await this.dependencies.buildFittedPack({
+      manifold,
+      closure,
+      modelId: context.loadRequest.variant.runtimeIdentity.sourceModel,
+      producerVersion: this.producerVersion,
+      drowseVersion: this.drowseVersion,
+      identity,
+      geometry: fitted.geometry,
+      sae: saeProvenance,
+    });
     context.signal.throwIfAborted();
     await this.dependencies.validateFittedPack(context.loadRequest, archive);
     context.signal.throwIfAborted();
@@ -1531,18 +1424,10 @@ function saeFitLayers(
   return selected;
 }
 
-function transformCapturedCentroids(
-  centroids: BrowserFittingCentroids,
-  transform: BrowserCentroidTransform | undefined,
-): BrowserFittingCentroids {
-  if (transform === undefined) return centroids;
-  const layers = new Map<number, BrowserFittingLayerCentroids>();
-  for (const [layer, pooled] of centroids.layers) {
-    const transformed = transform(layer, {
-      rows: pooled.rows,
-      columns: pooled.columns,
-      values: pooled.values.slice(),
-    });
+/** The exact SAE port's reconstruction, checked to keep each layer's centroid shape. */
+function checkedSaeTransform(transform: BrowserCentroidTransform): BrowserCentroidTransform {
+  return (layer, pooled) => {
+    const transformed = transform(layer, pooled);
     if (
       transformed.rows !== pooled.rows || transformed.columns !== pooled.columns ||
       !(transformed.values instanceof Float64Array) ||
@@ -1555,9 +1440,72 @@ function transformCapturedCentroids(
         500,
       );
     }
-    layers.set(layer, transformed);
+    return transformed satisfies BrowserFittingLayerCentroids;
+  };
+}
+
+/**
+ * drowse-core's request for this fit, as drowse's `_geometry_plan` builds it, with the runtime's
+ * steering capacity as the subspace rank cap (`max_subspace_dim`, or auto's `score_dim`) and its
+ * intrinsic-dimension cap as the default `max_dim`.
+ */
+function geometryRequest(
+  manifold: BrowserFittableManifold,
+  profile: StructuredHookCapacityProfile,
+  maxComponents: number,
+  featureSpace: string,
+): GeometryRequest {
+  const common = {
+    name: manifold.name,
+    node_labels: manifold.nodes.map((node) => node.label),
+    node_roles: manifold.nodes.map((node) => node.role),
+    node_kinds: manifold.nodes.map((node) => node.kind),
+    feature_space: featureSpace,
+  };
+  if (manifold.fitMode === "authored") {
+    return {
+      ...common,
+      mode: "authored",
+      domain: manifold.domain,
+      node_coords: manifold.nodes.map((node) => [...node.coords]),
+      max_subspace_dim: maxComponents,
+    };
   }
-  return { ...centroids, layers };
+  const hyperparams = manifold.hyperparams;
+  const rank = integerHyperparameter(hyperparams.max_subspace_dim, maxComponents, profile.maxRank);
+  const maxDimensions = integerHyperparameter(
+    hyperparams.max_dim,
+    profile.maxIntrinsicDim,
+    profile.maxIntrinsicDim,
+  );
+  if (manifold.fitMode === "auto") {
+    return {
+      ...common,
+      mode: "auto",
+      max_dim: maxDimensions,
+      smoothing: smoothingHyperparameter(hyperparams.smoothing),
+      persistence_frac: numberHyperparameter(hyperparams.persistence_frac, 0.5),
+      score_dim: rank,
+    };
+  }
+  if (manifold.fitMode === "pca") {
+    return {
+      ...common,
+      mode: "pca",
+      max_dim: maxDimensions,
+      var_threshold: numberHyperparameter(hyperparams.var_threshold, 0.7),
+    };
+  }
+  return {
+    ...common,
+    mode: "spectral",
+    max_dim: maxDimensions,
+    min_dim: optionalInteger(hyperparams.min_dim) ?? null,
+    k_nn: optionalInteger(hyperparams.k_nn) ?? null,
+    bandwidth: optionalNumber(hyperparams.bandwidth) ?? null,
+    max_subspace_dim: rank,
+    smoothing: smoothingHyperparameter(hyperparams.smoothing),
+  };
 }
 
 function selectedSaeProvenance(
@@ -1598,11 +1546,7 @@ function assertFitWithinProfile(
 ): void {
   if (manifold.fitMode === "authored") {
     const intrinsicDimensions = manifold.nodes[0].coords.length;
-    const embeddedDimensions = embedBrowserAuthoredCoordinates(
-      manifold.domain,
-      Float64Array.from(manifold.nodes[0].coords),
-      1,
-    ).length;
+    const embeddedDimensions = embeddedDomainDimensions(manifold.domain);
     if (
       intrinsicDimensions > profile.maxIntrinsicDim ||
       embeddedDimensions > profile.maxEmbedDim ||
@@ -1622,6 +1566,16 @@ function assertFitWithinProfile(
       `This model supports at most ${profile.maxCurveNodes} nodes in a curved manifold`,
     );
   }
+}
+
+/** The width of a browser domain's embedding: two per periodic axis, `n + 1` for `Sⁿ`. */
+function embeddedDomainDimensions(domain: ManifoldDomain): number {
+  requireBrowserDomain(domain);
+  if (domain.type === "box") {
+    return domain.axes.reduce((total, axis) => total + (axis.periodic ? 2 : 1), 0);
+  }
+  if (domain.type === "sphere") return domain.dim + 1;
+  return domain.embed_dim as number;
 }
 
 function assertDiscoverHyperparametersWithinProfile(

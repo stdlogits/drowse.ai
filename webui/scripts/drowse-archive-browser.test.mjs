@@ -25,8 +25,7 @@ const digest = (value) => createHash("sha256").update(value).digest("hex");
 
 try {
   const {
-    browserFittedCurvedDiscoverPack,
-    browserFittedFlatDiscoverPack,
+    browserFittedPack,
     buildDrowseArchive,
     decodeFp32Safetensors,
     encodeFp32Safetensors,
@@ -39,36 +38,48 @@ try {
     verifyDrowseArchive,
     writeFp32Safetensors,
   } = await server.ssrLoadModule("/src/hosted/artifacts/index.ts");
+  const { loadDrowseCore } = await server.ssrLoadModule("/src/hosted/runtime/drowseCore.ts");
+  const { runGeometryJob } = await server.ssrLoadModule("/src/hosted/fitting/geometry.ts");
+  const core = await loadDrowseCore();
+  // drowse-core's geometry for one layer against Σ = I, with `rowsPerNode` jittered capture rows
+  // per node for the σ-field.
+  const fitGeometry = (request, layer, centroids, rowsPerNode = 0) => {
+    const columns = centroids[0].length;
+    const offsets = Uint32Array.from({ length: centroids.length + 1 }, (_, node) => node * rowsPerNode);
+    return runGeometryJob(core, {
+      operation: "geometry",
+      request,
+      nodeCount: centroids.length,
+      layers: [{
+        layer,
+        whitener: {
+          columns, rank: 0, ridge: 1, mean: new Float64Array(columns),
+          basis: new Float64Array(), eigenvalues: new Float64Array(), inverseScales: new Float64Array(),
+        },
+        centroids: Float64Array.from(centroids.flat()),
+      }],
+      sigma: rowsPerNode > 0 ? { identity: {}, offsets } : null,
+    }, {
+      async stream(layers, sink) {
+        for (const fitLayer of layers) {
+          const values = centroids.flatMap((centroid, node) => Array.from({ length: rowsPerNode }, (_, row) =>
+            centroid.map((value, column) => value + 0.05 * Math.sin(1 + node * 3 + row * 7 + column * 11))).flat());
+          sink(fitLayer, Float32Array.from(values), 0, centroids.length * rowsPerNode);
+        }
+      },
+    });
+  };
 
-  test("publishes a self-validated browser flat auto fit with its DLS selection map", async () => {
-    const evaluated = {
-      operation: "affine_fisher",
-      nodeCount: 3,
-      columns: 2,
-      components: 1,
-      centroidMean: new Float64Array([0, 0]),
-      mean: new Float64Array([0, 0]),
-      basis: new Float64Array([1, 0]),
-      read: new Float64Array([0.5, 0]),
-      nodeCoordinates: new Float64Array([-1, 0, 1]),
-      muCoordinates: new Float64Array([-1, 0, 1]),
-      whitenedGram: new Float64Array([
-        1, 0, 0,
-        0, 4, 0,
-        0, 0, 9,
-      ]),
-      neutralCrossGram: new Float64Array(3),
-      explainedVariance: 1,
-      mahalanobisShare: 2,
-    };
-    const pack = await browserFittedFlatDiscoverPack({
+  test("publishes a self-validated browser flat auto fit with its topology record", async () => {
+    const labels = ["calm", "alert", "focused"];
+    const pack = await browserFittedPack({
       manifold: {
         namespace: "local",
         name: "browser_fit",
         description: "browser fitted fixture",
         fitMode: "auto",
         hyperparams: { max_dim: 2 },
-        nodes: ["calm", "alert", "focused"].map((label) => ({
+        nodes: labels.map((label) => ({
           label,
           statements: [label],
           role: null,
@@ -88,50 +99,14 @@ try {
         modelSourceFingerprint: "b".repeat(64),
         captureSha256: "c".repeat(64),
         captureVersion: 1,
-        fitPolicyVersion: 1,
+        fitPolicyVersion: 2,
       },
-      topology: {
-        operation: "topology",
-        winnerName: "flat-pca",
-        fitMode: "pca",
-        intrinsicDimensions: 2,
-        periodicDimensions: 0,
-        persistentLoops: 0,
-        usedFaintCycle: false,
-        coordinates: new Float64Array([-1, 0, 0, 1, 1, 0]),
-        embeddedCoordinates: new Float64Array([-1, 0, 0, 1, 1, 0]),
-        candidates: [{
-          name: "flat-pca",
-          fitMode: "pca",
-          dimensions: 2,
-          score: 0.5,
-          viable: true,
-          reason: "",
-        }, {
-          name: "spectral",
-          fitMode: "spectral",
-          dimensions: 2,
-          score: null,
-          viable: false,
-          reason: "poisedness floor exceeds node count",
-        }],
-        diagnostics: {
-          kind: "pca",
-          perComponentVariance: new Float64Array([0.6, 0.4]),
-          cumulativeVariance: new Float64Array([0.6, 1]),
-          pickedDimensions: 2,
-          threshold: 0.7,
-        },
-        winnerPlan: null,
-      },
-      consensusGram: new Float64Array([
-        1, 0, -1,
-        0, 1, 0,
-        -1, 0, 1,
-      ]),
-      nodeCoordinates: new Float64Array([-1, 0, 0, 1, 1, 0]),
-      evaluatedLayers: new Map([[0, evaluated]]),
-      layers: new Map([[0, { ...evaluated, affineMap: new Float64Array([1, 0]) }]]),
+      geometry: await fitGeometry(
+        { name: "browser_fit", mode: "auto", node_labels: labels, max_dim: 2, score_dim: 2 },
+        0,
+        [[-1, 0], [0, 1], [1, 0]],
+        2,
+      ),
     });
     const verified = await validateDrowseArchive(pack);
     assert.equal(verified.manifold.name, "browser_fit");
@@ -142,9 +117,17 @@ try {
       await readVerifiedDrowseArchiveFile(verified, sidecarPath),
     ));
     assert.equal(sidecar.resolved_fit_mode, "pca");
-    assert.equal(sidecar.topology_candidates[1].score, null);
-    assert.deepEqual(sidecar.node_spread_per_layer, { 0: 14 });
-    assert.equal(sidecar.diagnostics.picked_k, 2);
+    assert.equal(sidecar.topology_winner, "flat-pca");
+    assert.deepEqual(sidecar.topology_candidates[1], {
+      name: "spectral",
+      fit_mode: "spectral",
+      intrinsic_dim: 1,
+      score: null,
+      viable: false,
+      reason: "spectral embedding needs >= 4 centroids to form a k-NN graph, got 3",
+    });
+    assert.ok(Math.abs(sidecar.node_spread_per_layer[0] - 8 / 3) < 1e-9);
+    assert.equal(sidecar.diagnostics.picked_k, 1);
     assert.equal(sidecar.context_binding_sha256, "9".repeat(64));
     assert.deepEqual(verified.manifold.tags, ["browser-fit"]);
     const tensorPath = verified.fittedArtifacts[0].tensorPath;
@@ -152,56 +135,32 @@ try {
       await readVerifiedDrowseArchiveFile(verified, tensorPath),
       tensorPath,
     );
-    assert.deepEqual(tensor.tensor("layer_0.affine_map", [2, 1]).data, new Float32Array([1, 0]));
+    assert.deepEqual(
+      [...tensor.tensor("layer_0.node_coords", [3, 1]).data].map((value) => Math.round(value * 1e6) / 1e6),
+      [1, 0, -1],
+    );
     // drowse 6.1's typed frame and sidecar: the read rows travel beside the basis, and the
     // retired metric labels are gone.
-    assert.deepEqual(tensor.tensor("layer_0.read", [1, 2]).data, new Float32Array([0.5, 0]));
+    assert.deepEqual(tensor.tensor("layer_0.basis", [1, 2]).data, new Float32Array([-1, 0]));
+    assert.equal(tensor.tensor("layer_0.read", [1, 2]).data[0], -1);
     assert.equal("share_metric" in sidecar || "subspace_metric" in sidecar, false);
     assert.equal("files" in verified.manifold, false);
   });
 
   test("publishes a self-validated browser curved fit with sigma and origin geometry", async () => {
-    const surface = {
-      inputDimensions: 1,
-      outputDimensions: 2,
-      nodeCount: 3,
-      lambda: 0,
-      effectiveDegreesOfFreedom: 3,
-      gcv: -1,
-      nodes: new Float64Array([-1, 0, 1]),
-      coordinateOffset: new Float64Array([0]),
-      coordinateScale: new Float64Array([1]),
-      weights: new Float64Array(6),
-      polynomial: new Float64Array([0, 0, 1, 0]),
-    };
-    const evaluated = {
-      operation: "affine_fisher",
-      nodeCount: 3,
-      columns: 2,
-      components: 2,
-      centroidMean: new Float64Array([0, 0]),
-      mean: new Float64Array([0, 0]),
-      basis: new Float64Array([1, 0, 0, 1]),
-      read: new Float64Array([1, 0, 0, 1]),
-      nodeCoordinates: new Float64Array([-1, 0, 0, 0, 1, 0]),
-      muCoordinates: new Float64Array([-1, 0, 0, 0, 1, 0]),
-      whitenedGram: new Float64Array([
-        1, 0, 0,
-        0, 4, 0,
-        0, 0, 9,
-      ]),
-      neutralCrossGram: new Float64Array(3),
-      explainedVariance: 1,
-      mahalanobisShare: 2,
-    };
-    const pack = await browserFittedCurvedDiscoverPack({
+    const arc = Array.from({ length: 8 }, (_, node) => {
+      const angle = (Math.PI * node) / 7;
+      return [3 * Math.cos(angle), 3 * Math.sin(angle), 0.2 * Math.cos(2 * angle), 0];
+    });
+    const labels = arc.map((_, node) => `n${node}`);
+    const pack = await browserFittedPack({
       manifold: {
         namespace: "local",
         name: "browser_curve",
         description: "browser curved fixture",
-        fitMode: "auto",
+        fitMode: "spectral",
         hyperparams: { max_dim: 1 },
-        nodes: ["calm", "alert", "focused"].map((label) => ({
+        nodes: labels.map((label) => ({
           label,
           statements: [label],
           role: null,
@@ -221,85 +180,40 @@ try {
         modelSourceFingerprint: "e".repeat(64),
         captureSha256: "f".repeat(64),
         captureVersion: 1,
-        fitPolicyVersion: 1,
+        fitPolicyVersion: 2,
       },
-      topology: {
-        operation: "topology",
-        winnerName: "spectral",
-        fitMode: "spectral",
-        intrinsicDimensions: 1,
-        periodicDimensions: 0,
-        persistentLoops: 0,
-        usedFaintCycle: false,
-        coordinates: new Float64Array([-1, 0, 1]),
-        embeddedCoordinates: new Float64Array([-1, 0, 1]),
-        candidates: [{
-          name: "spectral",
-          fitMode: "spectral",
-          dimensions: 1,
-          score: 0.1,
-          viable: true,
-          reason: "",
-        }],
-        diagnostics: {
-          kind: "spectral",
-          eigenvalues: new Float64Array([0.1, 0.7]),
-          pickedDimensions: 1,
-          gapMagnitude: 0.6,
-          bandwidth: 1,
-          kNn: 2,
-          componentCount: 1,
-          heuristicDimensions: 1,
-          minDimensions: null,
-          pinned: false,
-        },
-        winnerPlan: null,
-      },
-      consensusGram: new Float64Array([
-        1, 0, -1,
-        0, 1, 0,
-        -1, 0, 1,
-      ]),
-      evaluatedLayers: new Map([[2, evaluated]]),
-      layers: new Map([[2, {
-        ...evaluated,
-        surface,
-        sigmaSurface: {
-          ...surface,
-          outputDimensions: 1,
-          weights: new Float64Array(3),
-          polynomial: new Float64Array([0, 0]),
-        },
-        sigmaSummary: { mean: 1, min: 1, max: 1, lambda: 0 },
-        origin: new Float64Array([0]),
-        originDistance: 0,
-      }]]),
+      geometry: await fitGeometry({
+        name: "browser_curve",
+        mode: "spectral",
+        node_labels: labels,
+        max_dim: 1,
+        max_subspace_dim: 2,
+        smoothing: "auto",
+      }, 2, arc, 3),
     });
     const verified = await validateDrowseArchive(pack);
     const fitted = verified.fittedArtifacts[0];
     const sidecar = JSON.parse(new TextDecoder().decode(
       await readVerifiedDrowseArchiveFile(verified, fitted.sidecarPath),
     ));
-    assert.equal(sidecar.resolved_fit_mode, "spectral");
+    // A spectral fit records the knobs it resolved, its GCV smoothing, origin and σ-field.
+    assert.equal(sidecar.method, "manifold_discover_spectral");
     assert.equal(sidecar.context_binding_sha256, "8".repeat(64));
-    assert.deepEqual(sidecar.node_spread_per_layer, { 2: 14 });
-    assert.deepEqual(sidecar.rbf_smoothing_per_layer[2], {
-      lambda: 0,
-      edf: 3,
-      gcv: -1,
-    });
-    assert.deepEqual(sidecar.origin_per_layer, { 2: [0] });
-    assert.deepEqual(sidecar.sigma_field_per_layer[2], {
-      sigma_mean: 1,
-      sigma_min: 1,
-      sigma_max: 1,
-      lambda: 0,
-    });
+    assert.equal(sidecar.hyperparams.k_nn, 5);
+    assert.equal(typeof sidecar.hyperparams.bandwidth, "number");
+    assert.equal(sidecar.diagnostics.picked_k, 1);
+    assert.deepEqual(Object.keys(sidecar.node_spread_per_layer), ["2"]);
+    assert.deepEqual(Object.keys(sidecar.rbf_smoothing_per_layer[2]).sort(), ["edf", "gcv", "lambda"]);
+    assert.equal(sidecar.origin_per_layer[2].length, 1);
+    assert.deepEqual(Object.keys(sidecar.sigma_field_per_layer[2]).sort(), [
+      "lambda", "sigma_max", "sigma_mean", "sigma_min",
+    ]);
     const tensor = decodeFp32Safetensors(
       await readVerifiedDrowseArchiveFile(verified, fitted.tensorPath),
       fitted.tensorPath,
     );
-    assert.deepEqual(tensor.tensor("layer_2.sigma_rbf_weights", [3, 1]).data, new Float32Array(3));
+    assert.equal(tensor.tensor("layer_2.sigma_rbf_weights", [8, 1]).data.length, 8);
+    assert.equal(tensor.tensor("layer_2.node_params", [8, 1]).data.length, 8);
   });
 
   test("preserves immutable source, tags, and the exact referenced template closure", async () => {
@@ -322,23 +236,7 @@ try {
       source: source.uri,
       tags: ["calendar"],
     };
-    const evaluated = {
-      operation: "affine_fisher",
-      nodeCount: 2,
-      columns: 2,
-      components: 1,
-      centroidMean: new Float64Array(2),
-      mean: new Float64Array(2),
-      basis: new Float64Array([1, 0]),
-      read: new Float64Array([1, 0]),
-      nodeCoordinates: new Float64Array([-1, 1]),
-      muCoordinates: new Float64Array([-1, 1]),
-      whitenedGram: new Float64Array([1, -1, -1, 1]),
-      neutralCrossGram: new Float64Array(2),
-      explainedVariance: 1,
-      mahalanobisShare: 2,
-    };
-    const pack = await browserFittedFlatDiscoverPack({
+    const pack = await browserFittedPack({
       manifold: {
         namespace: "local",
         name: "weekday_fit",
@@ -365,32 +263,13 @@ try {
         captureVersion: 3,
         captureRenderSha256: "5".repeat(64),
         baselinePromptsSha256: "6".repeat(64),
-        fitPolicyVersion: 1,
+        fitPolicyVersion: 2,
       },
-      topology: {
-        operation: "topology",
-        winnerName: "flat-pca",
-        fitMode: "pca",
-        intrinsicDimensions: 1,
-        periodicDimensions: 0,
-        persistentLoops: 0,
-        usedFaintCycle: false,
-        coordinates: new Float64Array([-1, 1]),
-        embeddedCoordinates: new Float64Array([-1, 1]),
-        candidates: [],
-        diagnostics: {
-          kind: "pca",
-          perComponentVariance: new Float64Array([1]),
-          cumulativeVariance: new Float64Array([1]),
-          pickedDimensions: 1,
-          threshold: 0.7,
-        },
-        winnerPlan: null,
-      },
-      consensusGram: new Float64Array([1, -1, -1, 1]),
-      nodeCoordinates: new Float64Array([-1, 1]),
-      evaluatedLayers: new Map([[0, evaluated]]),
-      layers: new Map([[0, { ...evaluated, affineMap: null }]]),
+      geometry: await fitGeometry(
+        { name: "weekday_fit", mode: "pca", node_labels: ["monday", "tuesday"], max_dim: 1 },
+        0,
+        [[-1, 0], [1, 0]],
+      ),
     });
     const verified = await validateDrowseArchive(pack);
     assert.deepEqual(verified.manifest.source, source);

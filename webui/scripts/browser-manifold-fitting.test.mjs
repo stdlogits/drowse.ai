@@ -156,12 +156,15 @@ try {
     ["Hosted browser fitting supports at most 4 dimensions."],
   );
   workspaceLayerSelectionCheck(resolveBrowserFitLayerIndices);
-  const {
-    browserFittedAuthoredPack,
-    browserFittedFlatDiscoverPack,
-  } = await server.ssrLoadModule(
+  const { browserFittedPack } = await server.ssrLoadModule(
     "/src/hosted/artifacts/fittedAuthoring.ts",
   );
+  const { loadDrowseCore } = await server.ssrLoadModule("/src/hosted/runtime/drowseCore.ts");
+  const { runGeometryJob } = await server.ssrLoadModule("/src/hosted/fitting/geometry.ts");
+  const core = await loadDrowseCore();
+  // A coordinator whose capture is canned and whose geometry is drowse-core's own job.
+  const coordinator = (centroids, options = {}) =>
+    coreCoordinator(core, runGeometryJob, centroids, options);
   const { readVerifiedDrowseArchiveFile, validateDrowseArchive } = await server.ssrLoadModule(
     "/src/hosted/artifacts/drowseArchive.ts",
   );
@@ -197,7 +200,7 @@ try {
     },
   };
   const plans = [];
-  const flatInputs = [];
+  const packInputs = [];
   const progress = [];
   const fitting = new BrowserManifoldFitting(artifacts, "browser-test", {
     async validateFittedPack(_request, archive) {
@@ -209,21 +212,10 @@ try {
     },
     createCoordinator(request) {
       assert.equal(request.contextTokens, 2048);
-      return {
-        async captureTopologyFoundation(plan, _capture, options) {
-          plans.push(plan);
-          options.onProgress?.({
-            stage: "capturing",
-            layer: null,
-            completed: plan.descriptor.layers[0].rows,
-            total: plan.descriptor.layers[0].rows,
-          });
-          return flatFoundation();
-        },
-      };
+      return coordinator([[0, 0], [2, 3]], { plans });
     },
-    async buildFlatPack(input) {
-      flatInputs.push(input);
+    async buildFittedPack(input) {
+      packInputs.push(input);
       return new Blob(["fitted-pack"]);
     },
   });
@@ -259,25 +251,37 @@ try {
   assert.deepEqual([...plans[0].groupOffsets], [0, 2, 4]);
   assert.equal(plans[0].descriptor.layers[0].rows, 4);
   assert.equal(plans[0].descriptor.layers[0].width, 2);
-  assert.equal(plans[0].maxDimensions, 3);
-  assert.equal(plans[0].persistenceFraction, 0.25);
-  assert.equal(flatInputs.length, 1);
-  assert.equal(flatInputs[0].manifold.fitMode, "auto");
-  assert.deepEqual(flatInputs[0].manifold.hyperparams, {
+  // The fit request is drowse's own: the browser's profile caps ride on it as knobs.
+  assert.deepEqual(plans[0].request, {
+    name: "demo",
+    node_labels: ["calm", "alert"],
+    node_roles: [null, null],
+    node_kinds: [null, null],
+    feature_space: "raw",
+    mode: "auto",
+    max_dim: 3,
+    smoothing: "auto",
+    persistence_frac: 0.25,
+    score_dim: 2,
+  });
+  assert.equal(plans[0].fitSigma, true);
+  assert.equal(packInputs.length, 1);
+  assert.equal(packInputs[0].manifold.fitMode, "auto");
+  assert.deepEqual(packInputs[0].manifold.hyperparams, {
     max_dim: 3,
     persistence_frac: 0.25,
   });
-  assert.match(flatInputs[0].identity.captureSha256, /^[a-f0-9]{64}$/);
-  assert.match(flatInputs[0].identity.captureRenderSha256, /^[a-f0-9]{64}$/);
-  assert.equal(flatInputs[0].identity.contextBindingSha256, "b".repeat(64));
-  assert.equal(flatInputs[0].identity.modelSourceFingerprint, "d".repeat(64));
-  assert.deepEqual(flatInputs[0].closure, {
+  assert.match(packInputs[0].identity.captureSha256, /^[a-f0-9]{64}$/);
+  assert.match(packInputs[0].identity.captureRenderSha256, /^[a-f0-9]{64}$/);
+  assert.equal(packInputs[0].identity.contextBindingSha256, "b".repeat(64));
+  assert.equal(packInputs[0].identity.modelSourceFingerprint, "d".repeat(64));
+  assert.deepEqual(packInputs[0].closure, {
     source: { uri: "local", repository: null, revision: null },
     tags: [],
     template: null,
   });
-  assert.deepEqual([...flatInputs[0].consensusGram], [1, -1, -1, 1]);
-  assert.equal(flatInputs[0].evaluatedLayers.get(0).whitenedGram[0], 1);
+  assert.equal(packInputs[0].geometry.provenance.topology_winner, "flat-pca");
+  assert.equal(packInputs[0].geometry.provenance.effective_fit_mode, "pca");
   assert.equal(progress[0].event, "progress");
 
   await assert.rejects(
@@ -363,23 +367,18 @@ try {
   await generatedManifoldCheck(BrowserManifoldFitting, defaultTuning().maxDim);
   await generatedProfileLimitPreflightCheck(BrowserManifoldFitting);
   await resumedGenerationCheck(BrowserManifoldFitting);
-  await cancelledFitRollbackCheck(BrowserManifoldFitting);
+  await cancelledFitRollbackCheck(BrowserManifoldFitting, coordinator);
   await orderedTemplateCaptureCheck(BrowserManifoldFitting);
   await exactTemplateScoringCheck(BrowserManifoldFitting);
   await authoredFittingCheck(
     BrowserManifoldFitting,
-    browserFittedAuthoredPack,
+    coordinator,
+    browserFittedPack,
     validateDrowseArchive,
     readVerifiedDrowseArchiveFile,
   );
-  await monopolarExtractionCheck(
-    BrowserManifoldFitting,
-    browserFittedFlatDiscoverPack,
-  );
-  await saeExtractionCheck(
-    BrowserManifoldFitting,
-    browserFittedFlatDiscoverPack,
-  );
+  await monopolarExtractionCheck(BrowserManifoldFitting, coordinator, browserFittedPack);
+  await saeExtractionCheck(BrowserManifoldFitting, coordinator, browserFittedPack);
 
   console.log("Browser manifold fitting, generation, and extraction checks passed");
 } finally {
@@ -436,7 +435,7 @@ function workspaceLayerSelectionCheck(resolveLayers) {
   assert.deepEqual(resolveLayers([3, 1], [0, 1, 2, 3]), [1, 3]);
 }
 
-async function cancelledFitRollbackCheck(BrowserManifoldFitting) {
+async function cancelledFitRollbackCheck(BrowserManifoldFitting, coordinator) {
   const source = manifold("pca", { max_dim: 1 });
   const fitted = { ...source, fitted_for_session: true, layers_fitted: 1 };
   let installed = false;
@@ -460,13 +459,9 @@ async function cancelledFitRollbackCheck(BrowserManifoldFitting) {
       return new Map([[0, whitener()]]);
     },
     createCoordinator() {
-      return {
-        async captureTopologyFoundation() {
-          return flatFoundation();
-        },
-      };
+      return coordinator([[0, 0], [2, 3]]);
     },
-    async buildFlatPack() {
+    async buildFittedPack() {
       return new Blob(["staged-fitted-pack"]);
     },
     async validateFittedPack() {
@@ -546,61 +541,52 @@ function whitener() {
   };
 }
 
-function flatFoundation() {
-  const layer = flatLayer();
+/**
+ * A coordinator whose capture is canned: each layer's node centroids are `centroids`, and the
+ * retained capture is two rows per node, ±0.1 about its centroid. The geometry is the real job.
+ */
+function coreCoordinator(core, runGeometryJob, centroids, { plans = [], onPlan } = {}) {
   return {
-    identity: {
-      runtimeIdentitySha256: "a".repeat(64),
-      contextBindingSha256: "b".repeat(64),
-      captureSha256: "2".repeat(64),
+    async fitGeometry(plan, _capture, options = {}) {
+      plans.push(plan);
+      onPlan?.(plan);
+      const total = plan.descriptor.layers[0].rows;
+      options.onProgress?.({ stage: "capturing", layer: null, completed: total, total });
+      const identity = {
+        runtimeIdentitySha256: plan.descriptor.runtimeIdentitySha256,
+        contextBindingSha256: plan.descriptor.contextBindingSha256,
+        captureSha256: plan.descriptor.captureSha256,
+      };
+      const nodeCount = plan.groupOffsets.length - 1;
+      assert.equal(centroids.length, nodeCount);
+      const layers = plan.descriptor.layers.map(({ layer, width }) => {
+        let pooled = { rows: nodeCount, columns: width, values: Float64Array.from(centroids.flat()) };
+        if (plan.transformCentroids) pooled = plan.transformCentroids(layer, pooled);
+        return { layer, whitener: plan.whiteners.get(layer), centroids: pooled.values };
+      });
+      const rows = {
+        async stream(fitLayers, sink) {
+          for (const layer of fitLayers) {
+            const values = [];
+            for (let node = 0; node < nodeCount; node += 1) {
+              for (let row = plan.groupOffsets[node]; row < plan.groupOffsets[node + 1]; row += 1) {
+                const sign = row % 2 === 0 ? 1 : -1;
+                values.push(...centroids[node].map((value, column) => value + sign * (column % 2 === 0 ? 0.1 : -0.1)));
+              }
+            }
+            sink(layer, Float32Array.from(values), 0, plan.groupOffsets[nodeCount]);
+          }
+        },
+      };
+      const geometry = await runGeometryJob(core, {
+        operation: "geometry",
+        request: plan.request,
+        nodeCount,
+        layers,
+        sigma: plan.fitSigma ? { identity, offsets: plan.groupOffsets } : null,
+      }, rows);
+      return { identity, captureRetained: false, geometry };
     },
-    layers: new Map([[0, layer]]),
-    captureRetained: false,
-    consensusGram: new Float64Array([1, -1, -1, 1]),
-    topology: {
-      operation: "topology",
-      winnerName: "flat-pca",
-      fitMode: "pca",
-      intrinsicDimensions: 1,
-      periodicDimensions: 0,
-      persistentLoops: 0,
-      usedFaintCycle: false,
-      coordinates: new Float64Array([-1, 1]),
-      embeddedCoordinates: new Float64Array([-1, 1]),
-      candidates: [],
-      diagnostics: {
-        kind: "pca",
-        perComponentVariance: new Float64Array([1]),
-        cumulativeVariance: new Float64Array([1]),
-        pickedDimensions: 1,
-        threshold: 0.7,
-      },
-      winnerPlan: null,
-    },
-    dlsKept: null,
-    neutralLayoutCoordinate: null,
-    finalAffineLayers: new Map([[0, { ...layer, affineMap: null }]]),
-    anchoredNodeCoordinates: new Float64Array([-1, 1]),
-    curvedSurfaceLayers: null,
-  };
-}
-
-function flatLayer() {
-  return {
-    operation: "affine_fisher",
-    nodeCount: 2,
-    columns: 2,
-    components: 1,
-    centroidMean: new Float64Array(2),
-    mean: new Float64Array(2),
-    basis: new Float64Array([1, 0]),
-    read: new Float64Array([1, 0]),
-    nodeCoordinates: new Float64Array([-1, 1]),
-    muCoordinates: new Float64Array([-1, 1]),
-    whitenedGram: new Float64Array([1, -1, -1, 1]),
-    neutralCrossGram: new Float64Array(2),
-    explainedVariance: 1,
-    mahalanobisShare: Math.sqrt(2),
   };
 }
 
@@ -970,7 +956,8 @@ async function orderedTemplateCaptureCheck(BrowserManifoldFitting) {
 
 async function authoredFittingCheck(
   BrowserManifoldFitting,
-  browserFittedAuthoredPack,
+  coordinator,
+  browserFittedPack,
   validateDrowseArchive,
   readVerifiedDrowseArchiveFile,
 ) {
@@ -980,6 +967,7 @@ async function authoredFittingCheck(
     let archive = null;
     let getCount = 0;
     const plans = [];
+    const packs = [];
     const artifacts = {
       async request(request) {
         if (request.service === "manifolds" && request.method === "get") {
@@ -1028,11 +1016,13 @@ async function authoredFittingCheck(
         return new Map([[0, whitener()]]);
       },
       createCoordinator() {
-        return {
-          async captureAuthoredFoundation(plan) {
-            plans.push(plan);
-            assert.deepEqual([...plan.coordinates], [-1, 0, 1]);
-            assert.deepEqual([...plan.embeddedCoordinates], [-1, 0, 1]);
+        return coordinator([[0, 0], [1, 2], [3, 1]], {
+          plans,
+          onPlan(plan) {
+            assert.deepEqual(plan.request.node_coords, [[-1], [0], [1]]);
+            assert.deepEqual(plan.request.domain, { type: "custom", embed_dim: 1, bounds: null });
+            assert.equal(plan.request.max_subspace_dim, 2);
+            assert.equal(plan.request.feature_space, useSae ? "sae-local:test" : "raw");
             assert.equal(plan.fitSigma, !useSae);
             if (useSae) {
               assert.deepEqual(
@@ -1044,22 +1034,12 @@ async function authoredFittingCheck(
                 [2, 3, 4, 5, 6, 7],
               );
             }
-            const layer = authoredCurvedLayer(!useSae);
-            return {
-              identity: {
-                runtimeIdentitySha256: plan.descriptor.runtimeIdentitySha256,
-                contextBindingSha256: plan.descriptor.contextBindingSha256,
-                captureSha256: plan.descriptor.captureSha256,
-              },
-              layers: new Map([[0, layer]]),
-              captureRetained: false,
-              curvedSurfaceLayers: new Map([[0, layer]]),
-            };
           },
-        };
+        });
       },
-      async buildAuthoredPack(input) {
-        return browserFittedAuthoredPack(input);
+      async buildFittedPack(input) {
+        packs.push(input);
+        return browserFittedPack(input);
       },
     });
     const result = await fitting.request({
@@ -1089,11 +1069,16 @@ async function authoredFittingCheck(
     assert.equal(sidecar.model_fingerprint, "a".repeat(64));
     assert.equal(sidecar.context_binding_sha256, "b".repeat(64));
     assert.equal(sidecar.model_source_fingerprint, "d".repeat(64));
-    assert.deepEqual(sidecar.node_spread_per_layer, { 0: 14 });
-    assert.deepEqual(sidecar.rbf_smoothing_per_layer, {
-      0: { lambda: 0, edf: 3, gcv: -1 },
-    });
+    // The record is drowse-core's provenance, written as Python writes it: an authored surface
+    // interpolates its nodes, so it records no smoothing, and only a raw fit carries a σ-field.
+    const { provenance } = packs[0].geometry;
+    assert.deepEqual(sidecar.node_spread_per_layer, provenance.node_spread);
+    assert.deepEqual(sidecar.rbf_smoothing_per_layer, {});
     assert.deepEqual(Object.keys(sidecar.sigma_field_per_layer), useSae ? [] : ["0"]);
+    const layer = packs[0].geometry.layers[0];
+    assert.equal(layer.rank, 2);
+    assert.equal(layer.node_count, 3);
+    assert.equal(layer.sigma_rbf_weights == null, useSae);
   }
 }
 
@@ -1130,63 +1115,10 @@ function authoredManifold() {
   };
 }
 
-function authoredCurvedLayer(withSigma) {
-  const surface = {
-    inputDimensions: 1,
-    outputDimensions: 2,
-    nodeCount: 3,
-    lambda: 0,
-    effectiveDegreesOfFreedom: 3,
-    gcv: -1,
-    nodes: new Float64Array([0, 0.5, 1]),
-    coordinateOffset: new Float64Array([-1]),
-    coordinateScale: new Float64Array([2]),
-    weights: new Float64Array(6),
-    polynomial: new Float64Array([-1, 0, 2, 0]),
-  };
-  const sigmaSurface = withSigma ? {
-    ...surface,
-    outputDimensions: 1,
-    lambda: 0.1,
-    effectiveDegreesOfFreedom: 2,
-    gcv: 0.1,
-    weights: new Float64Array(3),
-    polynomial: new Float64Array(2),
-  } : null;
-  return {
-    operation: "affine_fisher",
-    nodeCount: 3,
-    columns: 2,
-    components: 2,
-    centroidMean: new Float64Array(2),
-    mean: new Float64Array(2),
-    basis: new Float64Array([1, 0, 0, 1]),
-    read: new Float64Array([1, 0, 0, 1]),
-    nodeCoordinates: new Float64Array([-1, 0, 0, 0, 1, 0]),
-    muCoordinates: new Float64Array([-1, 0, 0, 0, 1, 0]),
-    whitenedGram: new Float64Array([
-      1, 0, 0,
-      0, 4, 0,
-      0, 0, 9,
-    ]),
-    neutralCrossGram: new Float64Array(3),
-    explainedVariance: 1,
-    mahalanobisShare: Math.sqrt(2),
-    surface,
-    sigmaSurface,
-    sigmaSummary: withSigma ? { mean: 1, min: 1, max: 1, lambda: 0.1 } : null,
-    origin: new Float64Array([0]),
-    originDistance: 0,
-  };
-}
-
-async function monopolarExtractionCheck(
-  BrowserManifoldFitting,
-  browserFittedFlatDiscoverPack,
-) {
+async function monopolarExtractionCheck(BrowserManifoldFitting, coordinator, browserFittedPack) {
   const harness = authoringHarness();
   let fittedArchive = null;
-  const flatInputs = [];
+  const packInputs = [];
   const fitting = new BrowserManifoldFitting(harness.artifacts, "browser-test", {
     async validateFittedPack() {},
     async loadWhiteners() {
@@ -1196,35 +1128,21 @@ async function monopolarExtractionCheck(
       }]]);
     },
     createCoordinator() {
-      return {
-        async captureNodeCentroids(plan) {
-          return {
-            identity: {
-              runtimeIdentitySha256: plan.descriptor.runtimeIdentitySha256,
-              contextBindingSha256: plan.descriptor.contextBindingSha256,
-              captureSha256: plan.descriptor.captureSha256,
-            },
-            layers: new Map([[0, {
-              rows: 1,
-              columns: 2,
-              values: new Float64Array([3, 4]),
-            }]]),
-            captureRetained: false,
-          };
+      return coordinator([[3, 4]], {
+        onPlan(plan) {
+          assert.equal(plan.request.mode, "pca");
+          assert.equal(plan.fitSigma, false);
         },
-        async captureTopologyFoundation() {
-          throw new Error("monopolar extraction must not run topology selection");
-        },
-      };
+      });
     },
     async buildDiscoverPack(input) {
       harness.published.push(structuredClone(input));
       harness.current = detailFromMerged(input);
       return new Blob(["monopolar-source"]);
     },
-    async buildFlatPack(input) {
-      flatInputs.push(input);
-      fittedArchive = await browserFittedFlatDiscoverPack(input);
+    async buildFittedPack(input) {
+      packInputs.push(input);
+      fittedArchive = await browserFittedPack(input);
       return fittedArchive;
     },
   });
@@ -1256,23 +1174,22 @@ async function monopolarExtractionCheck(
   assert.equal(harness.published[0].nodes.length, 1);
   assert.equal(harness.published[0].nodes[0].role, null);
   assert.equal(harness.generationPlans[0].generationRoleName, "someone_calm");
-  assert.equal(flatInputs.length, 1);
+  assert.equal(packInputs.length, 1);
   // The typed fold (drowse 6.1): d = (2, 3) against Σ = 1.1·I writes d/‖d‖_M, reads
-  // Σ⁻¹d/‖d‖_M, and puts the pole at ‖d‖_M.
-  const layer = flatInputs[0].layers.get(0);
+  // Σ⁻¹d/‖d‖_M, and puts the pole at ‖d‖_M (the layer's share); the pack's pole sits at 1.
+  const { geometry } = packInputs[0];
+  const layer = geometry.layers[0];
   const norm = Math.sqrt(13 / 1.1);
-  assert.ok(Math.abs(layer.nodeCoordinates[0] - norm) < 1e-12);
-  assert.ok(Math.abs(layer.basis[0] - 2 / norm) < 1e-12);
-  assert.ok(Math.abs(layer.basis[1] - 3 / norm) < 1e-12);
-  assert.ok(Math.abs(layer.read[0] - 2 / 1.1 / norm) < 1e-12);
-  assert.ok(Math.abs(layer.read[1] - 3 / 1.1 / norm) < 1e-12);
-  assert.deepEqual([...flatInputs[0].nodeCoordinates], [1]);
+  assert.equal(geometry.provenance.effective_fit_mode, "monopolar");
+  assert.ok(Math.abs(layer.share - norm) < 1e-6);
+  assert.ok(Math.abs(layer.basis[0] - 2 / norm) < 1e-6);
+  assert.ok(Math.abs(layer.basis[1] - 3 / norm) < 1e-6);
+  assert.ok(Math.abs(layer.read[0] - 2 / 1.1 / norm) < 1e-6);
+  assert.ok(Math.abs(layer.read[1] - 3 / 1.1 / norm) < 1e-6);
+  assert.deepEqual([...geometry.nodeCoords], [1]);
 }
 
-async function saeExtractionCheck(
-  BrowserManifoldFitting,
-  browserFittedFlatDiscoverPack,
-) {
+async function saeExtractionCheck(BrowserManifoldFitting, coordinator, browserFittedPack) {
   const harness = authoringHarness();
   let fittedArchive = null;
   const flatInputs = [];
@@ -1298,35 +1215,21 @@ async function saeExtractionCheck(
       return selector === "fixture-sae" ? exactSae : null;
     },
     createCoordinator() {
-      return {
-        async captureNodeCentroids(plan) {
-          return {
-            identity: {
-              runtimeIdentitySha256: plan.descriptor.runtimeIdentitySha256,
-              contextBindingSha256: plan.descriptor.contextBindingSha256,
-              captureSha256: plan.descriptor.captureSha256,
-            },
-            layers: new Map([[0, {
-              rows: 1,
-              columns: 2,
-              values: new Float64Array([3, 4]),
-            }]]),
-            captureRetained: false,
-          };
+      return coordinator([[3, 4]], {
+        onPlan(plan) {
+          assert.equal(plan.request.feature_space, "sae-fixture-sae");
+          assert.equal(plan.fitSigma, false);
         },
-        async captureTopologyFoundation() {
-          throw new Error("monopolar SAE extraction must not run topology selection");
-        },
-      };
+      });
     },
     async buildDiscoverPack(input) {
       harness.published.push(structuredClone(input));
       harness.current = detailFromMerged(input);
       return new Blob(["sae-monopolar-source"]);
     },
-    async buildFlatPack(input) {
+    async buildFittedPack(input) {
       flatInputs.push(input);
-      fittedArchive = await browserFittedFlatDiscoverPack(input);
+      fittedArchive = await browserFittedPack(input);
       return fittedArchive;
     },
   });

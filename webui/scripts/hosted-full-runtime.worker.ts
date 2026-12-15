@@ -1019,8 +1019,6 @@ self.onmessage = async (event: MessageEvent<RunRequest>) => {
         "committing",
         "pooling",
         "fitting",
-        "topology",
-        "surface",
       ]) {
         if (!stages.includes(stage))
           throw new Error(`browser curved fit omitted ${stage} progress`);

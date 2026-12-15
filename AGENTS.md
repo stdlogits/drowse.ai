@@ -76,7 +76,7 @@ and `./webui/svelte.config` its dashboard configs.
 
 ### drowse-core
 
-The steering grammar and the fit kernel are drowse's own: `@stdlogits/drowse/core`
+The steering grammar and the fit are drowse's own: `@stdlogits/drowse/core`
 is drowse-core's wasm build (wasm-bindgen, `--target web`), the same Rust the
 Python engine calls as `drowse._core`. `src/hosted/runtime/drowseCore.ts` loads
 it once per context: the workers fetch the `.wasm` from beside the module (Vite
@@ -85,11 +85,19 @@ which the script tests use, reads the bytes instead. The page itself never loads
 it. `steeringExpression.ts` awaits the load at the top level, so a runtime worker
 entry imports `src/hosted/runtime/workerInbox.ts` first: with that await in its
 graph the worker receives messages before the runtime listens, and the inbox
-holds them until it does. The fitting worker loads the core on its first job and
-calls the kernel exports drowse-core carries from the old browser kernel under
-their names. The core's errors carry drowse's Python error class as `name` and
-`code`. The core is the reference: where the browser disagrees with it, the
-browser changes.
+holds them until it does. The fitting worker loads the core on its first job.
+A browser fit is the browser's capture and drowse's geometry: the coordinator
+(`src/hosted/fitting/coordinator.ts`) captures into the activation spool, pools
+each node's centroid, and hands the worker one `geometry` job
+(`src/hosted/fitting/geometry.ts`), which runs the core's `fitGeometry` as
+`drowse._core.fit_geometry` runs it for Python: the whitener from the core
+pack's low-rank factors, and for a curved raw fit the σ-field from the retained
+capture, streamed through the core's covariance accumulator. One builder,
+`browserFittedPack`, writes the pack from the core's `Manifold` and its
+provenance, as drowse writes its tensors and sidecar. The core's errors carry
+drowse's Python error class as `name` and `kind`, and the fitting worker reports
+them as `DROWSE_CORE_<KIND>`. The core is the reference: where the browser
+disagrees with it, the browser changes.
 
 A Python check that imports drowse uses the installed drowse (CI installs the
 pinned package; a dev machine has its drowse checkout), never the package's

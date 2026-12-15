@@ -1,4 +1,7 @@
+import type { GeometryRequest, ManifoldLayer } from "@stdlogits/drowse/core";
 import type { ActivationSpoolIdentity } from "./activationSpool";
+
+export type { GeometryRequest } from "@stdlogits/drowse/core";
 
 export const FITTING_WORKER_PROTOCOL_VERSION = 1 as const;
 export const FITTING_WORKER_MAX_MATRIX_ELEMENTS = 16 * 1024 * 1024;
@@ -36,22 +39,6 @@ export type FittingWorkerJob =
       varianceThreshold: number;
     }
   | {
-      operation: "affine_fisher";
-      source: FittingMatrixSource;
-      whitener: SerializedMahalanobisWhitener;
-      maxComponents: number;
-      orientTo: number;
-    }
-  | {
-      operation: "reduced_covariances";
-      source: Extract<FittingMatrixSource, { kind: "activation_spool" }>;
-      offsets: Uint32Array;
-      mean: Float64Array;
-      /** The frame's read rows (covectors): reduced coordinates are `(h − mean) · readᵀ`. */
-      read: Float64Array;
-      components: number;
-    }
-  | {
       operation: "position";
       mean: Float64Array;
       basis: Float64Array;
@@ -85,60 +72,32 @@ export type FittingWorkerJob =
       bandwidth?: number;
     }
   | {
-      operation: "topology";
-      consensusGram: Float64Array;
-      nodeCount: number;
-      targets: Float64Array;
-      targetOffsets: Uint32Array;
-      maxDimensions: number;
-      varianceThreshold: number;
-      requestedFitMode: "pca" | "spectral" | "auto";
-      minDimensions?: number;
-      kNn?: number;
-      bandwidth?: number;
-      persistenceFraction: number;
-      smoothing?: number;
-    }
-  | {
-      operation: "rbf";
-      nodes: Float64Array;
-      nodeCount: number;
-      inputDimensions: number;
-      values: Float64Array;
-      outputDimensions: number;
-      smoothing?: number;
-      plan?: SerializedRbfFitPlan;
-      queries?: Float64Array;
-      queryRows?: number;
-    }
-  | {
-      operation: "sigma_field";
-      surface: SerializedRbfModel;
-      covariances: Float64Array;
-      coordinates: Float64Array;
-      embeddedCoordinates: Float64Array;
-      intrinsicDimensions: number;
-      periodicDimensions: number;
-      smoothing?: number;
-      plan?: SerializedRbfFitPlan;
-      floorFraction: number;
-    }
-  | {
-      operation: "rbf_origin";
-      surface: SerializedRbfModel;
-      coordinates: Float64Array;
-      embeddedCoordinates: Float64Array;
-      intrinsicDimensions: number;
-      periodicDimensions: number;
-      maxIterations: number;
-      restartCount: number;
-      damping: number;
-    }
-  | {
       operation: "template_scores";
       sumLogProbabilities: Float64Array;
       tokenCounts: Uint32Array;
+    }
+  | {
+      /**
+       * drowse-core's geometry stage over one capture's node centroids: the whitener is the
+       * core pack's low-rank factors, and with `sigma` a curved raw fit streams the retained
+       * capture through the core's covariance accumulator for its σ-field.
+       */
+      operation: "geometry";
+      request: GeometryRequest;
+      nodeCount: number;
+      layers: GeometryLayerInput[];
+      sigma: {
+        identity: ActivationSpoolIdentity;
+        offsets: Uint32Array;
+      } | null;
     };
+
+/** One layer of a geometry job: the neutral whitener's factors and the `K × D` centroids. */
+export interface GeometryLayerInput {
+  layer: number;
+  whitener: SerializedMahalanobisWhitener;
+  centroids: Float64Array;
+}
 
 export interface FittingWorkerRequest {
   protocolVersion: typeof FITTING_WORKER_PROTOCOL_VERSION;
@@ -178,16 +137,11 @@ export type FittingWorkerResponse =
 export type FittingWorkerResult =
   | CenteringResult
   | WhiteningResult
-  | AffineFisherResult
-  | ReducedCovarianceResult
   | PcaResult
   | MatrixResult
   | SpectralResult
-  | TopologyResult
-  | RbfResult
-  | SigmaFieldResult
-  | RbfOriginResult
-  | TemplateScoreResult;
+  | TemplateScoreResult
+  | GeometryResult;
 
 export interface CenteringResult {
   operation: "center";
@@ -218,34 +172,6 @@ export interface SerializedMahalanobisWhitener {
   basis: Float64Array;
   eigenvalues: Float64Array;
   inverseScales: Float64Array;
-}
-
-export interface AffineFisherResult {
-  operation: "affine_fisher";
-  nodeCount: number;
-  columns: number;
-  components: number;
-  centroidMean: Float64Array;
-  mean: Float64Array;
-  /** Write rows (vectors), Mahalanobis-orthonormal. */
-  basis: Float64Array;
-  /** Read rows (covectors), their Σ⁻¹ images: `read · basisᵀ = I`. */
-  read: Float64Array;
-  /** `(centroid − neutral) · readᵀ`: whitened, neutral-anchored reduced coordinates. */
-  nodeCoordinates: Float64Array;
-  /** `(centroid − centroid mean) · readᵀ`. */
-  muCoordinates: Float64Array;
-  whitenedGram: Float64Array;
-  neutralCrossGram: Float64Array;
-  explainedVariance: number;
-  mahalanobisShare: number;
-}
-
-export interface ReducedCovarianceResult {
-  operation: "reduced_covariances";
-  nodeCount: number;
-  components: number;
-  covariances: Float64Array;
 }
 
 export interface PcaResult {
@@ -281,105 +207,74 @@ export interface SpectralResult {
   coordinates: Float64Array;
 }
 
-export interface TopologyCandidateResult {
-  name: string;
-  fitMode: string;
-  dimensions: number;
-  score: number | null;
-  viable: boolean;
-  reason: string;
-}
-
-export interface TopologyResult {
-  operation: "topology";
-  winnerName: string;
-  fitMode: string;
-  intrinsicDimensions: number;
-  periodicDimensions: number;
-  persistentLoops: number;
-  usedFaintCycle: boolean;
-  coordinates: Float64Array;
-  embeddedCoordinates: Float64Array;
-  candidates: TopologyCandidateResult[];
-  diagnostics: TopologyDiagnostics;
-  winnerPlan: SerializedRbfFitPlan | null;
-}
-
-export type TopologyDiagnostics =
-  | {
-      kind: "pca";
-      perComponentVariance: Float64Array;
-      cumulativeVariance: Float64Array;
-      pickedDimensions: number;
-      threshold: number;
-    }
-  | {
-      kind: "spectral";
-      eigenvalues: Float64Array;
-      pickedDimensions: number;
-      gapMagnitude: number;
-      bandwidth: number;
-      kNn: number;
-      componentCount: 1;
-      heuristicDimensions: number;
-      minDimensions: number | null;
-      pinned: boolean;
-    };
-
-export interface SerializedRbfFitPlan {
-  inputDimensions: number;
-  nodeCount: number;
-  nodes: Float64Array;
-  coordinateOffset: Float64Array;
-  coordinateScale: Float64Array;
-  kernel: Float64Array;
-  kernelScale: number;
-  lambdas: Float64Array;
-  spectralBasis: Float64Array;
-  residualRatios: Float64Array;
-  residualTraces: Float64Array;
-}
-
-export interface SerializedRbfModel {
-  inputDimensions: number;
-  outputDimensions: number;
-  nodeCount: number;
-  lambda: number;
-  effectiveDegreesOfFreedom: number;
-  gcv: number;
-  nodes: Float64Array;
-  coordinateOffset: Float64Array;
-  coordinateScale: Float64Array;
-  weights: Float64Array;
-  polynomial: Float64Array;
-}
-
-export interface RbfResult {
-  operation: "rbf";
-  model: SerializedRbfModel;
-  evaluated: Float64Array | null;
-  queryRows: number | null;
-}
-
-export interface SigmaFieldResult {
-  operation: "sigma_field";
-  model: SerializedRbfModel;
-  sigmaMean: number;
-  sigmaMin: number;
-  sigmaMax: number;
-}
-
-export interface RbfOriginResult {
-  operation: "rbf_origin";
-  coordinates: Float64Array;
-  distance: number;
-}
-
 export interface TemplateScoreResult {
   operation: "template_scores";
   sumProbabilities: Float64Array;
   meanLogProbabilities: Float64Array;
   meanProbabilities: Float64Array;
+}
+
+/** One fitted layer of a geometry result: the core's stored arrays, its share and origin. */
+export interface GeometryLayerResult extends ManifoldLayer {
+  layer: number;
+  share: number;
+  origin: Float32Array | null;
+}
+
+/** The fit's provenance as drowse-core reports it (layer keys as strings). */
+export interface GeometryProvenance {
+  effective_fit_mode: string;
+  node_spread: Record<string, number>;
+  rbf_smoothing: Record<string, { lambda: number; edf: number; gcv: number }>;
+  sigma_field: Record<string, {
+    sigma_mean: number;
+    sigma_min: number;
+    sigma_max: number;
+    lambda: number;
+  }>;
+  topology_winner: string | null;
+  topology_candidates: Array<{
+    name: string;
+    fit_mode: string;
+    intrinsic_dimensions: number;
+    score: number | null;
+    viable: boolean;
+    reason: string;
+  }> | null;
+  diagnostics:
+    | {
+        kind: "pca";
+        per_component_variance: number[];
+        cumulative_variance: number[];
+        picked_k: number;
+        threshold: number;
+      }
+    | {
+        kind: "spectral";
+        eigenvalues: number[];
+        picked_k: number;
+        gap_magnitude: number;
+        bandwidth: number;
+        k_nn: number;
+        heuristic_k: number;
+        min_dim: number | null;
+        pinned: boolean;
+      }
+    | null;
+  spectral_knobs: [number, number] | null;
+}
+
+/** A fitted manifold as drowse-core's geometry stage returns it, ready for one pack builder. */
+export interface GeometryResult {
+  operation: "geometry";
+  name: string;
+  featureSpace: string;
+  nodeLabels: string[];
+  domain: Record<string, unknown>;
+  coordDim: number;
+  nodeCoords: Float32Array;
+  layers: GeometryLayerResult[];
+  provenance: GeometryProvenance;
 }
 
 export function isFittingWorkerResponse(value: unknown): value is FittingWorkerResponse {
@@ -422,27 +317,6 @@ function isFittingWorkerResult(value: unknown): value is FittingWorkerResult {
         value.explainedVariance.length === value.components &&
         value.cumulativeVariance.length === value.components &&
         value.scores.length === value.rows * value.components;
-    case "affine_fisher":
-      return isPositiveInteger(value.nodeCount) && isPositiveInteger(value.columns) &&
-        isPositiveInteger(value.components) && value.components < value.nodeCount &&
-        isFloat64(value.centroidMean) && value.centroidMean.length === value.columns &&
-        isFloat64(value.mean) && value.mean.length === value.columns &&
-        isFloat64(value.basis) && value.basis.length === value.components * value.columns &&
-        isFloat64(value.read) && value.read.length === value.components * value.columns &&
-        isFloat64(value.nodeCoordinates) &&
-        value.nodeCoordinates.length === value.nodeCount * value.components &&
-        isFloat64(value.muCoordinates) &&
-        value.muCoordinates.length === value.nodeCount * value.components &&
-        isFloat64(value.whitenedGram) &&
-        value.whitenedGram.length === value.nodeCount * value.nodeCount &&
-        isFloat64(value.neutralCrossGram) && value.neutralCrossGram.length === value.nodeCount &&
-        isFiniteNumber(value.explainedVariance) &&
-        value.explainedVariance >= 0 && value.explainedVariance <= 1 &&
-        isFiniteNumber(value.mahalanobisShare) && value.mahalanobisShare >= 0;
-    case "reduced_covariances":
-      return isPositiveInteger(value.nodeCount) && isPositiveInteger(value.components) &&
-        isFloat64(value.covariances) &&
-        value.covariances.length === value.nodeCount * value.components * value.components;
     case "position":
     case "group_means":
     case "project":
@@ -457,94 +331,61 @@ function isFittingWorkerResult(value: unknown): value is FittingWorkerResult {
         isPositiveInteger(value.kNn) && isFiniteNumber(value.bandwidth) &&
         isFiniteNumber(value.gapMagnitude) && isFloat64(value.eigenvalues) &&
         isFloat64(value.coordinates) && value.coordinates.length === value.nodeCount * value.dimensions;
-    case "topology":
-      return typeof value.winnerName === "string" && typeof value.fitMode === "string" &&
-        isPositiveInteger(value.intrinsicDimensions) &&
-        isNonNegativeInteger(value.periodicDimensions) &&
-        isNonNegativeInteger(value.persistentLoops) && typeof value.usedFaintCycle === "boolean" &&
-        isFloat64(value.coordinates) && isFloat64(value.embeddedCoordinates) &&
-        Array.isArray(value.candidates) && value.candidates.every(isTopologyCandidate) &&
-        isTopologyDiagnostics(value.diagnostics) &&
-        (value.winnerPlan === null || isSerializedRbfPlan(value.winnerPlan));
-    case "rbf":
-      return isSerializedRbf(value.model) &&
-        ((value.evaluated === null && value.queryRows === null) ||
-          (isFloat64(value.evaluated) && isPositiveInteger(value.queryRows) &&
-            value.evaluated.length === value.queryRows * value.model.outputDimensions));
-    case "sigma_field":
-      return isSerializedRbf(value.model) && value.model.outputDimensions === 1 &&
-        isFiniteNumber(value.sigmaMean) && value.sigmaMean > 0 &&
-        isFiniteNumber(value.sigmaMin) && value.sigmaMin > 0 &&
-        isFiniteNumber(value.sigmaMax) && value.sigmaMax >= value.sigmaMin;
-    case "rbf_origin":
-      return isFloat64(value.coordinates) && value.coordinates.length > 0 &&
-        isFiniteNumber(value.distance) && value.distance >= 0;
     case "template_scores":
       return isFloat64(value.sumProbabilities) && isFloat64(value.meanLogProbabilities) &&
         isFloat64(value.meanProbabilities) &&
         value.sumProbabilities.length === value.meanLogProbabilities.length &&
         value.sumProbabilities.length === value.meanProbabilities.length;
+    case "geometry":
+      return isGeometryResult(value);
     default:
       return false;
   }
 }
 
-function isTopologyCandidate(value: unknown): value is TopologyCandidateResult {
-  return isRecord(value) && typeof value.name === "string" &&
-    typeof value.fitMode === "string" && isPositiveInteger(value.dimensions) &&
-    (value.score === null || isFiniteNumber(value.score)) &&
-    typeof value.viable === "boolean" &&
-    typeof value.reason === "string";
+function isGeometryResult(value: Record<string, unknown>): boolean {
+  if (
+    typeof value.name !== "string" || typeof value.featureSpace !== "string" ||
+    !Array.isArray(value.nodeLabels) || value.nodeLabels.length === 0 ||
+    !value.nodeLabels.every((label) => typeof label === "string") ||
+    !isRecord(value.domain) || !isPositiveInteger(value.coordDim) ||
+    !isFloat32(value.nodeCoords) ||
+    value.nodeCoords.length !== value.nodeLabels.length * value.coordDim ||
+    !Array.isArray(value.layers) || value.layers.length === 0 ||
+    !isRecord(value.provenance) || typeof value.provenance.effective_fit_mode !== "string"
+  ) return false;
+  const nodes = value.nodeLabels.length;
+  return value.layers.every((layer: unknown) => {
+    if (
+      !isRecord(layer) || !isNonNegativeInteger(layer.layer) ||
+      !isPositiveInteger(layer.rank) || !isPositiveInteger(layer.dim) ||
+      !isFiniteNumber(layer.share) || !isFloat32(layer.mean) || !isFloat32(layer.basis) ||
+      !isFloat32(layer.read) || layer.mean.length !== layer.dim ||
+      layer.basis.length !== layer.rank * layer.dim || layer.read.length !== layer.rank * layer.dim ||
+      (layer.origin !== null && !isFloat32(layer.origin))
+    ) return false;
+    if (layer.node_params === null) {
+      return (layer.node_coords === null ||
+          isFloat32(layer.node_coords) && layer.node_coords.length === nodes * layer.rank) &&
+        (layer.affine_map === null || isFloat32(layer.affine_map) &&
+          layer.affine_map.length === (value.coordDim as number) * layer.rank);
+    }
+    const inputs = isFloat32(layer.node_params) && layer.node_count === nodes
+      ? layer.node_params.length / nodes
+      : 0;
+    return isPositiveInteger(inputs) && isFloat32(layer.rbf_weights) &&
+      layer.rbf_weights.length === nodes * layer.rank && isFloat32(layer.poly_coeffs) &&
+      layer.poly_coeffs.length === (inputs + 1) * layer.rank &&
+      isFloat32(layer.coord_offset) && layer.coord_offset.length === inputs &&
+      isFloat32(layer.coord_scale) && layer.coord_scale.length === inputs &&
+      ((layer.sigma_rbf_weights === null && layer.sigma_poly_coeffs === null) ||
+        (isFloat32(layer.sigma_rbf_weights) && layer.sigma_rbf_weights.length === nodes &&
+          isFloat32(layer.sigma_poly_coeffs) && layer.sigma_poly_coeffs.length === inputs + 1));
+  });
 }
 
-function isTopologyDiagnostics(value: unknown): value is TopologyDiagnostics {
-  if (!isRecord(value) || !isPositiveInteger(value.pickedDimensions)) return false;
-  if (value.kind === "pca") {
-    return isFloat64(value.perComponentVariance) && value.perComponentVariance.length > 0 &&
-      isFloat64(value.cumulativeVariance) &&
-      value.cumulativeVariance.length === value.perComponentVariance.length &&
-      value.pickedDimensions <= value.perComponentVariance.length &&
-      isFiniteNumber(value.threshold) && value.threshold > 0 && value.threshold <= 1;
-  }
-  return value.kind === "spectral" && isFloat64(value.eigenvalues) &&
-    value.eigenvalues.length > 0 && isFiniteNumber(value.gapMagnitude) &&
-    isFiniteNumber(value.bandwidth) && value.bandwidth > 0 &&
-    isPositiveInteger(value.kNn) && value.componentCount === 1 &&
-    isPositiveInteger(value.heuristicDimensions) &&
-    (value.minDimensions === null || isPositiveInteger(value.minDimensions)) &&
-    typeof value.pinned === "boolean";
-}
-
-function isSerializedRbfPlan(value: unknown): value is SerializedRbfFitPlan {
-  if (!isRecord(value) || !isPositiveInteger(value.inputDimensions) ||
-    !isPositiveInteger(value.nodeCount) || value.nodeCount < value.inputDimensions + 1 ||
-    !isFloat64(value.nodes) || !isFloat64(value.coordinateOffset) ||
-    !isFloat64(value.coordinateScale) || !isFloat64(value.kernel) ||
-    !isFiniteNumber(value.kernelScale) || value.kernelScale <= 0 ||
-    !isFloat64(value.lambdas) || value.lambdas.length !== 40 ||
-    !isFloat64(value.spectralBasis) || !isFloat64(value.residualRatios) ||
-    !isFloat64(value.residualTraces) || value.residualTraces.length !== 40) return false;
-  const nullDimensions = value.nodeCount - value.inputDimensions - 1;
-  return value.nodes.length === value.nodeCount * value.inputDimensions &&
-    value.coordinateOffset.length === value.inputDimensions &&
-    value.coordinateScale.length === value.inputDimensions &&
-    value.kernel.length === value.nodeCount * value.nodeCount &&
-    value.spectralBasis.length === value.nodeCount * nullDimensions &&
-    value.residualRatios.length === 40 * nullDimensions;
-}
-
-function isSerializedRbf(value: unknown): value is SerializedRbfModel {
-  if (!isRecord(value) || !isPositiveInteger(value.inputDimensions) ||
-    !isPositiveInteger(value.outputDimensions) || !isPositiveInteger(value.nodeCount) ||
-    !isFiniteNumber(value.lambda) || !isFiniteNumber(value.effectiveDegreesOfFreedom) ||
-    !isFiniteNumber(value.gcv) || !isFloat64(value.nodes) ||
-    !isFloat64(value.coordinateOffset) || !isFloat64(value.coordinateScale) ||
-    !isFloat64(value.weights) || !isFloat64(value.polynomial)) return false;
-  return value.nodes.length === value.nodeCount * value.inputDimensions &&
-    value.coordinateOffset.length === value.inputDimensions &&
-    value.coordinateScale.length === value.inputDimensions &&
-    value.weights.length === value.nodeCount * value.outputDimensions &&
-    value.polynomial.length === (value.inputDimensions + 1) * value.outputDimensions;
+function isFloat32(value: unknown): value is Float32Array {
+  return value instanceof Float32Array;
 }
 
 function isFloat64(value: unknown): value is Float64Array {

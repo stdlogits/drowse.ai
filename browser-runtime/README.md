@@ -312,8 +312,8 @@ exact q4 browser runtime and fits from those captures. It refuses an existing ou
 directory and checks the model manifest, runtime identity, layer map, transfer digest,
 and context bindings. Each `--manifold-source` (repeat it, one per concept) names a v10
 PCA discover folder; the builder captures its nodes through the same q4 runtime and fits
-them as the in-app fit does (a one-node concept folds against the neutral mean,
-`fitting/monopolar.ts`, as drowse's `_fit_monopolar` does), producing one browser-fitted
+them as the in-app fit does, through drowse-core's geometry (a one-node concept folds
+against the neutral mean, as drowse's `_fit_monopolar` does), producing one browser-fitted
 `.drowse` per concept and context, the core concepts first-run steering and the probe
 rack start from. The independent validator (`validate:hosted:core-pack`) checks every
 context closure, that each context carries exactly the core roster

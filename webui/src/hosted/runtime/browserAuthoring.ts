@@ -1,34 +1,20 @@
-export {
-  BrowserFittingCoordinator,
-  anchorBrowserNeutralLayout,
-  finalizeBrowserAffineLayers,
-  fitBrowserCurvedSigmaFields,
-  fitBrowserCurvedSurfaceLayers,
-  selectBrowserDlsAxes,
-} from "../fitting/coordinator";
+export { BrowserFittingCoordinator } from "../fitting/coordinator";
 export type {
   ActivationCaptureSink,
-  BrowserAffineFittingPlan,
   BrowserActivationCaptureSource,
-  BrowserFittingAffineLayers,
+  BrowserFittedGeometry,
   BrowserFittingCapturePlan,
   BrowserFittingCentroids,
   BrowserFittingCoordinatorProgress,
   BrowserFittingLayerCentroids,
-  BrowserFittingTopologyFoundation,
-  BrowserSigmaFieldSummary,
-  BrowserCurvedMeanLayer,
-  BrowserTopologyFittingPlan,
-  FinalizedBrowserAffineLayer,
-  FinalizedBrowserCurvedLayer,
+  BrowserGeometryFittingPlan,
 } from "../fitting/coordinator";
 export type {
-  AffineFisherResult,
   FittingMatrixSource,
   FittingWorkerJob,
   FittingWorkerResult,
+  GeometryResult,
   SerializedMahalanobisWhitener,
-  TopologyResult,
 } from "../fitting/workerContracts";
 
 export {
@@ -50,9 +36,7 @@ export {
 } from "./browserManifoldFitting";
 
 export {
-  browserFittedCurvedDiscoverPack,
-  browserFittedFlatDiscoverPack,
-  type BrowserFittedCurvedDiscoverPackInput,
-  type BrowserFittedFlatDiscoverPackInput,
-  type BrowserFlatFitIdentity,
+  browserFittedPack,
+  type BrowserFitIdentity,
+  type BrowserFittedPackInput,
 } from "../artifacts/fittedAuthoring";
