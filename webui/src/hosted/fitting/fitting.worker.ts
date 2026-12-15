@@ -22,8 +22,7 @@ interface WorkerScope {
   postMessage(message: FittingWorkerResponse, transfer?: Transferable[]): void;
 }
 
-// The kernel is drowse-core's fit surface (`@stdlogits/drowse/core`), which carries the browser
-// kernel's exports under their old names.
+// drowse-core's fit surface (`@stdlogits/drowse/core`): its row pooling and its geometry stage.
 type FittingWasmBindings = DrowseCore;
 
 interface ResolvedMatrix {
@@ -71,22 +70,6 @@ async function execute(
   onCompute: () => void,
 ): Promise<FittingWorkerResult> {
   switch (job.operation) {
-    case "center": {
-      const source = await resolveMatrix(job.source);
-      onCompute();
-      const value = bindings.fitNeutralCentering(source.values, source.rows, source.columns);
-      try {
-        return {
-          operation: "center",
-          rows: value.rows,
-          columns: value.columns,
-          mean: value.mean(),
-          centered: value.centered(),
-        };
-      } finally {
-        value.free();
-      }
-    }
     case "group_means": {
       const source = await resolveMatrix(job.source);
       onCompute();
@@ -102,169 +85,6 @@ async function execute(
         columns: source.columns,
         values,
       };
-    }
-    case "whiten": {
-      const source = await resolveMatrix(job.source);
-      const transform = job.transform ? await resolveMatrix(job.transform) : null;
-      onCompute();
-      const value = bindings.fitMahalanobisWhitener(
-        source.values,
-        source.rows,
-        source.columns,
-        job.ridgeScale,
-      );
-      try {
-        return {
-          operation: "whiten",
-          columns: value.columns,
-          rank: value.rank,
-          ridge: value.ridge,
-          mean: value.mean(),
-          basis: value.basis(),
-          eigenvalues: value.eigenvalues(),
-          inverseScales: value.inverseScales(),
-          transformed: transform ? value.transform(transform.values, transform.rows) : null,
-          transformedRows: transform?.rows ?? null,
-        };
-      } finally {
-        value.free();
-      }
-    }
-    case "pca": {
-      const source = await resolveMatrix(job.source);
-      onCompute();
-      const value = bindings.fitPca(
-        source.values,
-        source.rows,
-        source.columns,
-        job.maxComponents,
-        job.varianceThreshold,
-      );
-      try {
-        return {
-          operation: "pca",
-          rows: value.rows,
-          columns: value.columns,
-          components: value.components,
-          mean: value.mean(),
-          basis: value.basis(),
-          eigenvalues: value.eigenvalues(),
-          explainedVariance: value.explainedVariance(),
-          cumulativeVariance: value.cumulativeVariance(),
-          scores: value.scores(),
-        };
-      } finally {
-        value.free();
-      }
-    }
-    case "position": {
-      onCompute();
-      const values = bindings.manifoldPosition(
-        job.mean,
-        job.basis,
-        job.components,
-        job.coordinates,
-      );
-      return { operation: "position", rows: 1, columns: values.length, values };
-    }
-    case "project": {
-      const source = await resolveMatrix(job.source);
-      onCompute();
-      const values = bindings.euclideanProjectRows(
-        source.values,
-        source.rows,
-        job.mean,
-        job.basis,
-        job.components,
-      );
-      return {
-        operation: "project",
-        rows: source.rows,
-        columns: job.components,
-        values,
-      };
-    }
-    case "ablate": {
-      const source = await resolveMatrix(job.source);
-      onCompute();
-      const values = bindings.euclideanAblateRows(
-        source.values,
-        source.rows,
-        job.mean,
-        job.basis,
-        job.components,
-        job.coefficients,
-      );
-      return { operation: "ablate", rows: source.rows, columns: source.columns, values };
-    }
-    case "correlations": {
-      const source = await resolveMatrix(job.source);
-      onCompute();
-      const values = bindings.euclideanPearsonCorrelations(
-        source.values,
-        source.rows,
-        source.columns,
-      );
-      return {
-        operation: "correlations",
-        rows: source.columns,
-        columns: source.columns,
-        values,
-      };
-    }
-    case "pairwise": {
-      const source = await resolveMatrix(job.source);
-      onCompute();
-      const values = bindings.euclideanPairwiseDistances(
-        source.values,
-        source.rows,
-        source.columns,
-      );
-      return { operation: "pairwise", rows: source.rows, columns: source.rows, values };
-    }
-    case "spectral": {
-      onCompute();
-      const value = bindings.deriveSpectralEmbedding(
-        job.gram,
-        job.nodeCount,
-        job.maxDimensions,
-        job.minDimensions,
-        job.kNn,
-        job.bandwidth,
-      );
-      try {
-        return {
-          operation: "spectral",
-          nodeCount: value.nodeCount,
-          dimensions: value.dimensions,
-          heuristicDimensions: value.heuristicDimensions,
-          pinned: value.pinned,
-          kNn: value.kNn,
-          bandwidth: value.bandwidth,
-          gapMagnitude: value.gapMagnitude,
-          eigenvalues: value.eigenvalues(),
-          coordinates: value.coordinates(),
-        };
-      } finally {
-        value.free();
-      }
-    }
-    case "template_scores": {
-      onCompute();
-      const value = bindings.normalizeTemplateScores(
-        job.sumLogProbabilities,
-        job.tokenCounts,
-      );
-      try {
-        return {
-          operation: "template_scores",
-          sumProbabilities: value.sumProbabilities(),
-          meanLogProbabilities: value.meanLogProbabilities(),
-          meanProbabilities: value.meanProbabilities(),
-        };
-      } finally {
-        value.free();
-      }
     }
     case "geometry":
       return runGeometryJob(bindings, job, job.sigma === null ? null : spoolRows(job.sigma.identity), onCompute)
@@ -377,25 +197,12 @@ function isRequest(value: unknown): value is FittingWorkerRequest {
     OPERATIONS.has(value.job.operation);
 }
 
-const OPERATIONS = new Set([
-  "center",
-  "group_means",
-  "whiten",
-  "pca",
-  "position",
-  "project",
-  "ablate",
-  "correlations",
-  "pairwise",
-  "spectral",
-  "template_scores",
-  "geometry",
-]);
+const OPERATIONS = new Set(["group_means", "geometry"]);
 
 function jobUsesSpool(job: FittingWorkerJob): boolean {
-  if ("source" in job && job.source.kind === "activation_spool") return true;
-  if (job.operation === "geometry") return job.sigma !== null;
-  return job.operation === "whiten" && job.transform?.kind === "activation_spool";
+  return job.operation === "geometry"
+    ? job.sigma !== null
+    : job.source.kind === "activation_spool";
 }
 
 function validateMatrix(values: Float64Array, rows: number, columns: number): void {

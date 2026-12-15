@@ -53,6 +53,8 @@ export class BrowserFittingWorkerPool {
   }
 }
 
+/** A job's admitted working set: its buffers four times over, plus the geometry stage's
+ *  node-by-node matrices; a spool read may materialize the largest admitted activation matrix. */
 export function fittingJobWorkingBytes(job: FittingWorkerJob): number {
   let payload = 0;
   let dimension = 0;
@@ -65,15 +67,12 @@ export function fittingJobWorkingBytes(job: FittingWorkerJob): number {
       }
     } else if (value !== null && typeof value === "object") {
       for (const [key, item] of Object.entries(value)) {
-        if ((key === "nodeCount" || key === "rows") && typeof item === "number") dimension = Math.max(dimension, Math.min(4096, item));
+        if (key === "nodeCount" && typeof item === "number") dimension = Math.max(dimension, Math.min(4096, item));
         visit(item);
       }
     }
   };
   visit(job);
-  if (job.operation === "correlations" && job.source.kind === "inline") {
-    dimension = Math.max(dimension, Math.min(4096, job.source.columns));
-  }
   if ("source" in job && job.source.kind === "activation_spool") {
     // Spool readers may materialize the maximum admitted activation matrix.
     return MEMORY_BUDGET;

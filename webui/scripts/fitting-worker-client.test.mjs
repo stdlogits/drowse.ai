@@ -19,21 +19,21 @@ const { BrowserFittingWorkerPool, fittingJobWorkingBytes } = await server.ssrLoa
 
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
-const centerJob = {
-  operation: "center",
+const meansJob = {
+  operation: "group_means",
   source: {
     kind: "inline",
     values: new Float64Array([1, 2, 3, 4]),
     rows: 2,
     columns: 2,
   },
+  offsets: new Uint32Array([0, 2]),
 };
-const centerResult = () => ({
-  operation: "center",
-  rows: 2,
+const meansResult = () => ({
+  operation: "group_means",
+  rows: 1,
   columns: 2,
-  mean: new Float64Array([2, 3]),
-  centered: new Float64Array([-1, -1, 1, 1]),
+  values: new Float64Array([2, 3]),
 });
 
 test("pool runs two independent jobs and preserves queued cancellation", async () => {
@@ -41,16 +41,16 @@ test("pool runs two independent jobs and preserves queued cancellation", async (
   const pool = new BrowserFittingWorkerPool({
     workerFactory: () => new FakeWorker((request, port) => started.push({ request, port })),
   });
-  const first = pool.run(centerJob);
-  const second = pool.run(centerJob);
+  const first = pool.run(meansJob);
+  const second = pool.run(meansJob);
   const abort = new AbortController();
-  const cancelled = pool.run(centerJob, { signal: abort.signal });
+  const cancelled = pool.run(meansJob, { signal: abort.signal });
   const cancelledCheck = assert.rejects(cancelled, (error) => error.name === "AbortError");
   await Promise.resolve();
   assert.equal(started.length, 2);
   abort.abort();
   await cancelledCheck;
-  for (const { request, port } of started) port.emit({ protocolVersion: 1, requestId: request.requestId, kind: "result", result: centerResult() });
+  for (const { request, port } of started) port.emit({ protocolVersion: 1, requestId: request.requestId, kind: "result", result: meansResult() });
   await Promise.all([first, second]);
   assert.equal(started.length, 2);
   pool.dispose();
@@ -61,27 +61,31 @@ test("pool serializes large spool jobs within the memory budget", async () => {
   const pool = new BrowserFittingWorkerPool({
     workerFactory: () => new FakeWorker((request, port) => started.push({ request, port })),
   });
-  const job = { ...centerJob, source: { kind: "activation_spool", identity: {}, layer: 0 } };
+  const job = { ...meansJob, source: { kind: "activation_spool", identity: {}, layer: 0 } };
   const first = pool.run(job);
   const second = pool.run(job);
   await Promise.resolve();
   assert.equal(started.length, 1);
-  started[0].port.emit({ protocolVersion: 1, requestId: started[0].request.requestId, kind: "result", result: centerResult() });
+  started[0].port.emit({ protocolVersion: 1, requestId: started[0].request.requestId, kind: "result", result: meansResult() });
   await first;
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(started.length, 2);
-  started[1].port.emit({ protocolVersion: 1, requestId: started[1].request.requestId, kind: "result", result: centerResult() });
+  started[1].port.emit({ protocolVersion: 1, requestId: started[1].request.requestId, kind: "result", result: meansResult() });
   await second;
   pool.dispose();
 });
 
-test("pool admission includes quadratic outputs for tall and wide matrices", () => {
-  for (const operation of ["pairwise", "correlations"]) {
-    const rows = operation === "pairwise" ? 4096 : 2;
-    const columns = operation === "correlations" ? 4096 : 2;
-    assert.ok(fittingJobWorkingBytes({operation, source: {kind: "inline", rows, columns,
-      values: new Float64Array(rows * columns)}}) >= 256 * 1024 * 1024);
-  }
+test("pool admission counts a geometry job's node-by-node matrices", () => {
+  const geometry = (nodeCount) => fittingJobWorkingBytes({
+    operation: "geometry",
+    request: { name: "wide", mode: "pca", node_labels: [], max_dim: 1 },
+    nodeCount,
+    layers: [],
+    sigma: null,
+  });
+  assert.ok(geometry(4096) >= 256 * 1024 * 1024);
+  assert.ok(geometry(8) < 16 * 1024 * 1024);
+  assert.equal(fittingJobWorkingBytes({ ...meansJob, source: { kind: "activation_spool", identity: {}, layer: 0 } }), 256 * 1024 * 1024);
 });
 
 test("forwards progress and resolves a validated result", async () => {
@@ -97,17 +101,17 @@ test("forwards progress and resolves a validated result", async () => {
       protocolVersion: 1,
       requestId: request.requestId,
       kind: "result",
-      result: centerResult(),
+      result: meansResult(),
     });
   });
   const client = new BrowserFittingWorkerClient({
     workerFactory: () => worker,
     createRequestId: () => "fit-1",
   });
-  const result = await client.run(centerJob, { onProgress: (stage) => stages.push(stage) });
+  const result = await client.run(meansJob, { onProgress: (stage) => stages.push(stage) });
   assert.deepEqual(stages, ["loading"]);
-  assert.equal(result.operation, "center");
-  assert.deepEqual([...result.mean], [2, 3]);
+  assert.equal(result.operation, "group_means");
+  assert.deepEqual([...result.values], [2, 3]);
   assert.equal(worker.terminations, 0);
   client.dispose();
   assert.equal(worker.terminations, 1);
@@ -119,14 +123,14 @@ test("transfers only explicitly owned whole job buffers", async () => {
     protocolVersion: 1,
     requestId: request.requestId,
     kind: "result",
-    result: centerResult(),
+    result: meansResult(),
   }), { cloneMessages: true });
   const client = new BrowserFittingWorkerClient({ workerFactory: () => worker });
   const result = await client.run({
-    operation: "center",
+    ...meansJob,
     source: { kind: "inline", values, rows: 2, columns: 2 },
   }, { transferOwnership: [values] });
-  assert.equal(result.operation, "center");
+  assert.equal(result.operation, "group_means");
   assert.equal(values.byteLength, 0);
   assert.equal(worker.transfers.length, 1);
   assert.equal(worker.transfers[0].length, 1);
@@ -139,11 +143,11 @@ test("keeps caller-owned and reused buffers attached unless ownership is explici
     protocolVersion: 1,
     requestId: request.requestId,
     kind: "result",
-    result: centerResult(),
+    result: meansResult(),
   }), { cloneMessages: true });
   const client = new BrowserFittingWorkerClient({ workerFactory: () => worker });
   await client.run({
-    operation: "center",
+    ...meansJob,
     source: { kind: "inline", values, rows: 2, columns: 2 },
   });
   assert.equal(values.byteLength, 32);
@@ -162,7 +166,7 @@ test("rejects partial or unrelated transfer ownership before spawning a worker",
     },
   });
   const job = {
-    operation: "center",
+    ...meansJob,
     source: { kind: "inline", values, rows: 2, columns: 2 },
   };
   await assert.rejects(
@@ -189,7 +193,7 @@ test("surfaces typed worker failures", async () => {
     },
   }));
   const client = new BrowserFittingWorkerClient({ workerFactory: () => worker });
-  await assert.rejects(client.run(centerJob), (error) => {
+  await assert.rejects(client.run(meansJob), (error) => {
     assert.ok(error instanceof FittingWorkerClientError);
     assert.equal(error.code, "FITTING_INVALID_MATRIX");
     assert.equal(error.recoverable, false);
@@ -210,7 +214,7 @@ test("reuses one worker and serializes sequential jobs", async () => {
       protocolVersion: 1,
       requestId: request.requestId,
       kind: "result",
-      result: centerResult(),
+      result: meansResult(),
     });
   });
   const client = new BrowserFittingWorkerClient({
@@ -221,8 +225,8 @@ test("reuses one worker and serializes sequential jobs", async () => {
     createRequestId: () => `fit-${++nextRequestId}`,
   });
 
-  const first = client.run(centerJob);
-  const second = client.run(centerJob);
+  const first = client.run(meansJob);
+  const second = client.run(meansJob);
   await Promise.resolve();
   assert.deepEqual(requests, ["fit-1"]);
   await first;
@@ -239,28 +243,18 @@ test("rejects invalid or cross-request responses", async () => {
     protocolVersion: 1,
     requestId: "wrong-request",
     kind: "result",
-    result: { operation: "center" },
+    result: { operation: "group_means" },
   }));
   const client = new BrowserFittingWorkerClient({ workerFactory: () => worker });
-  await assert.rejects(client.run(centerJob), { code: "FITTING_WORKER_PROTOCOL_ERROR" });
+  await assert.rejects(client.run(meansJob), { code: "FITTING_WORKER_PROTOCOL_ERROR" });
   assert.equal(worker.terminations, 1);
 });
 
 test("rejects malformed and wrong-operation results", async () => {
   for (const result of [
-    { operation: "center" },
-    {
-      operation: "pca",
-      rows: 1,
-      columns: 1,
-      components: 1,
-      mean: new Float64Array(1),
-      basis: new Float64Array(1),
-      eigenvalues: new Float64Array(1),
-      explainedVariance: new Float64Array(1),
-      cumulativeVariance: new Float64Array(1),
-      scores: new Float64Array(1),
-    },
+    { operation: "group_means" },
+    { ...meansResult(), values: new Float64Array(3) },
+    { operation: "center", rows: 2, columns: 2, mean: new Float64Array(2), centered: new Float64Array(4) },
   ]) {
     const worker = new FakeWorker((request, port) => port.emit({
       protocolVersion: 1,
@@ -269,7 +263,7 @@ test("rejects malformed and wrong-operation results", async () => {
       result,
     }));
     const client = new BrowserFittingWorkerClient({ workerFactory: () => worker });
-    await assert.rejects(client.run(centerJob), { code: "FITTING_WORKER_PROTOCOL_ERROR" });
+    await assert.rejects(client.run(meansJob), { code: "FITTING_WORKER_PROTOCOL_ERROR" });
     assert.equal(worker.terminations, 1);
   }
 });
@@ -278,7 +272,7 @@ test("terminates when sending the job fails synchronously", async () => {
   const worker = new FakeWorker(() => {});
   worker.postMessage = () => { throw new DOMException("cannot clone", "DataCloneError"); };
   const client = new BrowserFittingWorkerClient({ workerFactory: () => worker });
-  await assert.rejects(client.run(centerJob), { code: "FITTING_WORKER_POST_FAILED" });
+  await assert.rejects(client.run(meansJob), { code: "FITTING_WORKER_POST_FAILED" });
   assert.equal(worker.terminations, 1);
 });
 
@@ -290,7 +284,7 @@ test("terminates when a progress callback throws", async () => {
     stage: "loading",
   }));
   const client = new BrowserFittingWorkerClient({ workerFactory: () => worker });
-  await assert.rejects(client.run(centerJob, {
+  await assert.rejects(client.run(meansJob, {
     onProgress: () => { throw new Error("progress failed"); },
   }), { code: "FITTING_PROGRESS_HANDLER_FAILED" });
   assert.equal(worker.terminations, 1);
@@ -306,7 +300,7 @@ test("does not spawn a worker for an already-cancelled job", async () => {
       return new FakeWorker(() => {});
     },
   });
-  await assert.rejects(client.run(centerJob, { signal: controller.signal }), {
+  await assert.rejects(client.run(meansJob, { signal: controller.signal }), {
     code: "FITTING_CANCELLED",
   });
   assert.equal(spawned, false);
@@ -316,7 +310,7 @@ test("terminates an active worker on cancellation", async () => {
   const worker = new FakeWorker(() => {});
   const controller = new AbortController();
   const client = new BrowserFittingWorkerClient({ workerFactory: () => worker });
-  const running = client.run(centerJob, { signal: controller.signal });
+  const running = client.run(meansJob, { signal: controller.signal });
   controller.abort();
   await assert.rejects(running, { code: "FITTING_CANCELLED" });
   assert.equal(worker.terminations, 1);
@@ -328,7 +322,7 @@ test("an aborted job recreates the worker for the next job", async () => {
     protocolVersion: 1,
     requestId: request.requestId,
     kind: "result",
-    result: centerResult(),
+    result: meansResult(),
   }));
   const workers = [firstWorker, secondWorker];
   const controller = new AbortController();
@@ -336,11 +330,11 @@ test("an aborted job recreates the worker for the next job", async () => {
     workerFactory: () => workers.shift(),
   });
 
-  const cancelledRun = client.run(centerJob, { signal: controller.signal });
+  const cancelledRun = client.run(meansJob, { signal: controller.signal });
   controller.abort();
   await assert.rejects(cancelledRun, { code: "FITTING_CANCELLED" });
-  const result = await client.run(centerJob);
-  assert.equal(result.operation, "center");
+  const result = await client.run(meansJob);
+  assert.equal(result.operation, "group_means");
   assert.equal(firstWorker.terminations, 1);
   assert.equal(secondWorker.terminations, 0);
   client.dispose();
@@ -353,22 +347,22 @@ test("a worker crash rejects its job and recreates for queued work", async () =>
     protocolVersion: 1,
     requestId: request.requestId,
     kind: "result",
-    result: centerResult(),
+    result: meansResult(),
   }));
   const workers = [firstWorker, secondWorker];
   const client = new BrowserFittingWorkerClient({
     workerFactory: () => workers.shift(),
   });
 
-  const crashedRun = client.run(centerJob);
-  const queuedRun = client.run(centerJob);
+  const crashedRun = client.run(meansJob);
+  const queuedRun = client.run(meansJob);
   firstWorker.crash("wasm worker crashed");
   await assert.rejects(crashedRun, (error) => {
     assert.equal(error.code, "FITTING_WORKER_CRASHED");
     assert.equal(error.message, "wasm worker crashed");
     return true;
   });
-  assert.equal((await queuedRun).operation, "center");
+  assert.equal((await queuedRun).operation, "group_means");
   assert.equal(firstWorker.terminations, 1);
   assert.equal(secondWorker.terminations, 0);
   client.dispose();
@@ -383,8 +377,8 @@ test("cancelling queued work leaves the active worker running", async () => {
     workerFactory: () => worker,
     createRequestId: () => `fit-${++nextRequestId}`,
   });
-  const active = client.run(centerJob);
-  const queued = client.run(centerJob, { signal: controller.signal });
+  const active = client.run(meansJob);
+  const queued = client.run(meansJob, { signal: controller.signal });
   controller.abort();
   await assert.rejects(queued, { code: "FITTING_CANCELLED" });
   assert.equal(worker.terminations, 0);
@@ -392,9 +386,9 @@ test("cancelling queued work leaves the active worker running", async () => {
     protocolVersion: 1,
     requestId: "fit-1",
     kind: "result",
-    result: centerResult(),
+    result: meansResult(),
   });
-  assert.equal((await active).operation, "center");
+  assert.equal((await active).operation, "group_means");
   assert.equal(worker.messages.length, 1);
   client.dispose();
 });
@@ -405,22 +399,22 @@ test("dispose releases the retained worker and a later run recreates it", async 
       protocolVersion: 1,
       requestId: request.requestId,
       kind: "result",
-      result: centerResult(),
+      result: meansResult(),
     })),
     new FakeWorker((request, port) => port.emit({
       protocolVersion: 1,
       requestId: request.requestId,
       kind: "result",
-      result: centerResult(),
+      result: meansResult(),
     })),
   ];
   let nextWorker = 0;
   const client = new BrowserFittingWorkerClient({
     workerFactory: () => workers[nextWorker++],
   });
-  await client.run(centerJob);
+  await client.run(meansJob);
   client.dispose();
-  await client.run(centerJob);
+  await client.run(meansJob);
   assert.equal(nextWorker, 2);
   assert.equal(workers[0].terminations, 1);
   assert.equal(workers[1].terminations, 0);
@@ -434,7 +428,7 @@ test("terminates a stalled worker at the configured safety timeout", async () =>
     workerFactory: () => worker,
     requestTimeoutMs: 5,
   });
-  await assert.rejects(client.run(centerJob), { code: "FITTING_WORKER_TIMEOUT" });
+  await assert.rejects(client.run(meansJob), { code: "FITTING_WORKER_TIMEOUT" });
   assert.equal(worker.terminations, 1);
 });
 

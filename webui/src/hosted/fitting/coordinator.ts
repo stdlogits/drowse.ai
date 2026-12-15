@@ -9,7 +9,7 @@ import type {
   FittingWorkerStage,
   GeometryRequest,
   GeometryResult,
-  MatrixResult,
+  GroupMeansResult,
   SerializedMahalanobisWhitener,
 } from "./workerContracts";
 
@@ -307,14 +307,14 @@ function requireGroupMeans(
   result: FittingWorkerResult,
   rows: number,
   columns: number,
-): MatrixResult & { operation: "group_means" } {
+): GroupMeansResult {
   if (
     result.operation !== "group_means" || result.rows !== rows ||
     result.columns !== columns || result.values.length !== rows * columns
   ) {
     throw new Error("The browser fitting worker returned an invalid group-means result");
   }
-  return result as MatrixResult & { operation: "group_means" };
+  return result;
 }
 
 function requireGeometry(

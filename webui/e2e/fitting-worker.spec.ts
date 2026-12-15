@@ -5,92 +5,30 @@ const devUrl = "http://127.0.0.1:4176";
 const fittingClientUrl = `/@fs/${resolve("src/hosted/fitting/fittingWorkerClient.ts")}`;
 const activationSpoolUrl = `/@fs/${resolve("src/hosted/fitting/activationSpool.ts")}`;
 
-test("runs the pinned Rust kernel in a stateless browser worker", async ({ page }) => {
+test("runs drowse-core in a stateless browser worker", async ({ page }) => {
   await page.goto(devUrl);
   const result = await page.evaluate(async (clientUrl) => {
     const { BrowserFittingWorkerClient } = await import(clientUrl);
     const stages: string[] = [];
-    const client = new BrowserFittingWorkerClient();
-    const output = await client.run({
-      operation: "center",
+    const output = await new BrowserFittingWorkerClient().run({
+      operation: "group_means",
       source: {
         kind: "inline",
-        values: new Float64Array([1, 2, 3, 4]),
-        rows: 2,
+        values: new Float64Array([1, 2, 3, 4, 5, 6]),
+        rows: 3,
         columns: 2,
       },
+      offsets: new Uint32Array([0, 1, 3]),
     }, { onProgress: (stage: string) => stages.push(stage) });
-    if (output.operation !== "center") throw new Error("unexpected fitting result");
-    return {
-      stages,
-      rows: output.rows,
-      columns: output.columns,
-      mean: [...output.mean],
-      centered: [...output.centered],
-    };
+    if (output.operation !== "group_means") throw new Error("unexpected fitting result");
+    return { stages, rows: output.rows, columns: output.columns, values: [...output.values] };
   }, fittingClientUrl);
 
   expect(result).toEqual({
     stages: ["loading", "computing"],
     rows: 2,
     columns: 2,
-    mean: [2, 3],
-    centered: [-1, -1, 1, 1],
-  });
-});
-
-test("reads a committed activation layer inside the fitting worker", async ({ page }) => {
-  await page.goto(devUrl);
-  const result = await page.evaluate(async ({ spoolUrl, clientUrl }) => {
-    const [{ BrowserActivationSpool }, { BrowserFittingWorkerClient }] = await Promise.all([
-      import(spoolUrl),
-      import(clientUrl),
-    ]);
-    const spool = new BrowserActivationSpool();
-    await spool.clear();
-    const identity = {
-      runtimeIdentitySha256: "1".repeat(64),
-      contextBindingSha256: "2".repeat(64),
-      captureSha256: "3".repeat(64),
-    };
-    const writer = await spool.begin({
-      ...identity,
-      layers: [{ layer: 0, rows: 4, width: 2, expectedBytes: 32 }],
-    });
-    await writer.appendRows(0, 0, new Float32Array([1, 2, 2, 4, 3, 6, 4, 8]));
-    await writer.checkpoint(0);
-    await writer.sealLayer(0);
-    await writer.commit();
-
-    const stages: string[] = [];
-    try {
-      const output = await new BrowserFittingWorkerClient().run({
-        operation: "pca",
-        source: { kind: "activation_spool", identity, layer: 0 },
-        maxComponents: 2,
-        varianceThreshold: 0.99,
-      }, { onProgress: (stage: string) => stages.push(stage) });
-      if (output.operation !== "pca") throw new Error("unexpected fitting result");
-      return {
-        stages,
-        rows: output.rows,
-        columns: output.columns,
-        components: output.components,
-        mean: [...output.mean],
-        scoreCount: output.scores.length,
-      };
-    } finally {
-      await spool.clear();
-    }
-  }, { spoolUrl: activationSpoolUrl, clientUrl: fittingClientUrl });
-
-  expect(result).toEqual({
-    stages: ["loading", "reading", "computing"],
-    rows: 4,
-    columns: 2,
-    components: 1,
-    mean: [2.5, 5],
-    scoreCount: 4,
+    values: [1, 2, 4, 5],
   });
 });
 
@@ -122,20 +60,26 @@ test("pools contiguous activation rows into exact node centroids", async ({ page
     await writer.checkpoint(2);
     await writer.sealLayer(2);
     await writer.commit();
+    const stages: string[] = [];
     try {
       const output = await new BrowserFittingWorkerClient().run({
         operation: "group_means",
         source: { kind: "activation_spool", identity, layer: 2 },
         offsets: new Uint32Array([0, 2, 5]),
-      });
+      }, { onProgress: (stage: string) => stages.push(stage) });
       if (output.operation !== "group_means") throw new Error("unexpected fitting result");
-      return { rows: output.rows, columns: output.columns, values: [...output.values] };
+      return { stages, rows: output.rows, columns: output.columns, values: [...output.values] };
     } finally {
       await spool.clear();
     }
   }, { spoolUrl: activationSpoolUrl, clientUrl: fittingClientUrl });
 
-  expect(result).toEqual({ rows: 2, columns: 2, values: [2, 12, 9, 23] });
+  expect(result).toEqual({
+    stages: ["loading", "reading", "computing"],
+    rows: 2,
+    columns: 2,
+    values: [2, 12, 9, 23],
+  });
 });
 
 test("fits a curved geometry with its σ-field streamed from a committed capture", async ({ page }) => {
@@ -313,13 +257,14 @@ test("rejects malformed fitting matrices without crashing the page", async ({ pa
     const { BrowserFittingWorkerClient } = await import(clientUrl);
     try {
       await new BrowserFittingWorkerClient().run({
-        operation: "center",
+        operation: "group_means",
         source: {
           kind: "inline",
           values: new Float64Array([1, 2, 3]),
           rows: 2,
           columns: 2,
         },
+        offsets: new Uint32Array([0, 2]),
       });
       return null;
     } catch (error) {

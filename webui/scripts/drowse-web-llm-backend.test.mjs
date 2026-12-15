@@ -1224,17 +1224,16 @@ try {
     postMessage(request) {
       queueMicrotask(() => this.onmessage?.({ data: {
         protocolVersion: 1, requestId: request.requestId, kind: "result",
-        result: { operation: "center", rows: 1, columns: 1,
-          mean: new Float64Array([7]), centered: new Float64Array([0]) },
+        result: { operation: "group_means", rows: 1, columns: 1, values: new Float64Array([7]) },
       } }));
     }
     terminate() { workerTerminations += 1; }
   };
   BrowserManifoldFitting.prototype.request = function () {
     fittingInstances.add(this);
-    return this.fittingWorker.run({ operation: "center", source: {
+    return this.fittingWorker.run({ operation: "group_means", source: {
       kind: "inline", rows: 1, columns: 1, values: new Float64Array([7]),
-    } });
+    }, offsets: new Uint32Array([0, 1]) });
   };
   try {
     const createFactory = new Function(

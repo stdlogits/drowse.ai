@@ -20,61 +20,11 @@ export type FittingMatrixSource =
     };
 
 export type FittingWorkerJob =
-  | { operation: "center"; source: FittingMatrixSource }
   | {
+      /** Each node's centroid: the mean of its contiguous rows, `offsets` bounding the nodes. */
       operation: "group_means";
       source: FittingMatrixSource;
       offsets: Uint32Array;
-    }
-  | {
-      operation: "whiten";
-      source: FittingMatrixSource;
-      ridgeScale: number;
-      transform?: FittingMatrixSource;
-    }
-  | {
-      operation: "pca";
-      source: FittingMatrixSource;
-      maxComponents: number;
-      varianceThreshold: number;
-    }
-  | {
-      operation: "position";
-      mean: Float64Array;
-      basis: Float64Array;
-      components: number;
-      coordinates: Float64Array;
-    }
-  | {
-      operation: "project";
-      source: FittingMatrixSource;
-      mean: Float64Array;
-      basis: Float64Array;
-      components: number;
-    }
-  | {
-      operation: "ablate";
-      source: FittingMatrixSource;
-      mean: Float64Array;
-      basis: Float64Array;
-      components: number;
-      coefficients: Float64Array;
-    }
-  | { operation: "correlations"; source: FittingMatrixSource }
-  | { operation: "pairwise"; source: FittingMatrixSource }
-  | {
-      operation: "spectral";
-      gram: Float64Array;
-      nodeCount: number;
-      maxDimensions: number;
-      minDimensions?: number;
-      kNn?: number;
-      bandwidth?: number;
-    }
-  | {
-      operation: "template_scores";
-      sumLogProbabilities: Float64Array;
-      tokenCounts: Uint32Array;
     }
   | {
       /**
@@ -134,36 +84,16 @@ export type FittingWorkerResponse =
       error: FittingWorkerFailure;
     };
 
-export type FittingWorkerResult =
-  | CenteringResult
-  | WhiteningResult
-  | PcaResult
-  | MatrixResult
-  | SpectralResult
-  | TemplateScoreResult
-  | GeometryResult;
+export type FittingWorkerResult = GroupMeansResult | GeometryResult;
 
-export interface CenteringResult {
-  operation: "center";
+export interface GroupMeansResult {
+  operation: "group_means";
   rows: number;
   columns: number;
-  mean: Float64Array;
-  centered: Float64Array;
+  values: Float64Array;
 }
 
-export interface WhiteningResult {
-  operation: "whiten";
-  columns: number;
-  rank: number;
-  ridge: number;
-  mean: Float64Array;
-  basis: Float64Array;
-  eigenvalues: Float64Array;
-  inverseScales: Float64Array;
-  transformed: Float64Array | null;
-  transformedRows: number | null;
-}
-
+/** The neutral whitener's low-rank factors, `Σ = ridge·I + Vᵀ diag(eigenvalues) V`. */
 export interface SerializedMahalanobisWhitener {
   columns: number;
   rank: number;
@@ -172,46 +102,6 @@ export interface SerializedMahalanobisWhitener {
   basis: Float64Array;
   eigenvalues: Float64Array;
   inverseScales: Float64Array;
-}
-
-export interface PcaResult {
-  operation: "pca";
-  rows: number;
-  columns: number;
-  components: number;
-  mean: Float64Array;
-  basis: Float64Array;
-  eigenvalues: Float64Array;
-  explainedVariance: Float64Array;
-  cumulativeVariance: Float64Array;
-  scores: Float64Array;
-}
-
-export interface MatrixResult {
-  operation: "group_means" | "position" | "project" | "ablate" | "correlations" | "pairwise";
-  rows: number;
-  columns: number;
-  values: Float64Array;
-}
-
-export interface SpectralResult {
-  operation: "spectral";
-  nodeCount: number;
-  dimensions: number;
-  heuristicDimensions: number;
-  pinned: boolean;
-  kNn: number;
-  bandwidth: number;
-  gapMagnitude: number;
-  eigenvalues: Float64Array;
-  coordinates: Float64Array;
-}
-
-export interface TemplateScoreResult {
-  operation: "template_scores";
-  sumProbabilities: Float64Array;
-  meanLogProbabilities: Float64Array;
-  meanProbabilities: Float64Array;
 }
 
 /** One fitted layer of a geometry result: the core's stored arrays, its share and origin. */
@@ -291,51 +181,9 @@ export function isFittingWorkerResponse(value: unknown): value is FittingWorkerR
 function isFittingWorkerResult(value: unknown): value is FittingWorkerResult {
   if (!isRecord(value) || typeof value.operation !== "string") return false;
   switch (value.operation) {
-    case "center":
-      return isPositiveInteger(value.rows) && isPositiveInteger(value.columns) &&
-        isFloat64(value.mean) && isFloat64(value.centered) &&
-        value.mean.length === value.columns &&
-        value.centered.length === value.rows * value.columns;
-    case "whiten":
-      return isPositiveInteger(value.columns) && isNonNegativeInteger(value.rank) &&
-        isFiniteNumber(value.ridge) && isFloat64(value.mean) &&
-        isFloat64(value.basis) && isFloat64(value.eigenvalues) &&
-        isFloat64(value.inverseScales) && value.mean.length === value.columns &&
-        value.basis.length === value.columns * value.rank &&
-        value.eigenvalues.length === value.rank && value.inverseScales.length === value.rank &&
-        ((value.transformed === null && value.transformedRows === null) ||
-          (isFloat64(value.transformed) && isPositiveInteger(value.transformedRows) &&
-            value.transformed.length === value.transformedRows * value.columns));
-    case "pca":
-      return isPositiveInteger(value.rows) && isPositiveInteger(value.columns) &&
-        isPositiveInteger(value.components) && isFloat64(value.mean) &&
-        isFloat64(value.basis) && isFloat64(value.eigenvalues) &&
-        isFloat64(value.explainedVariance) && isFloat64(value.cumulativeVariance) &&
-        isFloat64(value.scores) && value.mean.length === value.columns &&
-        value.basis.length === value.columns * value.components &&
-        value.eigenvalues.length === value.components &&
-        value.explainedVariance.length === value.components &&
-        value.cumulativeVariance.length === value.components &&
-        value.scores.length === value.rows * value.components;
-    case "position":
     case "group_means":
-    case "project":
-    case "ablate":
-    case "correlations":
-    case "pairwise":
       return isPositiveInteger(value.rows) && isPositiveInteger(value.columns) &&
         isFloat64(value.values) && value.values.length === value.rows * value.columns;
-    case "spectral":
-      return isPositiveInteger(value.nodeCount) && isPositiveInteger(value.dimensions) &&
-        isNonNegativeInteger(value.heuristicDimensions) && typeof value.pinned === "boolean" &&
-        isPositiveInteger(value.kNn) && isFiniteNumber(value.bandwidth) &&
-        isFiniteNumber(value.gapMagnitude) && isFloat64(value.eigenvalues) &&
-        isFloat64(value.coordinates) && value.coordinates.length === value.nodeCount * value.dimensions;
-    case "template_scores":
-      return isFloat64(value.sumProbabilities) && isFloat64(value.meanLogProbabilities) &&
-        isFloat64(value.meanProbabilities) &&
-        value.sumProbabilities.length === value.meanLogProbabilities.length &&
-        value.sumProbabilities.length === value.meanProbabilities.length;
     case "geometry":
       return isGeometryResult(value);
     default:
