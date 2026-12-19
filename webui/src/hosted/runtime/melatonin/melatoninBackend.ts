@@ -400,7 +400,7 @@ export class MelatoninBackend implements BrowserModelBackend {
 
   /** Compile `expression` on the session's compiler, after reading off the model what its
    *  synchronous compile needs: `jlens/` token directions (the R lens over unembedding rows) and
-   *  `neuron/` writes, for the expression and for any probe requests it gates on. */
+   *  MLP neurons' writes, for the expression and for any probe requests it gates on. */
   private async compile(expression: string, probeRequests?: readonly ProbeRequest[]): Promise<BrowserMelatoninSteering> {
     const compiler = this.requireCompiler();
     const resolver = this.resolver;

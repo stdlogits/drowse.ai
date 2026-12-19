@@ -274,9 +274,9 @@ export function cpuBlockSitesBackend(
               const sl = activityStateLayout(spec);
               const base = layer * sl.stride;
               const sBase = layer * (2 * F + H);
-              const value = (kind: "neuron" | "head", index: number): number => {
+              const value = (kind: "mlp" | "head", index: number): number => {
                 if (excluded) return 0;
-                if (kind === "neuron") {
+                if (kind === "mlp") {
                   const a = site.act[t * F + index];
                   const scale = a >= 0 ? scales[sBase + index] : scales[sBase + F + index];
                   return a / scale;
@@ -292,7 +292,7 @@ export function cpuBlockSitesBackend(
                 }
               };
               for (let n = 0; n < F; n += 1) {
-                const v = value("neuron", n);
+                const v = value("mlp", n);
                 update(base + sl.neuronValue + n, base + sl.neuronRow + n, base + sl.neuronRank + n, v);
                 if (population && row === activity.populationRow) population[layer * (F + H) + n] = v;
               }

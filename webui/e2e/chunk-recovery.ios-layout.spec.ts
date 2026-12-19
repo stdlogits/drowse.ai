@@ -162,7 +162,7 @@ test("the recovery button repairs a repeat-on-reload failure without removing sa
     cached: await Promise.all(["webllm/model", "webllm/wasm", "unrelated-cache"].map(async name =>
       (await (await caches.open(name)).match("/keep-model"))?.text())),
     chat: await new Promise(resolve => {
-      const request = indexedDB.open("drowse-saved-conversations", 1);
+      const request = indexedDB.open("drowse-saved-conversations");
       request.onsuccess = () => {
         const db = request.result;
         const read = db.transaction("conversations").objectStore("conversations").get("sentinel");

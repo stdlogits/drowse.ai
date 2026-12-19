@@ -25,7 +25,7 @@ import { slensAtomDirections } from "./slens";
 import { centreDigest } from "./probeDigest";
 import { lensProbeReadings, slensReadings, UNIT_MEAN_FOOTPRINT_Z, type LensProbe } from "./replayProbes";
 import type { BrowserUnitProgramSource } from "./unitProgram";
-import { layerRequest, NO_CATALOG, parseUnit, unitCatalogStatus, UnitReader, UnitRequestError, type UnitLayerArtifacts } from "./unitReader";
+import { layerRequest, namesMlpNeuron, NO_CATALOG, parseUnit, unitCatalogStatus, UnitReader, UnitRequestError, type UnitLayerArtifacts } from "./unitReader";
 
 export const UNITS_SERVICE_METHODS = Object.freeze([
   "tokenAnatomy",
@@ -388,11 +388,11 @@ export class BrowserUnitsService {
         for (const term of parsed.terms) {
           for (const atom of [term.selector.base, term.selector.onto]) {
             if (atom === null) continue;
-            if (atom.namespace === "neuron" && !term.ablation) {
-              const ref = parseUnit(`neuron/${atom.concept}`, session.spec, session.context.nLayers);
+            if (namesMlpNeuron(atom) && !term.ablation) {
+              const ref = parseUnit(`${atom.namespace}/${atom.concept}`, session.spec, session.context.nLayers);
               const key = `${ref.layer}:${ref.index}`;
               if (!writes.has(key)) {
-                const rows = await session.backend.unitWeightRows("neuron_write", [{ kind: "neuron", layer: ref.layer, index: ref.index }]);
+                const rows = await session.backend.unitWeightRows("neuron_write", [{ kind: "mlp", layer: ref.layer, index: ref.index }]);
                 writes.set(key, Float32Array.from(rows.data));
               }
             }
@@ -462,7 +462,7 @@ export class BrowserUnitsService {
       throw badRequest("units must be a list of unit names");
     }
     const names = value.map((name: string) => name.trim()).filter((name) => name !== "");
-    if (names.length === 0) throw badRequest("units names at least one neuron/… or head/… unit");
+    if (names.length === 0) throw badRequest("units names at least one unit (L8/mlp344, L20/Q17, L3/ov165, L7/qk440, L24/MLP17)");
     if (names.length > MAX_LABEL_UNITS) throw badRequest(`units names at most ${MAX_LABEL_UNITS} units`);
     // Each unit is parsed and checked against the model (native `_parse`); no catalog binds
     // a hosted model, so there are no rows.

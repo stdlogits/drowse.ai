@@ -147,7 +147,7 @@ reinstalls exactly the pinned packages with `npm ci` (its clean-tree check canno
 `node_modules`), and builds the release (`build:hosted:release`: the lock and catalog check,
 the build and its output checks), uploads `webui/dist-hosted` to the `drowse-web` Pages project
 with Wrangler and verifies the live site; `--dry-run` stops before the upload. The Cloudflare
-account is not a9's: deploying needs access granted by its owner. Publishing models, packs and a
+account is a9's; `wrangler login` reaches it. Publishing models, packs and a
 catalog is `browser-runtime/README.md#release`.
 
 ## Commands

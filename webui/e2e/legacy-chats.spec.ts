@@ -20,7 +20,7 @@ const oldAutosave = { key: "test-model@500", modelVariantId: "test-model", stash
 async function seed(page: Page, autosaves = [oldAutosave]) {
   await page.evaluate(async ({ chat, autosaves, stashUrl }) => {
     await new Promise<void>((resolve, reject) => {
-      const request = indexedDB.open("drowse-saved-conversations", 1);
+      const request = indexedDB.open("drowse-saved-conversations");
       request.onupgradeneeded = () => {
         if (!request.result.objectStoreNames.contains("conversations")) request.result.createObjectStore("conversations", { keyPath: "id" });
       };

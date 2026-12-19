@@ -64,7 +64,11 @@ try {
     "#1000",
     "a token id is stored as its integer, like the Python grammar",
   );
-  assert.equal(parseSteeringExpression("!neuron/L08N0344").terms[0].selector.base.concept, "L8n344");
+  assert.deepEqual(
+    { ...parseSteeringExpression("!L08/mlp0344").terms[0].selector.base },
+    { namespace: "L8", concept: "mlp344", variant: "raw" },
+    "a unit's name is canonical as neuron-lens.com addresses it: its layer the namespace",
+  );
   assert.equal(parseSteeringExpression("x{ALL}").terms[0].layers, null, "{all} is every fitted layer");
   // Given the installed manifolds, bare atoms resolve as drowse resolves them: a label is its `%`
   // term, and repeats fold. Without them a label's `along,onto` is refused, so a caller with no
@@ -79,21 +83,23 @@ try {
   assert.throws(() => parseSteering("0.5,0.3 pirate"), /only valid for `manifold % position` terms/);
   assert.throws(() => checkSteeringSyntax("0.5 pirate +"), /expected IDENT, got EOF/);
   assert.throws(() => checkSteeringSyntax("  "), /empty steering expression/);
-  // drowse's unit kinds: attention neurons push and ablate; query neurons and experts only ablate.
-  assert.deepEqual([...grammar.UNIT_NAMESPACES].sort(), ["attn", "expert", "head", "neuron", "query"]);
+  // drowse's unit kinds: OV neurons push and ablate; QK neurons and experts only ablate. A unit's
+  // namespace is its layer, and the kind token's case is exact (`mlp` a neuron, `MLP` an expert).
+  assert.deepEqual(["L8", "L0", "l8", "L", "L8a", "neuron"].map(grammar.isUnitNamespace), [true, true, false, false, false, false]);
+  assert.ok(grammar.isReservedNamespace("L3") && grammar.isReservedNamespace("slens") && !grammar.isReservedNamespace("default"));
   assert.deepEqual(
-    parseSteeringExpression("0.2 attn/l3A0165 + !query/L7q4 + !expert/L5e12").terms.map((term) => [term.key, term.ablation]),
-    [["attn/L3a165", false], ["!query/L7q4", true], ["!expert/L5e12", true]],
+    parseSteeringExpression("0.2 L03/ov0165 + !L7/qk4 + !L5/MLP12").terms.map((term) => [term.key, term.ablation]),
+    [["L3/ov165", false], ["!L7/qk4", true], ["!L5/MLP12", true]],
   );
-  assert.throws(() => parseSteering("0.5 expert/L5e1"), /an expert has no single write direction/);
+  assert.throws(() => parseSteering("0.5 L5/MLP1"), /an expert has no single write direction/);
   // An overflowing number is Python's float('1e400'), as drowse parses it.
   assert.equal(parseSteering("1e400 x").terms[0].term.coeff, Infinity);
   assert.throws(
-    () => parseSteeringExpression("0.3 neuron/L8n344:raw"),
-    /'neuron\/' atoms name instrument units and take no ':raw' variant/,
+    () => parseSteeringExpression("0.3 L8/mlp344:raw"),
+    /'L8\/' atoms name instrument units and take no ':raw' variant/,
   );
   assert.throws(() => parseSteeringExpression("x{4-8,6}"), /layer 6 is named twice/);
-  assert.throws(() => parseSteeringExpression("0.5 head/L20h17"), /silence it with !head\/L20h17/);
+  assert.throws(() => parseSteeringExpression("0.5 L20/Q17"), /silence it with !L20\/Q17/);
 
   // select_term_layers: a clause must name fitted layers; workspace intersects the band.
   assert.equal(selectTermLayers("x", [1, 2, 3], null, 12), null);
@@ -148,7 +154,7 @@ try {
     ["0 demo%alert", {"inverted": "0 demo%alert"}],
     ["!x", {"inverted": "-!x"}],
     ["-!x{0}", {"inverted": "!x{0}"}],
-    ["0.25 !neuron/L8n344@prompt", {"inverted": "-0.25 !neuron/L8n344@before"}],
+    ["0.25 !L8/mlp344@prompt", {"inverted": "-0.25 !L8/mlp344@before"}],
     ["0.3 a~b{1-2}@response", {"inverted": "-0.3 a~b{1-2}@response"}],
     ["0.1 x|y - 0.2 !z{workspace}", {"inverted": "-0.1 x|y + 0.2 !z{workspace}"}],
     ["0.5 sae/3@response&when:sae/2>0.5", {"inverted": "-0.5 sae/3@when:sae/2>0.5"}],

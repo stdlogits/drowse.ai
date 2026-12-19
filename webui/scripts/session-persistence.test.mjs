@@ -660,7 +660,7 @@ function fakeIndexedDb() {
       this.handles.push(handle);
       const request = { result: handle, error: null };
       queueMicrotask(() => {
-        if (!storeCreated) request.onupgradeneeded?.();
+        if (!storeCreated) request.onupgradeneeded?.({ oldVersion: 0, newVersion: 3 });
         request.onsuccess?.();
       });
       return request;

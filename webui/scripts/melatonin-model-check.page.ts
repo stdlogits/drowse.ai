@@ -227,8 +227,8 @@ export async function parity(base: string, options: { prefillChunk: number; cont
       if (entry === undefined || entry.program_json == null) return null;
       const units = new Map<string, UnitGatePort>();
       for (const [probe, gate] of Object.entries(entry.unit_gates)) {
-        const match = /^(neuron|head)\/L(\d+)[nh](\d+)$/u.exec(probe)!;
-        const unit = { kind: match[1] as "neuron" | "head", layer: Number(match[2]), index: Number(match[3]) };
+        const match = /^L(\d+)\/(mlp|Q)(\d+)$/u.exec(probe)!;
+        const unit = { kind: match[2] === "mlp" ? "mlp" as const : "head" as const, layer: Number(match[1]), index: Number(match[3]) };
         units.set(probe, (await runtime.unitGates(new Map([[probe, { unit, scale: gate.scale }]]))).get(probe)!);
       }
       return { program: core.Program.fromJson(entry.program_json), gates: { units } };
@@ -256,9 +256,9 @@ export async function parity(base: string, options: { prefillChunk: number; cont
       const units = new Map<string, UnitGatePort>();
       const nativeBound: string[] = [];
       for (const [probe, gate] of Object.entries(entry.unit_gates)) {
-        const match = /^(neuron|head)\/L(\d+)[nh](\d+)$/u.exec(probe);
+        const match = /^L(\d+)\/(mlp|Q)(\d+)$/u.exec(probe);
         if (match === null) throw new Error(`unparsed unit gate ${probe}`);
-        const unit = { kind: match[1] as "neuron" | "head", layer: Number(match[2]), index: Number(match[3]) };
+        const unit = { kind: match[2] === "mlp" ? "mlp" as const : "head" as const, layer: Number(match[1]), index: Number(match[3]) };
         try {
           units.set(probe, (await runtime.unitGates(new Map([[probe, { unit, scale: gate.scale }]]))).get(probe)!);
         } catch (error) {
@@ -789,7 +789,7 @@ export async function units(base: string, options: { prefillChunk: number; conte
     // Static reads.
     const s = unitsReference.static;
     const staticUnits = await fetchF32(`${base}/units-static-units.bin`);
-    const unit = [{ kind: "neuron" as const, layer: s.layer, index: s.neuron }];
+    const unit = [{ kind: "mlp" as const, layer: s.layer, index: s.neuron }];
     const head = [{ kind: "head" as const, layer: s.layer, index: s.head }];
     let at = 0;
     const next = (n: number) => staticUnits.subarray(at, (at += n));
@@ -1254,11 +1254,11 @@ export async function unitReadings(base: string, options: { prefillChunk: number
 
     // The units: each probe's tap and scale as the compiler serves them, raw firing through
     // drowse-core's UnitGate at scale 1.
-    const unitProbes = new Map<string, { unit: { kind: "neuron" | "head"; layer: number; index: number }; scale: ReturnType<typeof unitTapScale> }>();
+    const unitProbes = new Map<string, { unit: { kind: "mlp" | "head"; layer: number; index: number }; scale: ReturnType<typeof unitTapScale> }>();
     const scaleDiff: Record<string, number> = {};
     for (const [name, selector] of Object.entries(reference.unit_probes)) {
-      const match = /^(neuron|head)\/L(\d+)[nh](\d+)$/u.exec(selector)!;
-      const unit = { kind: match[1] as "neuron" | "head", layer: Number(match[2]), index: Number(match[3]) };
+      const match = /^L(\d+)\/(mlp|Q)(\d+)$/u.exec(selector)!;
+      const unit = { kind: match[2] === "mlp" ? "mlp" as const : "head" as const, layer: Number(match[1]), index: Number(match[3]) };
       const scale = unitTapScale(unitSource.scales!, unitSource.spec!, unit);
       unitProbes.set(name, { unit, scale });
       const values = typeof scale.value === "number" ? [scale.value] : [...scale.value];

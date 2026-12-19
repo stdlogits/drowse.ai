@@ -1,4 +1,4 @@
-// Unit atoms (`neuron/…`, `head/…`) and `slens/` atoms for steering on melatonin: the compiler's
+// Unit atoms (`L8/mlp344`, `L20/Q17`) and `slens/` atoms for steering on melatonin: the compiler's
 // unit program source, read off the core pack's neutral unit statistics, the S-lens pack and the
 // model melatonin holds.
 //
@@ -16,7 +16,7 @@
 import type { MelatoninModel } from "@stdlogits/melatonin";
 import type { SteeringExpression } from "../steeringExpression";
 import { UnsupportedBlockError } from "../modelBackend";
-import { parseUnit } from "../units/unitReader";
+import { namesMlpNeuron, parseUnit } from "../units/unitReader";
 import { readingScales } from "../units/scales";
 import { centreDigest } from "../units/probeDigest";
 import type { BrowserUnitProgramSource, UnitDims } from "../units/unitProgram";
@@ -115,8 +115,8 @@ export async function melatoninUnitSource(
             await prepareSlens(atom.concept);
             continue;
           }
-          if (atom.namespace !== "neuron" || term.ablation || dims === null || refusal !== null) continue;
-          const ref = parseUnit(`neuron/${atom.concept}`, dims, layerCount);
+          if (!namesMlpNeuron(atom) || term.ablation || dims === null || refusal !== null) continue;
+          const ref = parseUnit(`${atom.namespace}/${atom.concept}`, dims, layerCount);
           const key = `${ref.layer}:${ref.index}`;
           if (!writes.has(key)) writes.set(key, await write(ref.layer, ref.index));
         }

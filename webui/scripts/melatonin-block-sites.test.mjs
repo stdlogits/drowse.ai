@@ -412,7 +412,7 @@ try {
   // session's state slot back as B1's peaks (value, row, rank |value|; a unit no row reached
   // reads row −1, rank −1), traces and population, as the wire's own decoder reads it.
   const scaleData = Float32Array.from({ length: L * (2 * F + H) }, (_, i) => 0.5 + Math.abs(value(i + 100)));
-  const traces = [{ kind: "neuron", layer: 1, index: 2 }, { kind: "head", layer: 0, index: 1 }];
+  const traces = [{ kind: "mlp", layer: 1, index: 2 }, { kind: "head", layer: 0, index: 1 }];
   const activityOf = (scales) => ({ spans: [{ firstRow: 0, rows: 3, firstPosition: 1 }], rowCount: 3, scales, traces, populationRow: 1 });
   /** The reducers' wire for the test's plan, and a state slot holding a peak for every unit but
    *  the last neuron and head of each layer. */
@@ -461,8 +461,8 @@ try {
     const got = result.activity.state.data;
     const decoded = wire.decode(state, 32);
     for (const peak of decoded.top) {
-      const base = peak.layer * 3 * (F + H) + (peak.kind === "neuron" ? 0 : 3 * F);
-      const width = peak.kind === "neuron" ? F : H;
+      const base = peak.layer * 3 * (F + H) + (peak.kind === "mlp" ? 0 : 3 * F);
+      const width = peak.kind === "mlp" ? F : H;
       assert.equal(got[base + peak.index], Math.fround(peak.peak), peak.unit);
       assert.equal(got[base + width + peak.index], peak.raw_index, peak.unit);
       assert.equal(got[base + 2 * width + peak.index], Math.abs(Math.fround(peak.peak)), peak.unit);
@@ -497,11 +497,11 @@ try {
     const composer = new core.Composer(2, { 0: [0, 0, 0, 0], 1: [0, 0, 0, 0] }, factors.finish());
     composer.addVector("a", { 0: [1, 0, 0, 0], 1: [1, 0, 0, 0] }, 0.8, { control: { ...both, prompt: false } });
     composer.addVector("b", { 0: [0, 1, 0, 0], 1: [0, 1, 0, 0] }, 0.5, {
-      control: { ...both, gate: { probe: "neuron/L1n0", op: ">=", threshold: 0.5 } },
+      control: { ...both, gate: { probe: "L1/mlp0", op: ">=", threshold: 0.5 } },
     });
     const program = composer.finish();
-    const gate = new core.UnitGate("neuron", [1, 1]);
-    const replayProgram = blockSites.melatoninReplayProgram({ program, gates: { units: new Map([["neuron/L1n0", gate]]) } });
+    const gate = new core.UnitGate("mlp", [1, 1]);
+    const replayProgram = blockSites.melatoninReplayProgram({ program, gates: { units: new Map([["L1/mlp0", gate]]) } });
     assert.equal(replayProgram.controls.length, 3);
     model.forwards.length = 0;
     const replay = await sites.openReplay({ program: replayProgram, anatomyPosition: 3, activity: null, patternLayers: null, tokenCount: 5 });
@@ -568,7 +568,7 @@ try {
   // head's write (γ_ao ⊙ W_O columns, [d, hd]) and its gram, the write scores and the neurons'
   // contributions through melatonin's write dots.
   {
-    const unit = [{ kind: "neuron", layer: 1, index: 2 }];
+    const unit = [{ kind: "mlp", layer: 1, index: 2 }];
     const weights = await model.neuronWeights(1, [2]);
     const mo = (await model.normWeights("blocks.1.mlp.post_norm")).weight;
     near((await sites.unitWeightRows("neuron_write", unit)).data, Array.from({ length: D }, (_, i) => mo[i] * weights.down[i]));
@@ -787,7 +787,7 @@ try {
       near(taps.subarray(layer * nxLayout.stride + nxLayout.mid, layer * nxLayout.stride + nxLayout.mid + D), mid);
     }
 
-    const ref = { kind: "neuron", layer: 1, index: 2 };
+    const ref = { kind: "mlp", layer: 1, index: 2 };
     const down = Array.from({ length: D }, (_, i) => weight(3, 1, 2, i));
     near((await nxSites.unitWeightRows("neuron_write", [ref])).data, centred(down));
     const gmi = (await nx.normWeights("blocks.1.ln2")).weight;

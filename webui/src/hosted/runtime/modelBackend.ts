@@ -372,7 +372,7 @@ export interface BlockSitesActivitySpan {
 }
 
 /** A unit the block sites read: an MLP neuron or an attention head. */
-export type UnitKind = "neuron" | "head";
+export type UnitKind = "mlp" | "head";
 
 export interface BlockSitesUnitRef {
   readonly kind: UnitKind;

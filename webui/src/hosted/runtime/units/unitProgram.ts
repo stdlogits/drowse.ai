@@ -30,7 +30,7 @@ export interface BrowserUnitProgramSource {
    *  `LensInstrument.probe_hash`): the S lens identity, the centring out means' digest at the
    *  probe's layers, the token mask's digest. Null until a `slens/` atom or probe was prepared. */
   slensIdentity(layers: readonly number[]): { lens: string; centre: string; mask: string } | null;
-  /** Reads off the device what a parsed expression's `neuron/` pushes and `slens/` atoms and
+  /** Reads off the device what a parsed expression's MLP neuron pushes and `slens/` atoms and
    *  gates need, so the synchronous compile finds them (`neuronWrite`, `slensAtom`). The compiler
    *  parses it, against the manifolds it resolves bare atoms with. */
   prepare(expression: SteeringExpression): Promise<void>;
@@ -56,7 +56,7 @@ export function unitMean(source: BrowserUnitProgramSource, ref: UnitRef): number
     });
   }
   checkUnit(ref, spec, source.layerCount);
-  if (ref.kind === "neuron") return stats.neuronMean[ref.layer * spec.dFF + ref.index];
+  if (ref.kind === "mlp") return stats.neuronMean[ref.layer * spec.dFF + ref.index];
   const at = (ref.layer * spec.nHeads + ref.index) * spec.headDim;
   return stats.headMean.slice(at, at + spec.headDim);
 }
@@ -73,7 +73,7 @@ export interface UnitTapScale {
 /** The soft, floored scale a tap of `ref` divides by (`[+, −]` for a neuron). */
 export function unitTapScale(scales: UnitScales, spec: Pick<BlockSpec, "dFF" | "nHeads">, ref: UnitRef): UnitTapScale {
   const round = (x: number) => Math.round(x * 1e6) / 1e6;
-  if (ref.kind === "neuron") {
+  if (ref.kind === "mlp") {
     const plus = (ref.layer * 2) * spec.dFF + ref.index;
     const minus = (ref.layer * 2 + 1) * spec.dFF + ref.index;
     return {

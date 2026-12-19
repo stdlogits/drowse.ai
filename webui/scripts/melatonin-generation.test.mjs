@@ -239,15 +239,15 @@ try {
     const composer = new core.Composer(2, { 0: [0, 0, 0, 0], 1: [0, 0, 0, 0] }, factors.finish());
     composer.addVector("a", { 0: [1, 0, 0, 0], 1: [1, 0, 0, 0] }, 0.8, { control: { ...both, prompt: false } });
     composer.addVector("b", { 0: [0, 1, 0, 0], 1: [0, 1, 0, 0] }, 0.5, {
-      control: { ...both, gate: { probe: "neuron/L1n0", op: ">=", threshold: 0.5 } },
+      control: { ...both, gate: { probe: "L1/mlp0", op: ">=", threshold: 0.5 } },
     });
     const program = composer.finish();
-    const gate = new core.UnitGate("neuron", [1, 1]);
+    const gate = new core.UnitGate("mlp", [1, 1]);
     // The neuron reads 1, 0, 1, 1, 0 … on successive forwards (prefill is forward 0).
     const units = [1, 0, 1, 1, 0, 0, 0, 0];
     const model = new ScriptedModel({ next: (step) => (step < 4 ? 1 : EOS), unit: (forward) => units[forward] });
     const engine = engineFor(model, PreparedSteering, { chunk: 8 });
-    const compiled = { program, gates: { units: new Map([["neuron/L1n0", gate]]) } };
+    const compiled = { program, gates: { units: new Map([["L1/mlp0", gate]]) } };
     const { tokens } = await run(streamMelatoninGeneration, engine, {
       input: { kind: "raw", prompt: "ab" },
       sampling: greedy,
@@ -262,7 +262,7 @@ try {
     // prefill's last row alone (2: that row samples the first token) and on every decode step
     // after, "b"'s fires iff the last forward read ≥ 0.5 (prefill opens no gate).
     assert.equal(program.controls.length, 3);
-    assert.equal(program.controls[2].gate.probe, "neuron/L1n0");
+    assert.equal(program.controls[2].gate.probe, "L1/mlp0");
     assert.deepEqual(records.map((record) => record.endsPrompt), [true, false, false, false, false]);
     const expected = [1, 0, 1, 1, 0].map((_, index) => index === 0
       ? [1, 2, 0]
@@ -301,16 +301,16 @@ try {
     const composer = new core.Composer(2, { 0: [0, 0, 0, 0], 1: [0, 0, 0, 0] }, factors.finish());
     composer.addVector("a", { 0: [1, 0, 0, 0], 1: [1, 0, 0, 0] }, 0.8, { control: both });
     composer.addVector("b", { 0: [0, 1, 0, 0], 1: [0, 1, 0, 0] }, 0.5, {
-      control: { ...both, gate: { probe: "neuron/L1n0", op: ">=", threshold: 0.5 } },
+      control: { ...both, gate: { probe: "L1/mlp0", op: ">=", threshold: 0.5 } },
     });
     const program = composer.finish();
-    const gate = new core.UnitGate("neuron", [1, 1]);
+    const gate = new core.UnitGate("mlp", [1, 1]);
     const model = new ScriptedModel({ next: (step) => (step < 3 ? 1 : EOS), unit: () => 1 });
     const engine = engineFor(model, PreparedSteering, { chunk: 4 });
     const { tokens } = await run(streamMelatoninGeneration, engine, {
       input: { kind: "raw", prompt: "abcabc" },
       sampling: greedy,
-      hookProgram: { program, gates: { units: new Map([["neuron/L1n0", gate]]) } },
+      hookProgram: { program, gates: { units: new Map([["L1/mlp0", gate]]) } },
       position_spans: [[1, 3], [7, 8]],
     });
     assert.equal(tokens.length, 3);

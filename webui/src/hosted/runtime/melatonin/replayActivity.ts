@@ -49,6 +49,8 @@ export function activityPlan(input: ActivityPlanInput): ActivityPlan {
         neuronScaleMinus: input.scales.subarray(base + scales.negative, base + scales.negative + F),
         headScale: input.scales.subarray(base + scales.head, base + scales.head + H),
         headGrams: input.grams.subarray(layer * gramStride, (layer + 1) * gramStride),
+        // The browser's block sites describe softmax attention only: no layer is a Gated DeltaNet's.
+        deltanet: false,
       };
     }),
     rowCount: request.rowCount,

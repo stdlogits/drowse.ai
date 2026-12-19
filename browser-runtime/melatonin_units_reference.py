@@ -397,7 +397,7 @@ def main() -> None:
     for word in words:
         session._roster.attach(f"slens/{word}", as_name=word)
     unit_layer = n_layers // 2
-    unit_probes = {"nrn": f"neuron/L{unit_layer}n7", "hd": f"head/L{unit_layer}h1"}
+    unit_probes = {"nrn": f"L{unit_layer}/mlp7", "hd": f"L{unit_layer}/Q1"}
     for probe_name, selector in unit_probes.items():
         session._roster.attach(selector, as_name=probe_name)
     session.units.set_live(True)
@@ -409,8 +409,7 @@ def main() -> None:
     scales = runtime.scales(stats=runtime.stats())
     unit_scales = {}
     for probe_name, selector in unit_probes.items():
-        namespace, _, text = selector.partition("/")
-        ref = runtime.check(parse_unit_ref(namespace, text))
+        ref = runtime.check(parse_unit_ref(selector))
         unit_scales[probe_name] = [float(v) for v in UnitsInstrument._scale(scales, ref).float().reshape(-1).tolist()]
     instrument = session.lens
     slens_probes = {word: int(instrument.probes[word]["token_id"]) for word in words}

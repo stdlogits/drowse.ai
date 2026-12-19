@@ -105,7 +105,7 @@ function scriptedCompiler(core) {
       composer.addVector("x", { 0: Float32Array.from([1, 0, 0, 0]) }, 0.5, {});
       const steering = {
         program: composer.finish(),
-        unitGates: new Map([["neuron/L1n0", { unit: { kind: "neuron", layer: 1, index: 0 }, scale: [1, 1] }]]),
+        unitGates: new Map([["L1/mlp0", { unit: { kind: "mlp", layer: 1, index: 0 }, scale: [1, 1] }]]),
         residualGates: new Map(),
         activeRole: null,
         steeringExpression: expression.replace(/\s+/gu, " ").trim(),
@@ -183,10 +183,10 @@ try {
   assert.ok(compiler.compiled.includes("0.5  x"));
   // The device reads a compile needs come first: jlens/ directions and neuron/ writes.
   assert.deepEqual(compiler.prepared.slice(0, 2), [["jlens", "0.5  x"], ["units", "0.5  x"]]);
-  assert.deepEqual(runtime.boundGates, [["neuron/L1n0"]]);
+  assert.deepEqual(runtime.boundGates, [["L1/mlp0"]]);
   assert.equal(runtime.prepared.length, 1);
   assert.equal(runtime.prepared[0].steeringExpression, "0.5 x");
-  assert.ok(runtime.prepared[0].gates.units.has("neuron/L1n0"));
+  assert.ok(runtime.prepared[0].gates.units.has("L1/mlp0"));
   const tree = await backend.request(service("tree", "get"), () => {}, new AbortController().signal);
   assert.equal(tree.nodes.at(-1).text, "ab");
   assert.equal(tree.nodes.at(-1).recipe.steering, "0.5 x");
@@ -196,7 +196,7 @@ try {
     { type: "submit", text: "again", authored_role: "user", generated_role: "assistant", steering: "0.5  x", sampling: { temperature: 0, max_tokens: 8 } },
     () => {},
   );
-  assert.deepEqual(runtime.boundGates, [["neuron/L1n0"]]);
+  assert.deepEqual(runtime.boundGates, [["L1/mlp0"]]);
 
   // An unsteered submit prepares nothing.
   const preparedBefore = runtime.prepared.length;
@@ -244,7 +244,7 @@ try {
           { system: "Answer in one short paragraph.", messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "ok" }] },
         ]);
         const capture = await context.runtime.capturePreparedRow(prepared);
-        const steering = await context.compileSteering("0.5 a@when:neuron/L1n0>0.1");
+        const steering = await context.compileSteering("0.5 a@when:L1/mlp0>0.1");
         seen.push({ capture: [...capture.values], ids: await context.runtime.tokenizeText("ab"), gates: [...steering.gates.units.keys()] });
         return { fitted: context.request.method };
       },
@@ -255,7 +255,7 @@ try {
     await fitting.load(loadRequest());
     assert.deepEqual(await fitting.request(service("manifolds", "fit", []), () => {}, new AbortController().signal), { fitted: "fit" });
     assert.deepEqual(seen, [
-      { capture: [2, 0], ids: fitRuntime.tokenize("ab"), gates: ["neuron/L1n0"] },
+      { capture: [2, 0], ids: fitRuntime.tokenize("ab"), gates: ["L1/mlp0"] },
       { refreshed: "fit" },
     ]);
     await fitting.unload();
@@ -358,11 +358,11 @@ try {
   const gemmaUnits = await melatoninUnitSource(unitModel("gemma3_text", ["blocks.1.mlp.post_norm"]), { statistics: async () => unitStats });
   assert.deepEqual(gemmaUnits.spec, { dFF: 5, nHeads: 3, headDim: 4 });
   assert.equal(gemmaUnits.refusal, null);
-  await gemmaUnits.prepare(parseSteeringExpression("0.5 neuron/L1n4 + !neuron/L0n1", { manifolds: [] }));
+  await gemmaUnits.prepare(parseSteeringExpression("0.5 L1/mlp4 + !L0/mlp1", { manifolds: [] }));
   assert.deepEqual([...gemmaUnits.neuronWrite(1, 4)], [12, 4, 16]);
   assert.equal(gemmaUnits.neuronWrite(0, 1), null);
   const gptUnits = await melatoninUnitSource(unitModel("gpt2", []), { statistics: async () => unitStats });
-  await gptUnits.prepare(parseSteeringExpression("1 neuron/L0n0", { manifolds: [] }));
+  await gptUnits.prepare(parseSteeringExpression("1 L0/mlp0", { manifolds: [] }));
   assert.deepEqual([...gptUnits.neuronWrite(0, 0)], [-2, -1, 3]);
   await assert.rejects(gemmaUnits.prepare(parseSteeringExpression("1 slens/sea", { manifolds: [] })), (error) => error.code === "UnsupportedBlockError");
   const noUnits = await melatoninUnitSource(unitModel("qwen3", []), { statistics: async () => ({ statistics: null, absent: "no unit statistics here" }) });

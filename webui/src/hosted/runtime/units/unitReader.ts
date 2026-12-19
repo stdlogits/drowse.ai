@@ -5,8 +5,8 @@
 import type { SerializedMahalanobisWhitener } from "../../fitting/workerContracts";
 import { f32Tensor, i32Tensor, UNIT_VOCAB_ROWS, type BlockSitesLensLayer } from "../modelBackend";
 import type { BlockSpec } from "./blockSpec";
-import { UNIT_LETTERS, UNIT_NOUNS, type UnitKind } from "@stdlogits/drowse/webui/lib/unitTerms";
-import { isGrammarError, parseUnitRef, resolveLayerSelector, UNIT_NAMESPACES, type LayerSelector } from "../steeringExpression";
+import { UNIT_NOUNS, type UnitKind } from "@stdlogits/drowse/webui/lib/unitTerms";
+import { isGrammarError, isUnitNamespace, parseUnitRef, resolveLayerSelector, type LayerSelector } from "../steeringExpression";
 import { copyScore, solve } from "./linalg";
 import {
   holds,
@@ -95,62 +95,78 @@ export interface UnitsArtifacts {
   whitener(layer: number): Promise<SerializedMahalanobisWhitener | null>;
 }
 
-/** A unit the browser runtime serves: an MLP neuron or an attention head, the kinds its block
- *  sites tap, ablate and push (`UnitKind`) and its reads read. */
+/** A unit the browser runtime serves: an MLP neuron or an attention layer's Q head, the kinds
+ *  its block sites tap, ablate and push (`UnitKind`) and its reads read. Its block sites describe
+ *  softmax attention only, so a served head is never a Gated DeltaNet's V head. */
 export interface UnitRef {
-  readonly kind: "neuron" | "head";
+  readonly kind: "mlp" | "head";
   readonly layer: number;
   readonly index: number;
 }
 
-/** Where drowse's unit kinds meet the browser's: any `UnitKind` (drowse also names attention
- *  neurons, query neurons and experts) narrowed to a served `UnitRef`. A kind the browser cannot
- *  read or steer yet is refused as an unavailable unit, as native refuses a unit its runtime does
- *  not tap (`UnitsUnavailableError`, 422). */
+/** Each kind's id token in a unit's name (`L8/mlp344`, `L20/Q17`, `L24/MLP17`); a head's is
+ *  `Q`, or `V` on a Gated DeltaNet layer. */
+const UNIT_TOKENS: Readonly<Record<UnitKind, string>> = { mlp: "mlp", head: "Q", ov: "ov", qk: "qk", expert: "MLP" };
+
+/** Where drowse's unit kinds meet the browser's: any `UnitKind` (drowse also names OV and QK
+ *  neurons and experts) narrowed to a served `UnitRef`. A kind the browser cannot read or steer
+ *  yet is refused as an unavailable unit, as native refuses a unit its runtime does not tap
+ *  (`UnitsUnavailableError`, 422). */
 export function servedUnit(ref: { readonly kind: UnitKind; readonly layer: number; readonly index: number }): UnitRef {
-  if (ref.kind === "neuron" || ref.kind === "head") return { kind: ref.kind, layer: ref.layer, index: ref.index };
+  if (ref.kind === "mlp" || ref.kind === "head") return { kind: ref.kind, layer: ref.layer, index: ref.index };
   throw Object.assign(
     new Error(
-      `${ref.kind}/L${ref.layer}${UNIT_LETTERS[ref.kind]}${ref.index}: the browser runtime reads and steers MLP ` +
+      `L${ref.layer}/${UNIT_TOKENS[ref.kind]}${ref.index}: the browser runtime reads and steers MLP ` +
         `neurons and attention heads; ${UNIT_NOUNS[ref.kind]}s are not available in it yet`,
     ),
     { name: "UnitsUnavailableError", code: "UnitsUnavailableError", status: 422, recoverable: true },
   );
 }
 
+/** A served unit's name, as neuron-lens.com addresses it: `L8/mlp344`, `L20/Q17`. */
 export function unitName(ref: UnitRef): string {
-  return ref.kind === "neuron" ? `neuron/L${ref.layer}n${ref.index}` : `head/L${ref.layer}h${ref.index}`;
+  return `L${ref.layer}/${UNIT_TOKENS[ref.kind]}${ref.index}`;
 }
 
 /** Native `UnitReader._parse`: `parse_unit_ref` (the core's, every kind; its text refusals 400),
- *  then a served kind (`servedUnit`) inside the model (`runtime.check`, 400). */
+ *  then a served kind (`servedUnit`) inside the model (`runtime.check`, 400). Every layer the
+ *  browser serves units on is an attention layer, so a V head is refused as native refuses one
+ *  on an attention layer. */
 export function parseUnit(unit: string, spec: Pick<BlockSpec, "dFF" | "nHeads">, nLayers: number): UnitRef {
-  const slash = unit.indexOf("/");
-  const namespace = unit.slice(0, slash);
-  if (slash < 0 || !UNIT_NAMESPACES.has(namespace)) {
-    throw new UnitRequestError(
-      "RequestError",
-      "a unit is neuron/L<layer>n<index>, head/L<layer>h<index>, attn/L<layer>a<index>, " +
-        `query/L<layer>q<index> or expert/L<layer>e<index>, got ${pyRepr(unit)}`,
-    );
-  }
-  let parsed: { namespace: string; layer: number; index: number };
+  let parsed: { kind: UnitKind; layer: number; index: number; deltanet: boolean; name: string };
   try {
-    parsed = parseUnitRef(namespace, unit.slice(slash + 1));
+    parsed = parseUnitRef(unit);
   } catch (error) {
     if (isGrammarError(error, "UnitRefError")) throw new UnitRequestError("UnitRefError", error.message);
     throw error;
   }
-  return checkUnit(servedUnit({ kind: parsed.namespace as UnitKind, layer: parsed.layer, index: parsed.index }), spec, nLayers);
+  const ref = checkUnit(servedUnit(parsed), spec, nLayers);
+  if (parsed.deltanet) {
+    throw new UnitRequestError(
+      "UnitIndexError",
+      `${parsed.name}: layer ${ref.layer} is an attention layer, whose heads are Q heads (${unitName(ref)})`,
+    );
+  }
+  return ref;
 }
+
+/** Whether a steering atom names an MLP neuron (`L8/mlp344`), whose push needs its write read
+ *  off the device before the synchronous compile. */
+export function namesMlpNeuron(atom: { readonly namespace: string | null; readonly concept: string }): boolean {
+  return atom.namespace !== null && isUnitNamespace(atom.namespace) && /^mlp[0-9]+$/u.test(atom.concept);
+}
+
+/** Native `_NOUNS`: what `runtime.check` calls a served kind. */
+const CHECK_NOUNS: Readonly<Record<UnitRef["kind"], string>> = { mlp: "MLP neuron", head: "head" };
 
 export function checkUnit(ref: UnitRef, spec: Pick<BlockSpec, "dFF" | "nHeads">, nLayers: number): UnitRef {
   if (!(ref.layer >= 0 && ref.layer < nLayers)) {
     throw new UnitRequestError("UnitIndexError", `layer ${ref.layer} is outside the model (${nLayers} blocks, 0..${nLayers - 1})`);
   }
-  const count = ref.kind === "neuron" ? spec.dFF : spec.nHeads;
+  const count = ref.kind === "mlp" ? spec.dFF : spec.nHeads;
+  const noun = CHECK_NOUNS[ref.kind];
   if (!(ref.index >= 0 && ref.index < count)) {
-    throw new UnitRequestError("UnitIndexError", `${ref.kind} ${ref.index} is outside block ${ref.layer} (${count} ${ref.kind}s, 0..${count - 1})`);
+    throw new UnitRequestError("UnitIndexError", `${noun} ${ref.index} is outside block ${ref.layer} (${count} ${noun}s, 0..${count - 1})`);
   }
   return ref;
 }
@@ -359,7 +375,7 @@ export class UnitReader {
     k = this.checkK(k);
     checkUnit(ref, this.spec, this.nLayers);
     const d = this.d;
-    const units = [{ kind: "neuron" as const, layer: ref.layer, index: ref.index }];
+    const units = [{ kind: "mlp" as const, layer: ref.layer, index: ref.index }];
     const w = (await this.context.backend.unitWeightRows("neuron_write", units)).data;
     const ab = (await this.context.backend.unitWeightRows("neuron_read", units)).data;
     const plus = Float32Array.from({ length: d }, (_, i) => ab[i] + ab[d + i]);
@@ -398,7 +414,7 @@ export class UnitReader {
     const stats = this.artifacts.statistics;
     return {
       unit: unitName(ref),
-      kind: "neuron",
+      kind: "mlp",
       layer: ref.layer,
       index: ref.index,
       depth: round6(layerDepth(ref.layer, this.nLayers)),
@@ -820,7 +836,7 @@ export class UnitReader {
   // -------------------------------------------------------------------- read
   async read(unit: string, k = 8, hideHubs = false): Promise<Record<string, unknown>> {
     const ref = parseUnit(unit, this.spec, this.nLayers);
-    return ref.kind === "neuron" ? this.neuron(ref, k, hideHubs) : this.head(ref, k, hideHubs);
+    return ref.kind === "mlp" ? this.neuron(ref, k, hideHubs) : this.head(ref, k, hideHubs);
   }
 
   // --------------------------------------------------------------------- top
@@ -858,7 +874,7 @@ export class UnitReader {
       token: (await this.context.tokenTexts([tokenId]))[0],
       by,
       hits: candidates.slice(0, k).map((row) => ({
-        unit: `neuron/L${row.layer}n${row.index}`,
+        unit: unitName({ kind: "mlp", layer: row.layer, index: row.index }),
         layer: row.layer,
         index: row.index,
         pole: row.pole === 0 ? "+" : "-",
@@ -1053,7 +1069,7 @@ export class UnitReader {
       rows[String(layer)] = {
         share: round6(share),
         neurons: atoms.map(({ index, coeff }) => ({
-          unit: `neuron/L${layer}n${index}`,
+          unit: unitName({ kind: "mlp", layer, index }),
           index,
           pole: coeff > 0 ? "+" : "-",
           coeff: round6(coeff),
@@ -1108,7 +1124,7 @@ export class UnitReader {
       }
       if (!(bestScore > 0)) break;
       selected.push(best);
-      const write = (await this.context.backend.unitWeightRows("neuron_write", [{ kind: "neuron", layer, index: best }])).data;
+      const write = (await this.context.backend.unitWeightRows("neuron_write", [{ kind: "mlp", layer, index: best }])).data;
       atoms.push(whitenRows(whitener, write, 1));
       // The k×k normal equations in fp64 with a ridge relative to the Gram's scale (native
       // `_solve_tiny`): nearly collinear atoms mis-fit in fp32.

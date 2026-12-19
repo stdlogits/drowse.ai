@@ -102,6 +102,50 @@ try {
   assert.deepEqual(final.files.saklas, []);
   assert.deepEqual(final.files.unrelated, ["private.txt"]);
 
+  // drowse 6.2.1's unit names: a saved chat and a loom session from before it name units the old
+  // way; each store's upgrade renames them once in the snapshot and the tree, and nothing else.
+  const units = await (await browser.newContext()).newPage();
+  await units.goto(server.resolvedUrls.local[0]);
+  const upgraded = await units.evaluate(async (dashboard) => {
+    async function seed(name, version, store, keyPath, record) {
+      const database = await new Promise((resolve, reject) => {
+        const request = indexedDB.open(name, version);
+        request.onupgradeneeded = () => request.result.createObjectStore(store, { keyPath });
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      await new Promise((resolve, reject) => {
+        const transaction = database.transaction(store, "readwrite");
+        transaction.objectStore(store).put(record);
+        transaction.oncomplete = resolve;
+        transaction.onerror = () => reject(transaction.error);
+      });
+      database.close();
+    }
+    await seed("drowse-saved-conversations", 1, "conversations", "id", {
+      id: "unit-chat", name: "about neuron/L1n2",
+      snapshot: { steerRack: [{ name: "neuron/L8n344", mode: "unit", ablate: false, alpha: 0.3 }], readOnlyRecipe: null },
+    });
+    await seed("drowse-hosted-sessions", 2, "sessions", "modelVariantId", {
+      modelVariantId: "unit-model", settings: { system_prompt: "neuron/L1n2" },
+      tree: { nodes: [{ steering: "0.3 neuron/L8n344 + !head/L2h1" }] },
+    });
+    const { BrowserSavedConversationStore } = await import(`${dashboard}/lib/conversationLibrary.ts`);
+    const { BrowserSessionStateStore } = await import(`${dashboard}/lib/sessionPersistence.ts`);
+    const chats = new BrowserSavedConversationStore();
+    const sessions = new BrowserSessionStateStore();
+    await chats.initialize();
+    await sessions.initialize();
+    const result = { chat: await chats.read("unit-chat"), session: await sessions.read("unit-model") };
+    chats.close?.();
+    sessions.close();
+    return result;
+  }, dashboard);
+  assert.equal(upgraded.chat.name, "about neuron/L1n2");
+  assert.deepEqual(upgraded.chat.snapshot.steerRack, [{ name: "L8/mlp344", mode: "unit", ablate: false, alpha: 0.3 }]);
+  assert.equal(upgraded.session.settings.system_prompt, "neuron/L1n2");
+  assert.deepEqual(upgraded.session.tree, { nodes: [{ steering: "0.3 L8/mlp344 + !L2/Q1" }] });
+
   // The one-time cleanup in a fresh profile that holds the retired engine's storage and the signed
   // catalog's database beside the app's.
   const retirement = await (await browser.newContext()).newPage();

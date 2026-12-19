@@ -15,8 +15,17 @@ const core = await loadDrowseCore();
 const constants = core.constants();
 /** Namespaces that name instruments rather than fitted manifolds (`naming.RESERVED_NAMESPACES`). */
 export const RESERVED_NAMESPACES: ReadonlySet<string> = new Set(constants.RESERVED_NAMESPACES);
-/** The reserved namespaces whose names are model units (`naming.UNIT_NAMESPACES`). */
-export const UNIT_NAMESPACES: ReadonlySet<string> = new Set(constants.UNIT_NAMESPACES);
+
+/** `naming.is_unit_namespace`: a unit's layer, `L<digits>` (`L8` of `L8/mlp344`). */
+export function isUnitNamespace(namespace: string): boolean {
+  return /^L[0-9]+$/u.test(namespace);
+}
+
+/** `naming.is_reserved_namespace`: atoms under it name instrument units, one of
+ *  {@link RESERVED_NAMESPACES} or a unit's layer. */
+export function isReservedNamespace(namespace: string): boolean {
+  return RESERVED_NAMESPACES.has(namespace) || isUnitNamespace(namespace);
+}
 
 export type { LayerScope };
 export type SteeringIr = Steering;
@@ -29,7 +38,7 @@ export type SteeringPhase =
 export interface SteeringProbeGate { probe: string; operator: SteeringComparisonOperator; threshold: number }
 /** A term's window and optional probe gate; `null` is `@both` without a gate. */
 export interface SteeringTrigger { phase: SteeringPhase; gate: SteeringProbeGate | null }
-/** An atom of a folded key: the name canonical as the IR keys it (`L8n344`, `calm.anxious`). */
+/** An atom of a folded key: the name canonical as the IR keys it (`L8/mlp344`, `calm.anxious`). */
 export interface SteeringAtom { namespace: string | null; concept: string; variant: string }
 export interface SteeringSelector {
   base: SteeringAtom;
@@ -135,7 +144,7 @@ function atomOf(reference: string): SteeringAtom {
   const slash = reference.indexOf("/");
   const namespace = slash < 0 ? null : reference.slice(0, slash);
   const name = slash < 0 ? reference : reference.slice(slash + 1);
-  const colon = namespace !== null && RESERVED_NAMESPACES.has(namespace) ? -1 : name.lastIndexOf(":");
+  const colon = namespace !== null && isReservedNamespace(namespace) ? -1 : name.lastIndexOf(":");
   return colon < 0
     ? { namespace, concept: name, variant: "raw" }
     : { namespace, concept: name.slice(0, colon), variant: name.slice(colon + 1) };
@@ -191,9 +200,9 @@ export function canonicalConceptName(concept: string): string {
   return grammar(() => core.canonicalConceptName(concept));
 }
 
-/** `naming.parse_unit_ref`: `{namespace, layer, index, name, qualified}` of any unit kind. */
-export function parseUnitRef(namespace: string, name: string): UnitRef {
-  return grammar(() => core.parseUnitRef(namespace, name));
+/** `naming.parse_unit_ref`: `{kind, layer, index, deltanet, name}` of a unit's name (`L8/mlp344`). */
+export function parseUnitRef(name: string): UnitRef {
+  return grammar(() => core.parseUnitRef(name));
 }
 
 /** `model/layers.py::parse_layer_selector`: indices in written order, a lower-cased mode, or null. */

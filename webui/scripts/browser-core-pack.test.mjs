@@ -2231,8 +2231,8 @@ try {
       error.code === "CORE_PACK_EXPRESSION_UNAVAILABLE" &&
       error.message === `${namespace}/ instrument atoms are not available in the browser runtime`;
     for (const [expression, namespace] of [
-      ["0.5 alert@when:neuron/L8n344>2", "neuron"],
-      ["0.5 alert@after&when:head/L3h2<=0.5", "head"],
+      ["0.5 alert@when:L8/mlp344>2", "L8"],
+      ["0.5 alert@after&when:L3/Q2<=0.5", "L3"],
     ]) {
       assert.throws(() => whitened.compileMelatonin(expression), unavailable(namespace), expression);
     }
@@ -2242,11 +2242,11 @@ try {
     for (const [expression, namespace] of [
       ["0.3 slens/#12", "slens"],
       ["0.3 slens/Owl", "slens"],
-      ["0.2 neuron/L8n344", "neuron"],
-      ["!head/L3h2", "head"],
-      ["0.2 attn/L3a2", "attn"],
-      ["!query/L3q2", "query"],
-      ["!expert/L3e2", "expert"],
+      ["0.2 L8/mlp344", "L8"],
+      ["!L3/Q2", "L3"],
+      ["0.2 L3/ov2", "L3"],
+      ["!L3/qk2", "L3"],
+      ["!L3/MLP2", "L3"],
     ]) {
       assert.throws(() => compiler.compileMelatonin(expression), unavailable(namespace), expression);
     }

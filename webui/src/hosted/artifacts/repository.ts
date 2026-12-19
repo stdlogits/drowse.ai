@@ -1,7 +1,7 @@
 import { Zip, ZipPassThrough } from "fflate";
 import { parseExactJson } from "./json";
 import { validateDrowseArchive } from "./drowseArchive";
-import { RESERVED_NAMESPACES } from "../runtime/steeringExpression";
+import { isReservedNamespace } from "../runtime/steeringExpression";
 import { randomUuid } from "../runtime/randomId";
 import { migrateLegacyDatabase, drowseStorageRoot } from "@stdlogits/drowse/webui/lib/brandMigration";
 import {
@@ -957,7 +957,7 @@ function validIdentity(value: unknown, root: "manifolds" | "templates"): value i
   if (typeof value !== "string") return false;
   const parts = value.split("/");
   return parts.length === 3 && parts[0] === root && NAME.test(parts[1]) && NAME.test(parts[2]) &&
-    (root !== "manifolds" || !RESERVED_NAMESPACES.has(parts[1]));
+    (root !== "manifolds" || !isReservedNamespace(parts[1]));
 }
 
 function validManifestPath(path: string): boolean {

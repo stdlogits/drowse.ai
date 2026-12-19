@@ -1498,7 +1498,7 @@ try {
     scope.send(request("unloaded-units", "request", {
       service: "instruments",
       method: "unitRead",
-      args: ["neuron/L8n344"],
+      args: ["L8/mlp344"],
     }));
     const refused = await response(scope, "unloaded-units");
     assert.equal(refused.ok, false);
@@ -1510,11 +1510,11 @@ try {
       assert.equal(typeof fixture.instruments[method], "function", `the fixture offers ${method}`);
     }
     assert.equal(contracts.unitReadsAvailable(fixture), true);
-    const neuron = await fixture.instruments.unitRead("neuron/L1n5", { k: 4 });
-    assert.equal(neuron.unit, "neuron/L1n5");
+    const neuron = await fixture.instruments.unitRead("L1/mlp5", { k: 4 });
+    assert.equal(neuron.unit, "L1/mlp5");
     assert.equal(neuron.poles.length, 2);
     assert.equal(neuron.poles[0].writes.s.tokens.length, 4);
-    const head = await fixture.instruments.unitRead("head/L1h3", { k: 3 });
+    const head = await fixture.instruments.unitRead("L1/Q3", { k: 3 });
     assert.equal(head.kind, "head");
     assert.equal(head.copies.r.unit, "own_token_z");
     const top = await fixture.instruments.unitTop("e", { by: "fires", k: 5 });
@@ -1522,8 +1522,8 @@ try {
     const found = await fixture.instruments.unitFind({ vector: Array.from({ length: 64 }, (_, i) => Math.sin(i)), layer: 2, k: 3 });
     assert.equal(found.layers["2"].neurons.length, 3);
     assert.equal((await fixture.instruments.unitCatalog()).available, false);
-    assert.deepEqual((await fixture.instruments.unitLabels(["neuron/L1n5"])).labels, []);
-    await assert.rejects(fixture.instruments.unitRead("neuron/L9n0"), { status: 400 });
+    assert.deepEqual((await fixture.instruments.unitLabels(["L1/mlp5"])).labels, []);
+    await assert.rejects(fixture.instruments.unitRead("L9/mlp0"), { status: 400 });
     await assert.rejects(fixture.instruments.sources("units"), { code: "INSTRUMENT_FAMILY_UNAVAILABLE" });
     await fixture.dispose();
     await client.dispose();
@@ -2386,10 +2386,10 @@ try {
     scope.send(request("fixture-unit-read", "request", {
       service: "instruments",
       method: "unitRead",
-      args: ["neuron/L1n5", { k: 4 }],
+      args: ["L1/mlp5", { k: 4 }],
     }));
     const read = (await response(scope, "fixture-unit-read")).result;
-    assert.equal(read.unit, "neuron/L1n5");
+    assert.equal(read.unit, "L1/mlp5");
     assert.equal(read.poles[0].writes.s.tokens.length, 4);
     scope.send(request("fixture-unit-top", "request", {
       service: "instruments",

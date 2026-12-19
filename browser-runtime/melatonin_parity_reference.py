@@ -102,16 +102,16 @@ CASES = [
     ("off", ""),
     ("vector", "4 a"),
     ("ablation", "!a + 0.5 !b"),
-    ("units", "!neuron/L1n3 + !head/L2h0"),
+    ("units", "!L1/mlp3 + !L2/Q0"),
     ("windows", "4 a@after:4 + 0.5 !b@first:3 + 2 c@prompt"),
-    ("gated", "4 a@when:neuron/L1n3>=0.05 + 0.5 !b@when:head/L1h1>0.5 + 2 c@after:4"),
+    ("gated", "4 a@when:L1/mlp3>=0.05 + 0.5 !b@when:L1/Q1>0.5 + 2 c@after:4"),
     # Units ablated under gates on their own taps: a tap reads the unit before the forward's
     # writes (drowse decision 12), so the gate sees the unablated activation.
-    ("self-gated", "!neuron/L1n3@when:neuron/L1n3>=0.05 + !head/L2h0@when:head/L2h0>0.5 + 4 a@after:2"),
+    ("self-gated", "!L1/mlp3@when:L1/mlp3>=0.05 + !L2/Q0@when:L2/Q0>0.5 + 4 a@after:2"),
     # Head gates only: a head ablated under another head's gate, and a push under a third. On a
     # Gemma 3 block the head's write reaches the residual through the post-attention norm, so the
     # gate's gram carries that norm's gain (native head_write_matrix; melatonin's normWeights).
-    ("head-gated", "!head/L2h0@when:head/L1h1>0.5 + 2 c@when:head/L2h1<=1"),
+    ("head-gated", "!L2/Q0@when:L1/Q1>0.5 + 2 c@when:L2/Q1<=1"),
     # The browser runs `vector`'s program under position spans covering the prompt only, which
     # fires exactly where `@prompt` does (native has no position spans).
     ("vector-prompt", "4 a@prompt"),
@@ -121,7 +121,7 @@ CASES = [
 #: executors). The write rides the wire as drowse-core's curved.wgsl `custom_wgsl` action.
 CURVED_CASES = [
     ("curved", "0.5 local/temp%hot"),
-    ("curved-gated", "0.5 local/temp%hot@when:neuron/L1n3>=0.1 + 0.3 a@response"),
+    ("curved-gated", "0.5 local/temp%hot@when:L1/mlp3>=0.1 + 0.3 a@response"),
 ]
 
 
@@ -236,23 +236,22 @@ def record_builder() -> None:
 def unit_gate_args(session, program) -> dict:
     """`drowse.generation.melatonin.unit_gates`, as constructor arguments."""
     from drowse.model.units import head_write_matrix
-    from drowse.naming import parse_unit_ref
+    from drowse.naming import is_unit_namespace, parse_unit_ref
     from drowse.units.instrument import UnitsInstrument
 
-    if not any(probe.partition("/")[0] in ("neuron", "attn", "head", "expert") for probe, _ in program.reads()):
+    if not any(is_unit_namespace(probe.partition("/")[0]) for probe, _ in program.reads()):
         return {}
     runtime = session.units.runtime
     stats = runtime.stats()
     scales = runtime.scales(stats=stats)
     out = {}
     for probe, _channels in program.reads():
-        namespace, _, text = probe.partition("/")
-        if namespace not in ("neuron", "attn", "head", "expert"):
+        if not is_unit_namespace(probe.partition("/")[0]):
             continue
-        ref = runtime.check(parse_unit_ref(namespace, text))
+        ref = runtime.check(parse_unit_ref(probe))
         values = [float(v) for v in UnitsInstrument._scale(scales, ref).float().reshape(-1).tolist()]
-        if namespace != "head":
-            out[probe] = {"kind": namespace, "scale": values, "gram": None, "norm": None}
+        if ref.kind != "head":
+            out[probe] = {"kind": ref.kind, "scale": values, "gram": None, "norm": None}
             continue
         lay = runtime.site(ref, stats=stats).anatomy
         with torch.no_grad():
@@ -590,7 +589,7 @@ def units_reference(session, model_dir: pathlib.Path, cases: list[dict]) -> dict
 
 
 #: The units the activity references trace, and the reply row whose population they return.
-ACTIVITY_TRACES = ("neuron/L1n3", "head/L1h1", "neuron/L2n5")
+ACTIVITY_TRACES = ("L1/mlp3", "L1/Q1", "L2/mlp5")
 ACTIVITY_POPULATION_ROW = 4
 
 

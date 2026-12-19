@@ -41,7 +41,7 @@ import {
   RESERVED_NAMESPACES,
   selectTermLayers,
   steeringParts,
-  UNIT_NAMESPACES,
+  isUnitNamespace,
   type LayerScope,
   type SteeringAtom,
   type SteeringManifoldEntry,
@@ -115,7 +115,7 @@ interface ResolvedInstrumentAtom {
   family: "sae" | "jlens" | "units" | "slens";
   directions: ReadonlyMap<number, Float32Array>;
   saeFeature: BrowserSaeFeature | null;
-  /** A `neuron/…` or `head/…` atom's unit (its push direction, if any, is `directions`). */
+  /** A unit atom's unit (`L8/mlp344`, `L20/Q17`) (its push direction, if any, is `directions`). */
   unit?: UnitRef;
 }
 
@@ -397,7 +397,7 @@ export class BrowserFeasibilityCorePackCompiler {
 
   /** `find`'s selector as native resolves it (`ensure_profile_registered`): one steerable atom's
    *  per-layer direction, an instrument atom's directions (prepared before this call: `jlens/`
-   *  words, `neuron/` writes, `slens/` atoms) or a 2-node manifold folded to its direction. */
+   *  words, MLP neurons' writes, `slens/` atoms) or a 2-node manifold folded to its direction. */
   selectorDirections(selector: string): ReadonlyMap<number, Float32Array> {
     const notOne = () => coreError(
       "PROFILE_NOT_FOUND",
@@ -635,7 +635,7 @@ export class BrowserFeasibilityCorePackCompiler {
     const source = this.unitSource;
     const scales = source?.scales ?? null;
     if (source === null || scales === null || source.spec === null) return unitProbeDigest(this.modelId, probe.unit, "", []);
-    const raw = servedUnit(probe).kind === "neuron"
+    const raw = servedUnit(probe).kind === "mlp"
       ? [scales.neuron[(probe.layer * 2) * source.spec.dFF + probe.index], scales.neuron[(probe.layer * 2 + 1) * source.spec.dFF + probe.index]]
       : [scales.head[probe.layer * source.spec.nHeads + probe.index]];
     return unitProbeDigest(this.modelId, probe.unit, scales.detail, raw);
@@ -649,7 +649,7 @@ export class BrowserFeasibilityCorePackCompiler {
     return identity === null ? null : slensProbeDigest(this.modelId, probe.word, probe.token_id, probe.layers, identity);
   }
 
-  /** Reads off the device what `expression`'s `neuron/` pushes and `slens/` atoms and gates
+  /** Reads off the device what `expression`'s MLP neuron pushes and `slens/` atoms and gates
    *  need before the synchronous compile (the unit source's `prepare`). */
   async prepareUnitSelectors(expression: string): Promise<void> {
     if (this.unitSource === null || !expression.trim()) return;
@@ -1076,8 +1076,8 @@ export class BrowserFeasibilityCorePackCompiler {
     };
   }
 
-  /** The loaded model's unit sites and the core pack's unit statistics (B5): `neuron/`,
-   *  `head/` and `slens/` atoms, unit probes and unit gates lower through it; without one they
+  /** The loaded model's unit sites and the core pack's unit statistics (B5): unit atoms
+   *  (`L8/mlp344`, `L20/Q17`) and `slens/` atoms, unit probes and unit gates lower through it; without one they
    *  are refused (`instrumentAtomUnavailable`). Directions it serves are prepared by the caller
    *  (async, on the device) before a compile. */
   setUnitSource(source: BrowserUnitProgramSource | null): void {
@@ -1222,7 +1222,7 @@ export class BrowserFeasibilityCorePackCompiler {
       if (attached?.family === "units" || (attached === undefined && namespace !== null)) {
         const source = this.unitSource;
         if (source === null || source.scales === null || source.spec === null) {
-          throw instrumentAtomUnavailable(namespace ?? "neuron");
+          throw instrumentAtomUnavailable(namespace ?? (attached?.family === "units" ? `L${attached.layer}` : "unit"));
         }
         const unit = attached?.family === "units"
           ? servedUnit(attached)
@@ -1375,7 +1375,7 @@ export class BrowserFeasibilityCorePackCompiler {
     if (source === null || source.spec === null) throw instrumentAtomUnavailable(unit.kind);
     const mean = unitMean(source, unit);
     const spec = source.spec;
-    return unit.kind === "neuron"
+    return unit.kind === "mlp"
       ? { layer: unit.layer, point: "mlp.act", start: unit.index, stop: unit.index + 1, width: spec.dFF, mean: [mean as number] }
       : {
           layer: unit.layer, point: "attn.z", start: unit.index * spec.headDim, stop: (unit.index + 1) * spec.headDim,
@@ -1924,14 +1924,14 @@ export class BrowserFeasibilityCorePackCompiler {
         saeFeature: null,
       };
     }
-    if (atom.namespace !== null && UNIT_NAMESPACES.has(atom.namespace)) {
+    if (atom.namespace !== null && isUnitNamespace(atom.namespace)) {
       const source = this.unitSource;
       if (source === null) throw instrumentAtomUnavailable(atom.namespace);
       if (atom.variant !== "raw") {
         throw coreError("CORE_PACK_VARIANT_UNAVAILABLE", "Unit atoms do not take manifold variants");
       }
       const unit = resolveUnitAtom(source, atom.namespace, atom.concept);
-      const write = unit.kind === "neuron" ? source.neuronWrite(unit.layer, unit.index) : null;
+      const write = unit.kind === "mlp" ? source.neuronWrite(unit.layer, unit.index) : null;
       return {
         kind: "instrument",
         key: unitName(unit),
@@ -2750,10 +2750,10 @@ function isCurvedManifold(manifold: CoreManifold): boolean {
   );
 }
 
-/** The unit namespace a selector or gate key names (`attn/L3a165` is `attn`), else null. */
+/** The unit namespace, a layer, a selector or gate key names (`L3/ov165` is `L3`), else null. */
 function unitNamespaceOf(selector: string): string | null {
   const namespace = selector.slice(0, Math.max(selector.indexOf("/"), 0));
-  return UNIT_NAMESPACES.has(namespace) ? namespace : null;
+  return isUnitNamespace(namespace) ? namespace : null;
 }
 
 function manifoldLabelNeedsPosition(manifold: CoreManifold): boolean {

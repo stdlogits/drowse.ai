@@ -106,7 +106,7 @@ export class BrowserInstrumentRuntime {
 
   /** The units members (`tokenAnatomy`, `unitActivity`, `unitRead`, `unitTop`, `unitFind`,
    *  `unitCatalog`, `unitLabels`) over the loaded library's block sites, and the compiler's unit
-   *  source (`neuron/`, `head/` and `slens/` atoms, unit probes and gates) from the same service;
+   *  source (unit atoms, `L8/mlp344` and `L20/Q17`, and `slens/` atoms, unit probes and gates) from the same service;
    *  without a service every member answers native's 422 for a library that has none. */
   async configureUnits(service: BrowserUnitsService | null): Promise<void> {
     this.units = service;

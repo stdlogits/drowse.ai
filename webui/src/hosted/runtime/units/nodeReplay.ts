@@ -322,23 +322,23 @@ export async function unitActivity(
   const layout = activityStateLayout(spec);
   const state = activity.state.data;
   // Flat order native ranks in: [(neuron, L0), (head, L0), (neuron, L1), …].
-  const entries: { kind: "neuron" | "head"; layer: number; index: number; flat: number; value: number; row: number; rank: number }[] = [];
+  const entries: { kind: "mlp" | "head"; layer: number; index: number; flat: number; value: number; row: number; rank: number }[] = [];
   let flat = 0;
   for (let layer = 0; layer < nLayers; layer += 1) {
     const base = layer * layout.stride;
     for (let n = 0; n < F; n += 1) {
-      entries.push({ kind: "neuron", layer, index: n, flat: flat++, value: state[base + layout.neuronValue + n], row: state[base + layout.neuronRow + n], rank: state[base + layout.neuronRank + n] });
+      entries.push({ kind: "mlp", layer, index: n, flat: flat++, value: state[base + layout.neuronValue + n], row: state[base + layout.neuronRow + n], rank: state[base + layout.neuronRank + n] });
     }
     for (let h = 0; h < H; h += 1) {
       entries.push({ kind: "head", layer, index: h, flat: flat++, value: state[base + layout.headValue + h], row: state[base + layout.headRow + h], rank: state[base + layout.headRank + h] });
     }
   }
-  const ranked = (kind: "neuron" | "head") => entries
+  const ranked = (kind: "mlp" | "head") => entries
     .filter((entry) => entry.kind === kind)
     .sort((a, b) => b.rank - a.rank || a.flat - b.flat)
     .slice(0, options.top)
     .filter((entry) => entry.rank >= 0);
-  const top = [...ranked("neuron"), ...ranked("head")].map((entry) => ({
+  const top = [...ranked("mlp"), ...ranked("head")].map((entry) => ({
     unit: unitName(entry),
     kind: entry.kind,
     layer: entry.layer,

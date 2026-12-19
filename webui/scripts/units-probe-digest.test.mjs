@@ -15,16 +15,16 @@ const server = await createServer({
 try {
   const digest = await server.ssrLoadModule("/src/hosted/runtime/units/probeDigest.ts");
   const unitTuple = [
-    "units-readout-v2", "m/x", "neuron/L2n5", "300 neutral statements",
+    "units-readout-v2", "m/x", "L2/mlp5", "300 neutral statements",
     { list: [0.0009765625, 1.2345678912345, 2.0, 1e-7, 1.5e16, 123456.789].map((v) => ({ float: digest.pythonRound(v, 9) })) },
   ];
   assert.equal(
     digest.pythonRepr(unitTuple),
-    "('units-readout-v2', 'm/x', 'neuron/L2n5', '300 neutral statements', [0.000976562, 1.234567891, 2.0, 1e-07, 1.5e+16, 123456.789])",
+    "('units-readout-v2', 'm/x', 'L2/mlp5', '300 neutral statements', [0.000976562, 1.234567891, 2.0, 1e-07, 1.5e+16, 123456.789])",
   );
   assert.equal(
-    digest.unitProbeDigest("m/x", "neuron/L2n5", "300 neutral statements", [0.0009765625, 1.2345678912345, 2.0, 1e-7, 1.5e16, 123456.789]),
-    "ba4c5c723f9dde1e021668eb474961c73b9241f9ba63749d997af4a0dc43b1c7",
+    digest.unitProbeDigest("m/x", "L2/mlp5", "300 neutral statements", [0.0009765625, 1.2345678912345, 2.0, 1e-7, 1.5e16, 123456.789]),
+    "0c43907880d26fb0ad01e0fefc00b261f6c441e15956512825e851d79a9622b2",
   );
   // Python rounds the exact binary value half to even (0.0009765625 is a tie at 9 decimals).
   assert.equal(digest.pythonRound(0.0009765625, 9), 0.000976562);

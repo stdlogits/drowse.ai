@@ -528,8 +528,8 @@ export class MelatoninRuntime implements MelatoninGenerationEngine {
     if (specs.size === 0) return gates;
     const sites = melatoninSites(this.model as unknown as SteeringModelPort);
     for (const [name, { unit, scale }] of specs) {
-      if (unit.kind === "neuron") {
-        gates.set(name, new this.renderer.UnitGate("neuron", [...scale]));
+      if (unit.kind === "mlp") {
+        gates.set(name, new this.renderer.UnitGate("mlp", [...scale]));
         continue;
       }
       // Native reads the head's write as the residual sees it (`head_write_matrix`): centred

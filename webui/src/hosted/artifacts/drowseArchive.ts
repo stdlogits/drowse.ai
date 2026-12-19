@@ -16,7 +16,7 @@ import {
   type VerifyDrowseArchiveOptions,
 } from "./types";
 import { openZip, readZipEntry, type ZipArchive, type ZipEntry } from "./zip";
-import { RESERVED_NAMESPACES } from "../runtime/steeringExpression";
+import { isReservedNamespace } from "../runtime/steeringExpression";
 
 const NAME = /^[a-z][a-z0-9._-]{0,63}$/;
 const LABEL = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -1027,7 +1027,7 @@ function archivePath(value: unknown, root: "manifolds" | "templates"): string {
   if (parts.length !== 3 || parts[0] !== root || !NAME.test(parts[1]) || !NAME.test(parts[2])) {
     manifestError(`pack.json path ${JSON.stringify(value)} must be ${root}/<namespace>/<name>`);
   }
-  if (root === "manifolds" && RESERVED_NAMESPACES.has(parts[1])) {
+  if (root === "manifolds" && isReservedNamespace(parts[1])) {
     manifestError(`pack.json manifold namespace ${JSON.stringify(parts[1])} is reserved`);
   }
   return value;

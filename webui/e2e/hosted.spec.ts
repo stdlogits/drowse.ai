@@ -252,7 +252,7 @@ async function continueFromChatHome(page: Page): Promise<void> {
 
 async function savedConversationAvatarSeed(page: Page, name: string): Promise<string | null> {
   return page.evaluate((conversationName) => new Promise<string | null>((resolveSeed, rejectSeed) => {
-    const open = indexedDB.open("drowse-saved-conversations", 1);
+    const open = indexedDB.open("drowse-saved-conversations");
     open.onerror = () => rejectSeed(open.error);
     open.onsuccess = () => {
       const database = open.result;
@@ -618,7 +618,7 @@ async function fixtureDeletionSnapshot(page: Page) {
       });
     const [install, session, installs] = await Promise.all([
       read("drowse-hosted-runtime", 5, "installs", "qwen3-1.7b-fixture"),
-      read("drowse-hosted-sessions", 2, "sessions", "qwen3-1.7b-fixture"),
+      read("drowse-hosted-sessions", 3, "sessions", "qwen3-1.7b-fixture"),
       readAll<{ id: string; kind: string }>("drowse-hosted-runtime", 5, "installs"),
     ]);
     const storage = navigator.storage as StorageManager & {

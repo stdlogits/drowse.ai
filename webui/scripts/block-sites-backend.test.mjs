@@ -93,7 +93,7 @@ try {
   const request = (change = {}) => ({ program: null, anatomyPosition: null, activity: null, patternLayers: null, ...change });
   const activity = (change = {}) => ({
     spans: [{ firstRow: 0, rows: 3, firstPosition: -1 }, { firstRow: 3, rows: 5, firstPosition: 30 }],
-    rowCount: 8, scales: scalesHandle, traces: [{ kind: "neuron", layer: 8, index: 344 }], populationRow: 2, ...change,
+    rowCount: 8, scales: scalesHandle, traces: [{ kind: "mlp", layer: 8, index: 344 }], populationRow: 2, ...change,
   });
   backend.validateReplayRequest(capabilities, request({ anatomyPosition: 41, activity: activity(), patternLayers: [6, 10, 35] }));
   backend.validateReplayRequest(capabilities, request());
@@ -106,7 +106,7 @@ try {
     [request({ anatomyPosition: 5, tokenCount: 5 }), /anatomy position/],
     [request({ tokenCount: 4097 }), /1 to 4096 positions/],
     [request({ activity: activity({ spans: [] }) }), /1 to 4 spans/],
-    [request({ activity: activity({ traces: Array.from({ length: 33 }, (_, index) => ({ kind: "neuron", layer: 0, index })) }) }), /at most 32 units/],
+    [request({ activity: activity({ traces: Array.from({ length: 33 }, (_, index) => ({ kind: "mlp", layer: 0, index })) }) }), /at most 32 units/],
     [request({ activity: activity({ populationRow: 8 }) }), /population row/],
   ]) {
     assert.throws(() => backend.validateReplayRequest(capabilities, bad), message);
@@ -181,7 +181,7 @@ try {
     [[0, 1, false, 0, false], [1, 3, true, 0, true], [3, 4, false, 1, true], [4, 5, false, 2, true], [5, 7, false, 3, false]],
   );
 
-  const gated = compose([both, { ...both, gate: { probe: "neuron/L1n0", op: ">=", threshold: 0.5 } }]);
+  const gated = compose([both, { ...both, gate: { probe: "L1/mlp0", op: ">=", threshold: 0.5 } }]);
   assert.deepEqual(
     replay.replaySegments(gated, 3, 6).map(({ start, stop, prefill, genStep, gated: stepped }) => [start, stop, prefill, genStep, stepped]),
     [[0, 3, true, 0, true], [3, 4, false, 1, true], [4, 5, false, 2, true], [5, 6, false, 3, true]],
@@ -231,7 +231,7 @@ try {
   // in native's words rather than leaving the gate shut.
   await assert.rejects(
     replay.driveReplay(cpuBackend, { ...anatomyRequest, program: gated }, forward),
-    (error) => error.code === "SteeringCompositionError" && error.status === 422 && /neuron\/L1n0/.test(error.message),
+    (error) => error.code === "SteeringCompositionError" && error.status === 422 && /L1\/mlp0/.test(error.message),
   );
   // A frame that does not match the program is the engine's to refuse.
   const opened = await cpuBackend.openReplay({ ...anatomyRequest, anatomyPosition: null, program: windowed, tokenCount: 2 });

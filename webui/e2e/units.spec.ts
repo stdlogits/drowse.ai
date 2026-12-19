@@ -11,10 +11,10 @@ import {
 // the reads are drowse-shaped and deterministic, not a model's.
 
 const registryUrl = sourceUrl("lib/runtime/registry.ts");
-const NEURON = /^L[0-3] n\d{1,2}$/;
-const HEAD = /^L[0-3] h[0-3]$/;
-/** A unit's row: its ID, then its value ("L2 n84 −3.4"). */
-const ROW = /^L[0-3] [nh]\d{1,2} [−-]?\d/;
+const NEURON = /^L[0-3] mlp\d{1,2}$/;
+const HEAD = /^L[0-3]Q[0-3]$/;
+/** A unit's row: its ID, then its value ("L2 mlp84 −3.4"). */
+const ROW = /^L[0-3](?: mlp|Q)\d{1,2} [−-]?\d/;
 
 test.beforeEach(async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
@@ -71,7 +71,7 @@ test("the Units room reads the reply's neurons and heads", async ({ page }) => {
   await expect(selected.getByRole("heading", { name: "Writes", exact: true })).toBeVisible();
 
   // Another row chooses that unit.
-  const second = (await rows.nth(1).getAttribute("aria-label") ?? await rows.nth(1).innerText()).match(/^L\d [nh]\d+/)![0];
+  const second = (await rows.nth(1).getAttribute("aria-label") ?? await rows.nth(1).innerText()).match(/^L\d(?: mlp|Q)\d+/)![0];
   await rows.nth(1).click();
   await expect(selected.getByRole("heading", { level: 2 })).toHaveText(second);
   await expect(rows.nth(1)).toHaveAttribute("aria-pressed", "true");
@@ -79,7 +79,7 @@ test("the Units room reads the reply's neurons and heads", async ({ page }) => {
   // Heads: 4 a layer, read by what they copy; a head is silenced, never pushed.
   await page.getByRole("group", { name: "Units", exact: true }).getByRole("button", { name: "Heads", exact: true }).click();
   await expect(results).toContainText("16 units");
-  await expect(rows.first()).toHaveAccessibleName(/^L[0-3] h[0-3] /);
+  await expect(rows.first()).toHaveAccessibleName(/^L[0-3]Q[0-3] /);
   // The chosen neuron stays chosen until a head is.
   await expect(selected.getByRole("heading", { level: 2 })).toHaveText(second);
   await rows.first().click();
@@ -121,15 +121,15 @@ test("the Units room's search finds a word's writers and a unit by its ID", asyn
   await expect(writers.nth(1)).toHaveAttribute("aria-pressed", "true");
 
   // An ID: that unit alone, read from its weights.
-  await search.fill("L1 h2");
+  await search.fill("L1Q2");
   await search.press("Enter");
   await expect(results).toContainText("Matches");
   await expect(results).toContainText("1 unit");
-  await expect(selected.getByRole("heading", { level: 2 })).toHaveText("L1 h2");
+  await expect(selected.getByRole("heading", { level: 2 })).toHaveText("L1Q2");
   await expect(selected.getByRole("heading", { name: "Copies", exact: true })).toBeVisible();
-  await search.fill("L2 n7");
+  await search.fill("L2 mlp7");
   await search.press("Enter");
-  await expect(selected.getByRole("heading", { level: 2 })).toHaveText("L2 n7");
+  await expect(selected.getByRole("heading", { level: 2 })).toHaveText("L2 mlp7");
 
   await page.getByRole("button", { name: "Clear the search", exact: true }).click();
   await expect(search).toHaveValue("");
@@ -158,13 +158,13 @@ test("without a catalog the units carry no labels and the Artifacts room says so
   const answers = await page.evaluate(async (url) => {
     const units = (await import(url)).getRuntimeClient().instruments;
     const catalog = await units.unitCatalog();
-    const labels = await units.unitLabels(["neuron/L0n1", "head/L1h2"]);
+    const labels = await units.unitLabels(["L0/mlp1", "L1/Q2"]);
     const find = await units.unitFind({ vector: Array.from({ length: 64 }, (_, k) => Math.sin(k)), layer: 1 });
     return {
       catalog: [catalog.available, catalog.bound],
       labels: [labels.catalog.bound, labels.labels.length, labels.catalog.reason],
       find: [find.target, Object.keys(find.layers), find.layers["1"].neurons.length > 0, find.layers["1"].neurons.every((hit: { unit: string; label: unknown }) =>
-        /^neuron\/L1n\d+$/.test(hit.unit) && hit.label === null)],
+        /^L1\/mlp\d+$/.test(hit.unit) && hit.label === null)],
     };
   }, registryUrl);
   expect(answers.catalog).toEqual([false, false]);
@@ -181,10 +181,10 @@ test("a token's anatomy and a unit's activity show in the Token view", async ({ 
   // The units that pushed the token, signed, each with Push (a neuron, on the side it fired) and Silence.
   const pushed = token.getByRole("region", { name: "Units that pushed the token", exact: true });
   await expect(pushed).toContainText("Pushed toward deterministic");
-  await expect(pushed.getByRole("button", { name: /^L[0-3] [nh]\d{1,2} [+−]\d/ })).toHaveCount(8);
-  await expect(pushed.getByRole("button", { name: /^Silence L\d [nh]\d+$/ })).toHaveCount(8);
-  await expect(pushed.getByRole("button", { name: /^Push L\d n\d+/ }).first()).toBeVisible();
-  await expect(pushed.getByRole("button", { name: /^Push L\d h\d+/ })).toHaveCount(0);
+  await expect(pushed.getByRole("button", { name: /^L[0-3](?: mlp|Q)\d{1,2} [+−]\d/ })).toHaveCount(8);
+  await expect(pushed.getByRole("button", { name: /^Silence L\d(?: mlp|Q)\d+$/ })).toHaveCount(8);
+  await expect(pushed.getByRole("button", { name: /^Push L\d mlp\d+/ }).first()).toBeVisible();
+  await expect(pushed.getByRole("button", { name: /^Push L\dQ\d+/ })).toHaveCount(0);
   // Where the top heads read from, the token's probability by depth, and each layer's reads:
   // the S lens early, the R lens late.
   await expect(token.getByRole("region", { name: "Where the top heads read from", exact: true }).getByRole("button", { name: HEAD }).first()).toBeVisible();
@@ -195,8 +195,8 @@ test("a token's anatomy and a unit's activity show in the Token view", async ({ 
   await expect(layers.last()).toHaveAccessibleName(/^L3 R /);
 
   // A unit's ID selects it into the Inspector: its reads and its activation on the reply.
-  const neuron = pushed.getByRole("button", { name: /^L[0-3] n\d{1,2} [+−]\d/ }).first();
-  const id = (await neuron.getAttribute("aria-label") ?? await neuron.innerText()).match(/^L\d n\d+/)![0];
+  const neuron = pushed.getByRole("button", { name: /^L[0-3] mlp\d{1,2} [+−]\d/ }).first();
+  const id = (await neuron.getAttribute("aria-label") ?? await neuron.innerText()).match(/^L\d mlp\d+/)![0];
   await neuron.click();
   await expect(inspector(page).getByRole("heading", { level: 2, name: id, exact: true })).toBeVisible();
   for (const heading of ["Writes", "Fires on"]) await expect(inspector(page).getByRole("heading", { name: heading, exact: true })).toBeVisible();
@@ -216,25 +216,25 @@ test("neurons and heads steer from the picker, the recipe and the rooms", async 
   await add.click();
   await expect(page.getByRole("group", { name: "Steer with", exact: true }).getByRole("button", { name: "Neuron or head", exact: true }))
     .toHaveAttribute("aria-pressed", "true");
-  await unit.fill("L1 n5");
+  await unit.fill("L1 mlp5");
   await page.getByRole("button", { name: "Push", exact: true }).click();
-  await expect.poll(() => expression(page)).toBe("3 neuron/L1n5");
+  await expect.poll(() => expression(page)).toBe("3 L1/mlp5");
   await page.keyboard.press("Escape");
   await add.click();
-  await unit.fill("L2 h1");
+  await unit.fill("L2Q1");
   await expect(page.getByRole("button", { name: "Push", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Silence", exact: true }).click();
-  await expect.poll(() => expression(page)).toBe("3 neuron/L1n5 + !head/L2h1");
-  await expect(steering.getByRole("button", { name: /L1 n5/ })).toHaveAccessibleName(/^3 L1 n5 /);
-  await expect(steering.getByRole("button", { name: /L2 h1/ })).toHaveAccessibleName(/^without L2 h1 /);
+  await expect.poll(() => expression(page)).toBe("3 L1/mlp5 + !L2/Q1");
+  await expect(steering.getByRole("button", { name: /L1 mlp5/ })).toHaveAccessibleName(/^3 L1 mlp5 /);
+  await expect(steering.getByRole("button", { name: /L2Q1/ })).toHaveAccessibleName(/^without L2Q1 /);
 
   // The generation carries the expression, and the reply records it.
   await sendMessage(page, "Steer with units.");
-  expect((await submittedSteering(page)).at(-1)).toBe("3 neuron/L1n5 + !head/L2h1");
+  expect((await submittedSteering(page)).at(-1)).toBe("3 L1/mlp5 + !L2/Q1");
   const reply = page.locator(".chat .msg:not(.user)").last();
   const marker = reply.locator(".dw-under span").filter({ hasText: /^(steered|unsteered)$/ });
   await expect(marker).toHaveText("steered");
-  await expect(marker).toHaveAttribute("data-tip", "3 neuron/L1n5 + !head/L2h1");
+  await expect(marker).toHaveAttribute("data-tip", "3 L1/mlp5 + !L2/Q1");
   // The stored reply node: the steering it ran with and its recipe (what a replay or a saved chat
   // reads back).
   const stored = await page.evaluate(async (url) => {
@@ -242,13 +242,13 @@ test("neurons and heads steer from the picker, the recipe and the rooms", async 
     const reply = tree.nodes.find((node: any) => node.id === tree.active_node_id);
     return [reply.role, reply.applied_steering, reply.recipe?.steering];
   }, registryUrl);
-  expect(stored).toEqual(["assistant", "3 neuron/L1n5 + !head/L2h1", "3 neuron/L1n5 + !head/L2h1"]);
+  expect(stored).toEqual(["assistant", "3 L1/mlp5 + !L2/Q1", "3 L1/mlp5 + !L2/Q1"]);
 
   // A typed recipe from elsewhere (an agent's, a saved chat's) becomes the same chips.
-  await page.evaluate(async url => (await import(url)).applyRecipe("0.3 neuron/L0n1 + !neuron/L3n86"), storesUrl);
-  await expect.poll(() => expression(page)).toBe("0.3 neuron/L0n1 + !neuron/L3n86");
-  await expect(steering.getByRole("button", { name: /L0 n1/ })).toHaveAccessibleName(/^0\.3 L0 n1 /);
-  await expect(steering.getByRole("button", { name: /L3 n86/ })).toHaveAccessibleName(/^without L3 n86 /);
+  await page.evaluate(async url => (await import(url)).applyRecipe("0.3 L0/mlp1 + !L3/mlp86"), storesUrl);
+  await expect.poll(() => expression(page)).toBe("0.3 L0/mlp1 + !L3/mlp86");
+  await expect(steering.getByRole("button", { name: /L0 mlp1/ })).toHaveAccessibleName(/^0\.3 L0 mlp1 /);
+  await expect(steering.getByRole("button", { name: /L3 mlp86/ })).toHaveAccessibleName(/^without L3 mlp86 /);
 
   // The Units room's Silence and the Token view's Push land in the same strip.
   await page.evaluate(async url => (await import(url)).applyRecipe(""), storesUrl);
@@ -257,18 +257,18 @@ test("neurons and heads steer from the picker, the recipe and the rooms", async 
   const { selected } = room(page);
   const chosen = (await selected.getByRole("heading", { level: 2 }).innerText()).trim();
   await selected.getByRole("button", { name: "Silence", exact: true }).click();
-  const [layer, index] = chosen.match(/^L(\d+) n(\d+)$/)!.slice(1);
-  const silenced = `!neuron/L${layer}n${index}`;
+  const [layer, index] = chosen.match(/^L(\d+) mlp(\d+)$/)!.slice(1);
+  const silenced = `!L${layer}/mlp${index}`;
   await expect.poll(() => expression(page)).toBe(silenced);
   await selectRoom(page, "Workbench");
   const token = await inspectToken(page, "deterministic");
-  const push = token.getByRole("region", { name: "Units that pushed the token", exact: true }).getByRole("button", { name: /^Push L\d n\d+/ }).first();
+  const push = token.getByRole("region", { name: "Units that pushed the token", exact: true }).getByRole("button", { name: /^Push L\d mlp\d+/ }).first();
   const label = (await push.getAttribute("aria-label"))!;
-  const [, pushLayer, pushIndex] = label.match(/^Push L(\d+) n(\d+)/)!;
+  const [, pushLayer, pushIndex] = label.match(/^Push L(\d+) mlp(\d+)/)!;
   await push.click();
   // UNIT_PUSH_ALPHA (3), negative on a neuron's − pole; a push on the silenced neuron replaces it.
   const negative = label.endsWith("on its − pole");
-  const unitName = `neuron/L${pushLayer}n${pushIndex}`;
+  const unitName = `L${pushLayer}/mlp${pushIndex}`;
   await expect.poll(() => expression(page)).toBe(pushLayer === layer && pushIndex === index
     ? `${negative ? "-" : ""}3 ${unitName}`
     : `${silenced} ${negative ? "-" : "+"} 3 ${unitName}`);
@@ -313,10 +313,10 @@ test("a model without unit sites refuses every unit read with the lock's refusal
       reads: [
         await refused(() => units.tokenAnatomy(tree.active_node_id, 0)),
         await refused(() => units.unitActivity(tree.active_node_id)),
-        await refused(() => units.unitRead("neuron/L0n1")),
+        await refused(() => units.unitRead("L0/mlp1")),
         await refused(() => units.unitTop("a")),
         await refused(() => units.unitFind({ vector: Array.from({ length: 64 }, (_, k) => Math.sin(k)), layer: 1 })),
-        await refused(() => units.unitLabels(["neuron/L0n1"])),
+        await refused(() => units.unitLabels(["L0/mlp1"])),
       ],
       catalog: await units.unitCatalog().then((catalog: any) => [catalog.available, catalog.bound]),
     };

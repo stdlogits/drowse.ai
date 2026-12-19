@@ -869,7 +869,8 @@ try {
     );
 
     const fixture = manifoldFixture();
-    for (const namespace of ["jlens", "slens", "sae", "neuron", "head"]) {
+    // A unit's layer (`L8`) is reserved too, and a pack's namespaces are lower case, so one never names it.
+    for (const namespace of ["jlens", "slens", "sae", "L0"]) {
       const renamedPayloads = Object.fromEntries(Object.entries(fixture.payloads).map(([path, data]) => [
         path.replace("manifolds/local/demo", `manifolds/${namespace}/demo`),
         data,
@@ -880,7 +881,7 @@ try {
           { name: "pack.json", data: json(reservedManifest) },
           ...Object.entries(renamedPayloads).map(([name, data]) => ({ name, data })),
         ])),
-        (error) => error.code === "MANIFEST_INVALID" && /reserved/.test(error.message),
+        (error) => error.code === "MANIFEST_INVALID" && (namespace === "L0" ? /must be manifolds\/<namespace>/ : /reserved/).test(error.message),
         namespace,
       );
     }

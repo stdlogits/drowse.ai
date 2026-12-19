@@ -44,7 +44,7 @@ function topAbs(values: ArrayLike<number>, n: number): number[] {
   return order.slice(0, Math.min(n, values.length));
 }
 
-function unitRow(kind: "neuron" | "head", layer: number, index: number, contribution: number, activation: number | null, over: number | null) {
+function unitRow(kind: "mlp" | "head", layer: number, index: number, contribution: number, activation: number | null, over: number | null) {
   return {
     unit: unitName({ kind, layer, index }),
     kind,
@@ -169,7 +169,7 @@ export async function tokenAnatomy(
         const pole = act[i] >= 0 ? scales.neuron[(layer * 2) * F + i] : scales.neuron[(layer * 2 + 1) * F + i];
         over = act[i] / Math.max(pole, SCALE_FLOOR);
       }
-      return unitRow("neuron", layer, i, c[i], act[i], over);
+      return unitRow("mlp", layer, i, c[i], act[i], over);
     }));
   }
   if (headC.size) {
@@ -192,8 +192,8 @@ export async function tokenAnatomy(
   }
 
   // ---- across layers: every neuron, then every head (sorted layers), by |c|
-  const flat: { kind: "neuron" | "head"; layer: number; index: number; value: number }[] = [];
-  for (const layer of [...neuronC.keys()].sort((a, b) => a - b)) neuronC.get(layer)!.forEach((value, index) => flat.push({ kind: "neuron", layer, index, value }));
+  const flat: { kind: "mlp" | "head"; layer: number; index: number; value: number }[] = [];
+  for (const layer of [...neuronC.keys()].sort((a, b) => a - b)) neuronC.get(layer)!.forEach((value, index) => flat.push({ kind: "mlp", layer, index, value }));
   const headBase = flat.length;
   for (const layer of [...headC.keys()].sort((a, b) => a - b)) headC.get(layer)!.forEach((value, index) => flat.push({ kind: "head", layer, index, value }));
   const top = topAbs(flat.map((entry) => entry.value), options.units).map((i) => unitRow(flat[i].kind, flat[i].layer, flat[i].index, flat[i].value, null, null));
